@@ -16,3 +16,15 @@ playwright/.cache/
 *storybook.log
 storybook-static
 coverage/
+
+# Rust
+/target
+**/*.rs.bk
+
+# Archived web app artifacts
+/design-reference/node_modules
+/design-reference/dist
+/design-reference/coverage
+/design-reference/storybook-static
+/design-reference/test-results
+/design-reference/debug-storybook.log
