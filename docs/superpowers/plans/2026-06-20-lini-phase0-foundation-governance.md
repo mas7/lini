@@ -978,7 +978,7 @@ mod tests {
             tmpl.push_str(&format!("## {s}\n\nfill me\n\n"));
         }
         fs::write(root.join("docs/templates/crate-AGENTS.md"), tmpl).unwrap();
-        fs::write(root.join("AGENTS.md"), "# C\n\n## Crate index\n\n## Workflow playbooks\n").unwrap();
+        fs::write(root.join("AGENTS.md"), "# C\n\n## Index\n\n### Crate index\n\n### Workflow playbooks\n").unwrap();
         d
     }
 
@@ -1044,7 +1044,8 @@ fn insert_into_index(root: &Path, name: &str) -> Result<(), String> {
     for l in body.lines() {
         out.push_str(l);
         out.push('\n');
-        if l.trim() == "## Crate index" && !inserted {
+        // Match the "Crate index" heading at any level (## or ###), matching preflight's parser.
+        if l.trim_start().trim_start_matches('#').trim() == "Crate index" && !inserted {
             out.push('\n');
             out.push_str(&line);
             out.push('\n');
@@ -1052,7 +1053,7 @@ fn insert_into_index(root: &Path, name: &str) -> Result<(), String> {
         }
     }
     if !inserted {
-        return Err("root AGENTS.md has no `## Crate index` heading".into());
+        return Err("root AGENTS.md has no `Crate index` heading".into());
     }
     std::fs::write(&path, out).map_err(|e| e.to_string())
 }
