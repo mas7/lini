@@ -16,7 +16,7 @@ const REQUIRED_CHARTER_SECTIONS: &[&str] = &[
 ];
 
 /// A single governance violation (human-readable).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Violation(pub String);
 
 /// Entry point for `cargo xtask preflight`.
@@ -35,11 +35,12 @@ pub fn run() -> ExitCode {
     }
 }
 
-/// Pure, testable check: given a repo root, return every governance violation.
+/// Pure, testable check: given a repo root, return every governance violation (sorted, stable).
 pub fn check(root: &Path) -> Vec<Violation> {
     let mut v = Vec::new();
     check_crate_charters(root, &mut v);
     check_root_index(root, &mut v);
+    v.sort();
     v
 }
 
@@ -61,6 +62,7 @@ fn check_crate_charters(root: &Path, out: &mut Vec<Violation>) {
         if !path.join("Cargo.toml").is_file() {
             continue; // not a crate
         }
+        // read_dir entries always have a final path component.
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let charter = path.join("AGENTS.md");
         let Ok(body) = std::fs::read_to_string(&charter) else {
@@ -85,31 +87,36 @@ fn check_root_index(root: &Path, out: &mut Vec<Violation>) {
         out.push(Violation("root Constitution AGENTS.md is missing".into()));
         return;
     };
-    let listed_crates = index_entries(&body, "## Crate index");
-    let listed_playbooks = index_entries(&body, "## Workflow playbooks");
 
-    // Every listed crate/playbook file must exist.
-    for c in &listed_crates {
+    match index_entries(&body, "Crate index") {
+        None => out.push(Violation(
+            "root Constitution is missing the `Crate index` section".into(),
+        )),
+        Some(listed) => reconcile_crates(root, &listed, out),
+    }
+    match index_entries(&body, "Workflow playbooks") {
+        None => out.push(Violation(
+            "root Constitution is missing the `Workflow playbooks` section".into(),
+        )),
+        Some(listed) => reconcile_playbooks(root, &listed, out),
+    }
+}
+
+/// Index lists a crate ⇒ its charter must exist; a crate on disk ⇒ it must be in the index.
+fn reconcile_crates(root: &Path, listed: &[String], out: &mut Vec<Violation>) {
+    for c in listed {
         if !root.join("crates").join(c).join("AGENTS.md").is_file() {
             out.push(Violation(format!(
                 "root index lists crate `{c}` but crates/{c}/AGENTS.md does not exist"
             )));
         }
     }
-    for p in &listed_playbooks {
-        if !root.join("docs/workflows").join(format!("{p}.md")).is_file() {
-            out.push(Violation(format!(
-                "root index references missing playbook: docs/workflows/{p}.md (`{p}`)"
-            )));
-        }
-    }
-
-    // Every crate on disk must be listed in the index.
     if let Ok(entries) = std::fs::read_dir(root.join("crates")) {
         for entry in entries.flatten() {
             if entry.path().join("Cargo.toml").is_file() {
+                // read_dir entries always have a final path component.
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !listed_crates.contains(&name) {
+                if !listed.contains(&name) {
                     out.push(Violation(format!(
                         "crate `{name}` exists but is absent from the root index"
                     )));
@@ -117,14 +124,24 @@ fn check_root_index(root: &Path, out: &mut Vec<Violation>) {
             }
         }
     }
+}
 
-    // Every playbook on disk must be listed in the index.
+/// Index lists a playbook ⇒ the file must exist; a *.md on disk ⇒ it must be in the index.
+fn reconcile_playbooks(root: &Path, listed: &[String], out: &mut Vec<Violation>) {
+    for p in listed {
+        if !root.join("docs/workflows").join(format!("{p}.md")).is_file() {
+            out.push(Violation(format!(
+                "root index references missing playbook: docs/workflows/{p}.md (`{p}`)"
+            )));
+        }
+    }
     if let Ok(entries) = std::fs::read_dir(root.join("docs/workflows")) {
         for entry in entries.flatten() {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("md") {
+                // a `*.md` path always has a file stem.
                 let stem = p.file_stem().unwrap().to_string_lossy().to_string();
-                if !listed_playbooks.contains(&stem) {
+                if !listed.contains(&stem) {
                     out.push(Violation(format!(
                         "playbook `{stem}` exists but is absent from the root index"
                     )));
@@ -134,29 +151,41 @@ fn check_root_index(root: &Path, out: &mut Vec<Violation>) {
     }
 }
 
-/// Parse `- <name> — ...` bullet entries under a given `## Heading` until the next `## `.
-fn index_entries(body: &str, heading: &str) -> Vec<String> {
-    let mut out = Vec::new();
+/// Collect `- <name> …` bullet entries under the markdown heading whose *title* is `title`,
+/// at ANY heading level (`## Crate index`, `### Crate index`, … all match). The section ends at
+/// the next markdown heading. Returns `None` if no heading with that title exists — so the caller
+/// flags a missing section loudly instead of silently treating it as "zero entries".
+/// Each bullet's name is its first token, split on whitespace or em-dash (`- foo — desc` → `foo`).
+fn index_entries(body: &str, title: &str) -> Option<Vec<String>> {
+    let mut entries = Vec::new();
     let mut in_section = false;
+    let mut found = false;
     for line in body.lines() {
-        if line.starts_with("## ") {
-            in_section = line.trim() == heading;
+        if let Some(h) = heading_title(line.trim_start()) {
+            in_section = h == title;
+            found |= in_section;
             continue;
         }
         if in_section {
             if let Some(rest) = line.trim().strip_prefix("- ") {
-                let name = rest
-                    .split([' ', '\t', '\u{2014}'])
-                    .next()
-                    .unwrap_or("")
-                    .trim();
+                let name = rest.split([' ', '\t', '\u{2014}']).next().unwrap_or("").trim();
                 if !name.is_empty() {
-                    out.push(name.to_string());
+                    entries.push(name.to_string());
                 }
             }
         }
     }
-    out
+    found.then_some(entries)
+}
+
+/// If `line` (already left-trimmed) is an ATX markdown heading (`#`…`######` then a space and
+/// text), return its trimmed title text; otherwise `None`.
+fn heading_title(line: &str) -> Option<&str> {
+    let hashes = line.len() - line.trim_start_matches('#').len();
+    if hashes == 0 {
+        return None;
+    }
+    line[hashes..].strip_prefix(' ').map(str::trim)
 }
 
 #[cfg(test)]
@@ -192,11 +221,11 @@ mod tests {
             fs::create_dir_all(&wdir).unwrap();
             fs::write(wdir.join(format!("{pb}.md")), "playbook\n").unwrap();
         }
-        let mut agents = String::from("# Constitution\n\n## Crate index\n");
+        let mut agents = String::from("# Constitution\n\n## Index\n\n### Crate index\n");
         for c in index_crates {
             agents.push_str(&format!("- {c} — crates/{c}/AGENTS.md\n"));
         }
-        agents.push_str("\n## Workflow playbooks\n");
+        agents.push_str("\n### Workflow playbooks\n");
         for p in index_playbooks {
             agents.push_str(&format!("- {p} — docs/workflows/{p}.md\n"));
         }
@@ -248,10 +277,19 @@ mod tests {
         let root = d_index_only.path();
         std::fs::write(
             root.join("AGENTS.md"),
-            "# C\n\n## Crate index\n\n## Workflow playbooks\n- ghost — docs/workflows/ghost.md\n",
+            "# C\n\n## Index\n\n### Crate index\n\n### Workflow playbooks\n- ghost — docs/workflows/ghost.md\n",
         )
         .unwrap();
         let vs = check(root);
         assert!(vs.iter().any(|v| v.0.contains("ghost")), "got {vs:?}");
+    }
+
+    #[test]
+    fn missing_index_section_is_violation() {
+        let d = TempDir::new().unwrap();
+        std::fs::write(d.path().join("AGENTS.md"), "# C\n\nno index here\n").unwrap();
+        let vs = check(d.path());
+        assert!(vs.iter().any(|v| v.0.contains("Crate index")), "got {vs:?}");
+        assert!(vs.iter().any(|v| v.0.contains("Workflow playbooks")), "got {vs:?}");
     }
 }
