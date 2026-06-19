@@ -1,0 +1,18 @@
+# dependencies
+node_modules/
+# build output
+dist/
+# design source mirror (reference input, not shipped)
+_design_src/
+# logs / os
+*.log
+.DS_Store
+
+# test / e2e output
+test-results/
+playwright-report/
+playwright/.cache/
+
+*storybook.log
+storybook-static
+coverage/
