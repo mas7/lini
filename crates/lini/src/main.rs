@@ -6,6 +6,7 @@ use lini_editor::{Document, EditorView};
 
 fn main() {
     application().run(|cx: &mut App| {
+        cx.bind_keys(lini_editor::default_keymap());
         let document = cx.new(|_cx| Document::empty());
         let bounds = Bounds::centered(None, size(px(900.0), px(600.0)), cx);
         let opened = cx.open_window(

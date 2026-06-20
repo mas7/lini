@@ -108,6 +108,31 @@ driven directly headlessly — no `test_support::draw_once` seam was needed (the
 - Do NOT put `gpui` types in `projection` — it stays pure, deterministic, headlessly proptestable.
 - Do NOT mutate the rope outside `Document::apply`.
 
+## Keyboard input (task 7 — complete)
+
+`input.rs` owns:
+
+- The `actions!` set (19 actions: `MoveLeft/Right/Up/Down`, `WordLeft/Right`, `LineStart/End`,
+  `DocStart/End`, `SelectLeft/Right/Up/Down`, `Backspace`, `DeleteForward`, `InsertNewline`,
+  `Undo`, `Redo`).
+- `default_keymap() -> Vec<KeyBinding>` — the hardcoded Phase-2 keymap; called in `main.rs` and
+  in tests via `cx.bind_keys(default_keymap())`.
+- Pure translation functions (`insert_text`, `backspace`, `delete_forward`, `move_left`,
+  `move_right`, `line_start`, `line_end`, `doc_start`, `doc_end`) — all take `&Buffer` +
+  `&Selection`, return `Transaction` or `Selection`; fully headless unit-testable.
+
+`EditorView` wires these via two helper methods:
+
+- `edit_with(build, cx)` — builds and applies a `Transaction` through `Document::apply`; atomic
+  (a rejected edit leaves the buffer untouched, no panic).
+- `move_selection(compute, cx)` — computes a new `Selection` and calls `Document::set_selection`
+  (no history entry).
+
+`on_key_down` handles printable characters (when `key_char` is `Some` and no ctrl/platform/alt
+modifier is held) by calling `insert_text` through `edit_with`.
+
+`Document` gains `undo()`, `redo()`, `set_selection()`, and `pub(crate) buffer_ref()`.
+
 ## How to extend
 
 New motions/actions extend `input.rs`'s `actions!` + keymap; new layout math extends `projection`

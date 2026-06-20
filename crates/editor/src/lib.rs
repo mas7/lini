@@ -16,6 +16,8 @@ pub use element::{lines_shaped, lines_shaped_reset};
 mod view;
 pub use view::{EditorView, ScrollState};
 
+mod input;
+pub use input::default_keymap;
+
 // Filled in by later tasks:
-// mod input;     // task 7
 // mod hud;       // task 11

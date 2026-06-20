@@ -47,6 +47,26 @@ impl Document {
     pub fn version(&self) -> u64 {
         self.buffer.version()
     }
+
+    /// Undo the most recent (coalesced) edit step. Returns `true` if something was undone.
+    pub fn undo(&mut self) -> bool {
+        self.buffer.undo()
+    }
+
+    /// Redo the most recently undone edit step. Returns `true` if something was redone.
+    pub fn redo(&mut self) -> bool {
+        self.buffer.redo()
+    }
+
+    /// Replace the current selection without going through the edit history.
+    pub fn set_selection(&mut self, sel: Selection) {
+        self.buffer.set_selection(sel);
+    }
+
+    /// A reference to the underlying buffer — used by `input` to call grapheme-motion methods.
+    pub(crate) fn buffer_ref(&self) -> &Buffer {
+        &self.buffer
+    }
 }
 
 #[cfg(test)]
