@@ -13,6 +13,8 @@ grapheme/line motion primitives), `Snapshot`, `ChangeSet`/`Section`, `Transactio
 anchoring is offset-based, remapped through `ChangeSet` (no separate `Anchor` type yet). Internals
 (rope wrapping, section encoding) stay private.
 
+`TextError` carries `LengthMismatch`, `MismatchedChangeSets`, `InvertLengthMismatch`, `NotCharBoundary`, and `InvalidRange` (the change-set algebra and edit chokepoint fail loud and recoverable).
+
 ## Allowed dependencies
 
 - `lini-core` (L0 — position vocabulary)
