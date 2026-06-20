@@ -25,6 +25,21 @@ impl Snapshot {
     pub fn version(&self) -> u64 {
         self.version
     }
+
+    /// Number of lines.
+    pub fn len_lines(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    /// The text of line `row` (including its trailing line break), as a `String`.
+    pub fn line(&self, row: usize) -> String {
+        self.rope.line(row).chunks().collect()
+    }
+
+    /// The text of a byte range. `range` ends must be on char boundaries.
+    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> String {
+        self.rope.byte_slice(range).chunks().collect()
+    }
 }
 
 /// An editable text buffer backed by a rope.
@@ -99,6 +114,17 @@ impl Buffer {
     /// The whole buffer text as a `String`.
     pub fn text(&self) -> String {
         self.rope.chunks().collect::<String>()
+    }
+
+    /// The text of line `row` (including its trailing line break, per ropey), as a `String`.
+    pub fn line(&self, row: usize) -> String {
+        self.rope.line(row).chunks().collect()
+    }
+
+    /// The text of a byte range (a windowed read for rendering/search). `range` ends must be on
+    /// char boundaries.
+    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> String {
+        self.rope.byte_slice(range).chunks().collect()
     }
 
     /// The monotonic edit version.
@@ -280,6 +306,8 @@ mod tests {
         use crate::{Origin, Transaction};
         let mut b = Buffer::new("hello");
         let snap = b.snapshot();
+        assert_eq!(snap.len_bytes(), 5);
+        assert_eq!(snap.version(), 0);
         b.apply(Transaction::edit(5, 5..5, " world", Origin::Type))
             .unwrap();
         // The snapshot is readable from another thread and unaffected by the later edit.
@@ -287,6 +315,28 @@ mod tests {
         assert_eq!(s, "hello");
         assert_eq!(b.text(), "hello world");
         assert_eq!(b.version(), 1);
+    }
+
+    #[test]
+    fn line_and_byte_slice_reads() {
+        let b = Buffer::new("ab\ncd\nef");
+        assert_eq!(b.line(1), "cd\n");
+        assert_eq!(b.byte_slice(3..5), "cd");
+        let snap = b.snapshot();
+        assert_eq!(snap.len_lines(), 3);
+        assert_eq!(snap.line(2), "ef");
+        assert_eq!(snap.byte_slice(0..2), "ab");
+    }
+
+    #[test]
+    fn apply_with_explicit_selection_overrides_mapping() {
+        use crate::{Origin, Selection, Transaction};
+        let mut b = Buffer::new("hello");
+        let mut tx = Transaction::edit(5, 5..5, "!", Origin::Command);
+        tx.selection = Some(Selection::cursor(0)); // explicit selection wins over auto-mapping
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "hello!");
+        assert_eq!(b.selection().primary().head, 0);
     }
 
     proptest::proptest! {
