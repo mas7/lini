@@ -333,18 +333,10 @@ fn check_layering(root: &Path, out: &mut Vec<Violation>) {
             )));
             continue;
         };
-        // Collect internal (`lini-*`) deps across normal, dev, and build dependency tables.
+        // Collect internal (`lini-*`) deps across all dependency tables (review H6).
         let mut internal_deps: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
-        for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            if let Some(t) = manifest.get(table_name).and_then(|d| d.as_table()) {
-                for k in t.keys() {
-                    if let Some(internal) = k.strip_prefix("lini-") {
-                        internal_deps.insert(internal.to_string());
-                    }
-                }
-            }
-        }
+        collect_internal_deps(&manifest, &mut internal_deps);
         if internal_deps.is_empty() {
             // No internal deps in any table — the layering law has no edge to check here.
             // NOTE (deliberate limitation): a crate absent from LAYERS but with no internal deps
@@ -386,6 +378,44 @@ fn check_layering(root: &Path, out: &mut Vec<Violation>) {
                 out.push(Violation(format!(
                     "crate `{name}` depends on `{internal}` but its charter 'Allowed dependencies' does not mention it"
                 )));
+            }
+        }
+    }
+}
+
+/// Collect every internal (`lini-*`) dependency of a manifest by its *package name*, recursing into
+/// `[target.'cfg(..)'.{dependencies,dev-dependencies,build-dependencies}]` as well as the three
+/// top-level tables. Each dep resolves to its package name: `package = "lini-…"` when present, else
+/// the table key (review H6: `[target.*]` tables and renamed deps both evaded the old scan).
+fn collect_internal_deps(manifest: &toml::Table, out: &mut std::collections::BTreeSet<String>) {
+    /// Scan one `[*dependencies]` table, resolving each entry to its package name.
+    fn scan_table(t: &toml::Table, out: &mut std::collections::BTreeSet<String>) {
+        for (key, val) in t {
+            // The effective package name is `package = "…"` if given, else the table key.
+            let pkg = val
+                .as_table()
+                .and_then(|d| d.get("package"))
+                .and_then(|p| p.as_str())
+                .unwrap_or(key.as_str());
+            if let Some(internal) = pkg.strip_prefix("lini-") {
+                out.insert(internal.to_string());
+            }
+        }
+    }
+    for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(t) = manifest.get(table_name).and_then(|d| d.as_table()) {
+            scan_table(t, out);
+        }
+    }
+    // Recurse into [target.'cfg(..)'.{...}] tables.
+    if let Some(target) = manifest.get("target").and_then(|t| t.as_table()) {
+        for cfg in target.values() {
+            if let Some(cfg_t) = cfg.as_table() {
+                for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(t) = cfg_t.get(table_name).and_then(|d| d.as_table()) {
+                        scan_table(t, out);
+                    }
+                }
             }
         }
     }
@@ -756,6 +786,66 @@ mod tests {
                 && v.0.contains("fs")
                 && v.0.contains("not allowed")),
             "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn target_specific_internal_dep_is_governed() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "text", &[]); // L1
+                                           // core (L0) hides an upward dep on text under a [target.*] table.
+        let cdir = root.join("crates/core");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(
+            cdir.join("Cargo.toml"),
+            "[package]\nname=\"lini-core\"\nversion=\"0.0.0\"\n\n[target.'cfg(unix)'.dependencies]\nlini-text = { path = \"../text\" }\n",
+        ).unwrap();
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\n"));
+            if *s == "Allowed dependencies" {
+                charter.push_str("- lini-text\n\n");
+            } else {
+                charter.push_str("body\n\n");
+            }
+        }
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("core") && v.0.contains("text")),
+            "target-table evasion missed: {vs:?}"
+        );
+    }
+
+    #[test]
+    fn renamed_internal_dep_is_governed() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "text", &[]); // L1
+                                           // core depends on text but renames the table key to hide the lini- prefix.
+        let cdir = root.join("crates/core");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(
+            cdir.join("Cargo.toml"),
+            "[package]\nname=\"lini-core\"\nversion=\"0.0.0\"\n\n[dependencies]\nrenamed = { package = \"lini-text\", path = \"../text\" }\n",
+        ).unwrap();
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\n"));
+            if *s == "Allowed dependencies" {
+                charter.push_str("- lini-text\n\n");
+            } else {
+                charter.push_str("body\n\n");
+            }
+        }
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("core") && v.0.contains("text")),
+            "rename evasion missed: {vs:?}"
         );
     }
 
