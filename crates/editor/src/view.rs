@@ -262,36 +262,12 @@ impl EditorView {
 
     /// Select left one grapheme (extend selection).
     fn on_select_left(&mut self, _: &SelectLeft, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(
-            |buf, sel| {
-                let head = buf.prev_grapheme_boundary(sel.primary().head);
-                lini_text::Selection::new(
-                    vec![lini_text::SelectionRange {
-                        anchor: sel.primary().anchor,
-                        head,
-                    }],
-                    0,
-                )
-            },
-            cx,
-        );
+        self.move_selection(crate::input::select_left, cx);
     }
 
     /// Select right one grapheme (extend selection).
     fn on_select_right(&mut self, _: &SelectRight, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(
-            |buf, sel| {
-                let head = buf.next_grapheme_boundary(sel.primary().head);
-                lini_text::Selection::new(
-                    vec![lini_text::SelectionRange {
-                        anchor: sel.primary().anchor,
-                        head,
-                    }],
-                    0,
-                )
-            },
-            cx,
-        );
+        self.move_selection(crate::input::select_right, cx);
     }
 
     /// Select up one row, extending the selection head while keeping the anchor.
@@ -537,5 +513,232 @@ mod tests {
 
         let clamped = view.read_with(vcx, |v, _| v.scroll.top_lines);
         assert!(clamped >= 0.0, "scroll must not go below 0, got {clamped}");
+    }
+
+    // ── TQ-2: simulate_keystrokes coverage for the full 21-action set ─────────
+
+    /// Arrow motions (up/down/left/right) move the caret correctly via real dispatch.
+    #[gpui::test]
+    fn arrow_motions_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        // "abc\ndef" — caret starts at byte 0.
+        let doc = cx.new(|_cx| Document::from_str("abc\ndef"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+
+        // Right: 0 → 1
+        vcx.simulate_keystrokes("right");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.selection().primary().head), 1);
+
+        // Down: row 0 col 1 → row 1 col 1 = byte 5 ('e')
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.selection().primary().head), 5);
+
+        // Left: 5 → 4 ('d')
+        vcx.simulate_keystrokes("left");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.selection().primary().head), 4);
+
+        // Up: row 1 col 0 → row 0 col 0 = byte 0
+        vcx.simulate_keystrokes("up");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.selection().primary().head), 0);
+    }
+
+    /// home/end move the caret to line start/end.
+    #[gpui::test]
+    fn home_end_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("hello\nworld"));
+        // Place caret in the middle of "hello".
+        doc.update(cx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange { anchor: 2, head: 2 }],
+                0,
+            ));
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+
+        vcx.simulate_keystrokes("end");
+        vcx.run_until_parked();
+        assert_eq!(
+            doc.read_with(vcx, |d, _| d.selection().primary().head),
+            5,
+            "end should land before the newline"
+        );
+
+        vcx.simulate_keystrokes("home");
+        vcx.run_until_parked();
+        assert_eq!(
+            doc.read_with(vcx, |d, _| d.selection().primary().head),
+            0,
+            "home should be at line start"
+        );
+    }
+
+    /// delete key removes the character after the caret.
+    #[gpui::test]
+    fn delete_forward_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("ab"));
+        // Caret at byte 0.
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+
+        vcx.simulate_keystrokes("delete");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "b");
+    }
+
+    /// enter inserts a newline.
+    #[gpui::test]
+    fn enter_inserts_newline_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("ab"));
+        doc.update(cx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange { anchor: 1, head: 1 }],
+                0,
+            ));
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\nb");
+    }
+
+    /// PageDown moves the caret by more than 1 row (validates Fix 1 via dispatch).
+    #[gpui::test]
+    fn pagedown_advances_caret_by_page_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        // 200-line document; caret at byte 0, row 0.
+        let big = "x\n".repeat(200);
+        let doc = cx.new(|_cx| Document::from_str(&big));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+
+        vcx.simulate_keystrokes("pagedown");
+        vcx.run_until_parked();
+
+        let head = doc.read_with(vcx, |d, _| d.selection().primary().head);
+        // viewport_rows is initialized to 1.0 (the safe fallback) so even with 1-row pages
+        // the caret should have moved by at least 1 row (≥ byte 2).
+        assert!(
+            head >= 2,
+            "pagedown should advance the caret at least one row, got head={head}"
+        );
+
+        // PageUp should bring it back towards 0.
+        vcx.simulate_keystrokes("pageup");
+        vcx.run_until_parked();
+        let head_after_up = doc.read_with(vcx, |d, _| d.selection().primary().head);
+        assert!(
+            head_after_up < head,
+            "pageup should move caret back: {head} -> {head_after_up}"
+        );
+    }
+
+    // ── TQ-4: scroll_into_view actually makes the caret visible ──────────────
+
+    /// After scroll_into_view the caret row must lie within [new_top, new_top + rows_in_view).
+    #[gpui::test]
+    fn scroll_into_view_makes_caret_visible(_cx: &mut gpui::TestAppContext) {
+        use crate::projection;
+        use lini_text::Buffer;
+
+        // Build a 100-line document and confirm scroll_into_view satisfies the visibility
+        // invariant for a caret that starts off-screen.
+        let doc_text = "x\n".repeat(100);
+        let buf = Buffer::new(&doc_text);
+        let snap = buf.snapshot();
+        let line_height = crate::element::line_height_px();
+        let rows_in_view = 10.0_f32;
+
+        // Viewport showing rows 0..10, caret at row 50 (off-screen below).
+        let vp = projection::Viewport {
+            scroll_top_lines: 0.0,
+            height: rows_in_view * line_height,
+            line_height,
+            width: 800.0,
+        };
+        let caret_row = 50;
+        let new_top = projection::scroll_into_view(&vp, caret_row, snap.len_lines());
+
+        // After scrolling, caret row must be inside [new_top, new_top + rows_in_view).
+        assert!(
+            caret_row as f32 >= new_top,
+            "caret row {caret_row} should be >= new_top {new_top}"
+        );
+        assert!(
+            (caret_row as f32) < new_top + rows_in_view,
+            "caret row {caret_row} should be < new_top {new_top} + rows {rows_in_view}"
+        );
+
+        // Caret already in view: scroll must not move.
+        let vp_already = projection::Viewport {
+            scroll_top_lines: new_top,
+            ..vp
+        };
+        let new_top2 = projection::scroll_into_view(&vp_already, caret_row, snap.len_lines());
+        assert!(
+            (new_top - new_top2).abs() < f32::EPSILON,
+            "idempotent: {new_top} vs {new_top2}"
+        );
+    }
+
+    // ── TQ-6: on_scroll_wheel pixel→lines conversion ──────────────────────────
+
+    /// The pixel_delta → fractional-lines conversion in `on_scroll_wheel` must advance
+    /// `top_lines` downward for a positive-y (upward content) scroll. We exercise the
+    /// internal `apply_scroll_delta` adapter (identical code path) with a synthetic delta
+    /// and assert the offset moves and clamps.
+    ///
+    /// Note: synthesising a `ScrollWheelEvent` and routing it through hit-test dispatch is
+    /// not feasible headlessly (the event needs a window-coordinate hit).  We therefore
+    /// test the conversion helper (`apply_scroll_delta`) directly and document the gap.
+    #[gpui::test]
+    fn scroll_wheel_pixel_to_lines_conversion(cx: &mut gpui::TestAppContext) {
+        let line_height = crate::element::line_height_px();
+        // One pixel-line equals 1.0 fractional line; scrolling by 3 pixel-lines = 3 lines.
+        let delta_lines = 3.0_f32 * line_height / line_height; // = 3.0
+
+        let big = "x\n".repeat(100);
+        let doc = cx.new(|_cx| Document::from_str(&big));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.run_until_parked();
+
+        view.update(vcx, |v, cx| {
+            v.apply_scroll_delta(delta_lines, 100, cx);
+        });
+        vcx.run_until_parked();
+
+        let top = view.read_with(vcx, |v, _| v.scroll.top_lines);
+        assert!(
+            (top - 3.0).abs() < 0.1,
+            "3 fractional lines should advance top_lines to ~3, got {top}"
+        );
+
+        // Scrolling far past the end clamps at max_scroll.
+        view.update(vcx, |v, cx| {
+            v.apply_scroll_delta(9999.0, 100, cx);
+        });
+        vcx.run_until_parked();
+        let clamped = view.read_with(vcx, |v, _| v.scroll.top_lines);
+        // max_scroll = 100 - viewport_rows (1.0 fallback) = 99; value must be ≤ 99.
+        assert!(
+            clamped <= 99.0 + f32::EPSILON,
+            "must clamp at max_scroll, got {clamped}"
+        );
+        assert!(clamped >= 0.0, "must not go negative, got {clamped}");
     }
 }

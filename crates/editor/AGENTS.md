@@ -12,13 +12,21 @@ scroll-into-view) and the thin GPUI element/view/input glue. It does NOT own syn
 
 ## Public API contract
 
-- `Document` (wraps `text::Buffer`; `apply(Transaction) -> Result<ChangeSet, TextError>`,
-  `snapshot() -> Snapshot`, `selection()`, `version()`) — the durable State, held by the view as
-  `Entity<Document>`.
-- `EditorView` (`impl Render`) and `EditorView::new(Entity<Document>, &mut Window, &mut Context)`; `ScrollState` (ephemeral scroll offset, `top_lines: f32`).
+- `Document` (wraps `text::Buffer`):
+  - `Document::empty()` / `Document::from_str(&str)` — constructors.
+  - `apply(Transaction) -> Result<ChangeSet, TextError>` — the single edit chokepoint.
+  - `snapshot() -> Snapshot` — cheap O(1) immutable clone for off-thread reads.
+  - `selection() -> &Selection` / `set_selection(Selection)` — read/write ephemeral cursor state.
+  - `version() -> u64` — monotonic edit counter.
+  - `undo() -> bool` / `redo() -> bool` — history navigation.
+  - `pub(crate) buffer_ref() -> &Buffer` — crate-internal rope access.
+- `EditorView` (`impl Render`) and `EditorView::new(Entity<Document>, &mut Window, &mut Context)`;
+  `ScrollState` (ephemeral scroll offset, `top_lines: f32`).
 - `projection` (pure, no gpui): `Viewport`, `VisibleRows`, `visible_rows`, `row_top`, `caret_cell`,
   `selection_spans_for_row`, `scroll_into_view` — framework-free, proptested.
-- The `actions!` set and the Phase-2 keymap are internal; only the view is mounted by the binary.
+- `default_keymap() -> Vec<KeyBinding>` — the hardcoded Phase-2 keymap; call in `main.rs` and tests.
+- `clamp_scroll(proposed: f32, line_count: usize, rows_in_view: f32) -> f32` — pure scroll helper.
+- The `actions!` set and `EditorElement` are internal; only the view is mounted by the binary.
   `EditorElement` is internal (constructed by the view), mirroring Zed (`id() -> None`, durable
   state in the entity).
 - `lines_shaped()` / `lines_shaped_reset()` are exposed ONLY under `#[cfg(any(test, feature =
@@ -26,12 +34,20 @@ scroll-into-view) and the thin GPUI element/view/input glue. It does NOT own syn
 
 ## Allowed dependencies
 
+The layering law (AGENTS.md Constitution + `xtask CRATE_DEPS`) permits `editor` to depend on
+`core`, `text`, `syntax`, and `commands`. Phase 2 uses only `core` + `text`; `syntax` (highlighting)
+arrives in Phase 3, `commands` in Phase 5.
+
+Currently used:
 - `lini-core` (L0 — `Point`, latency value types)
 - `lini-text` (L1 — `Buffer`, `Snapshot`, `Transaction`, `ChangeSet`, `Selection`, `motion`,
   `TextSlice`, `TextError`)
 - `gpui`, `gpui_platform` (the GPU framework; pinned at the workspace rev)
 - dev: `proptest`, `criterion`
-- (`syntax`/`commands` are NOT dependencies yet — added when those crates exist.)
+
+Permitted but not yet added:
+- `lini-syntax` (L2 — arrives Phase 3)
+- `lini-commands` (L3 — arrives Phase 5)
 
 ## Invariants
 
@@ -150,19 +166,20 @@ cursor motion or edit, without an extra `cx.notify()` on unchanged state.
 
 `input.rs` owns:
 
-- The `actions!` set (19 actions: `MoveLeft/Right/Up/Down`, `WordLeft/Right`, `LineStart/End`,
+- The `actions!` set: **21 actions** — `MoveLeft/Right/Up/Down`, `WordLeft/Right` (dormant
+  placeholders; move one grapheme for now, Phase-2.5 word-boundary logic pending), `LineStart/End`,
   `DocStart/End`, `SelectLeft/Right/Up/Down`, `Backspace`, `DeleteForward`, `InsertNewline`,
-  `Undo`, `Redo`).
+  `Undo`, `Redo`, `PageUp`, `PageDown`. (`PageUp`/`PageDown` were added in the scrolling task;
+  the original count of 19 did not include them.)
 - `default_keymap() -> Vec<KeyBinding>` — the hardcoded Phase-2 keymap; called in `main.rs` and
   in tests via `cx.bind_keys(default_keymap())`.
 - Pure translation functions (`insert_text`, `backspace`, `delete_forward`, `move_left`,
-  `move_right`, `move_vertical`, `line_start`, `line_end`, `doc_start`, `doc_end`) — all take
-  `&Buffer` + `&Selection`, return `Transaction` or `Selection`; fully headless unit-testable.
-  `move_vertical(buf, sel, delta, extend)` implements true row-by-row motion via
-  `buf.byte_to_point` → adjust row → `buf.point_to_byte` → `buf.clip_to_grapheme`; the target
-  column is clamped to the target line's byte length and then snapped to the nearest grapheme
-  boundary, so the caret never lands mid-grapheme.  Goal-column memory (preserving the widest
-  column across a sequence of moves through short intervening lines) is deferred to a later phase.
+  `move_right`, `select_left`, `select_right`, `move_vertical`, `line_start`, `line_end`,
+  `doc_start`, `doc_end`, `clamp_scroll`) — all take `&Buffer` + `&Selection`, return `Transaction`
+  or `Selection`; fully headless unit-testable.
+  `move_vertical(buf, sel, delta: isize, extend)` honors the FULL magnitude of `delta` (so page
+  motions work), clamps the target column to the line's CONTENT end (before any trailing `\n`),
+  then snaps to a grapheme boundary.  Goal-column memory is deferred to a later phase.
 
 `EditorView` wires these via two helper methods, with `MoveUp`/`MoveDown` (↑/↓) and
 `SelectUp`/`SelectDown` (shift+↑/↓) using `move_vertical` for true row-by-row motion:
