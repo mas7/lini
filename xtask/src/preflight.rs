@@ -1122,4 +1122,18 @@ mod tests {
             "bare-substring drift evasion missed: {vs:?}"
         );
     }
+
+    #[test]
+    fn config_may_depend_on_core_only() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "config", &["core"]); // L1 -> L0 allowed
+        let vs = check_layering_only(root);
+        assert!(
+            !vs.iter()
+                .any(|v| v.0.contains("crate `config`") && v.0.contains("not allowed")),
+            "config->core should be allowed, got {vs:?}"
+        );
+    }
 }
