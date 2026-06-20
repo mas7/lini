@@ -437,9 +437,15 @@ spec→plan→implement cycle, with this spec as the umbrella.
   auto-scroll. Gate held: deterministic lines-shaped assertion (≤16 visible rows shaped regardless
   of file size) passes in CI; 120 Hz confirmed manually on ProMotion. Deferred to later phases:
   syntax highlighting (Phase 3), file explorer/tabs (Phase 4), mouse selection, IME (Phase 2.5).
-- **Phase 3 — Syntax highlighting.** `syntax` (tree-sitter, `.scm`, snapshots, bit-packed tokens,
-  theme→style) + the 8 bundled languages, off-thread on snapshots; `config` themes/tokens. **Gate:**
-  golden highlights per language; re-highlight within budget; degraded mode verified.
+- **Phase 3 — Syntax highlighting.** ✓ **LANDED.** `syntax` (L2) + `config` (L1): 11 grammar
+  crates covering 12 `LanguageId` variants (Rust, TypeScript, Tsx, JavaScript, Python, Go, C, Json,
+  Markdown, Php, Html, Css — `tree-sitter-typescript` covers both TS and TSX), off-thread
+  incremental parse on `Snapshot`s (cancellable via generation supersession), viewport-bounded
+  highlight (16 KB chunk + match-limit 64), multi-run `TextRun` shaping in `editor`, degraded mode
+  (>4 MiB or >32 KiB line). `EditorSyntax` (scheduling + shaping seam) lives in `editor`; the
+  engine is in `syntax`. **Deferred:** injections (multi-layer), multi-theme switching (Phase 5).
+  **Gate held:** golden highlights per language; `prepaint_shapes_only_visible_rows` re-confirmed
+  ≤16 with syntax active.
 - **Phase 4 — Workspace, explorer, files.** `fs` (provider, `ignore`, `notify`); `workbench` explorer
   (lazy, virtualized, live), open-folder/open-file, tabs + split panes (shared buffer, two views).
   **Gate:** explorer + split flows tested.

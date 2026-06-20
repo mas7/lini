@@ -41,6 +41,13 @@ impl Snapshot {
         crate::rope_ops::byte_slice(&self.rope, range)
     }
 
+    /// The rope chunk containing `byte`, plus that chunk's start byte (total; clamps). The chunk is
+    /// a borrowed `&str`; concatenating the chunks from 0 reconstructs the text. Feeds the
+    /// tree-sitter chunked parse callback without materializing the whole document.
+    pub fn chunk_at_byte(&self, byte: usize) -> (&str, usize) {
+        crate::rope_ops::chunk_at_byte(&self.rope, byte)
+    }
+
     /// Byte offset → char index (total; clamps). See [`crate::Buffer::byte_to_char`].
     pub fn byte_to_char(&self, byte: usize) -> usize {
         crate::rope_ops::byte_to_char(&self.rope, byte)
@@ -488,6 +495,43 @@ mod tests {
             proptest::prop_assert_eq!(b.byte_to_point(probe), s.byte_to_point(probe));
             let p = lini_core::Point { row: probe, col: probe };
             proptest::prop_assert_eq!(b.point_to_byte(p), s.point_to_byte(p));
+        }
+    }
+
+    #[test]
+    fn chunk_at_byte_returns_chunk_and_start() {
+        let b = Buffer::new("hello world");
+        let snap = b.snapshot();
+        let (chunk, start) = snap.chunk_at_byte(0);
+        assert!(start == 0);
+        assert!(chunk.starts_with("hello")); // a small doc is one chunk
+                                             // The chunk at byte 6 contains byte 6, and start <= 6 < start + chunk.len().
+        let (chunk6, start6) = snap.chunk_at_byte(6);
+        assert!(start6 <= 6 && 6 < start6 + chunk6.len());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn chunks_concatenate_to_text_and_contain_their_byte(
+            doc in "[a-zé€😀\n ]{0,400}", probe in 0usize..400
+        ) {
+            let b = Buffer::new(&doc);
+            let snap = b.snapshot();
+            // 1) Walking chunk-by-chunk from 0 reconstructs the whole text.
+            let mut acc = String::new();
+            let mut at = 0usize;
+            while at < snap.len_bytes() {
+                let (chunk, start) = snap.chunk_at_byte(at);
+                proptest::prop_assert!(start <= at);
+                acc.push_str(&chunk[at - start..]);
+                at = start + chunk.len();
+            }
+            proptest::prop_assert_eq!(acc, doc.clone());
+            // 2) For any in-range byte, the returned chunk contains it.
+            if probe < snap.len_bytes() {
+                let (chunk, start) = snap.chunk_at_byte(probe);
+                proptest::prop_assert!(start <= probe && probe < start + chunk.len());
+            }
         }
     }
 

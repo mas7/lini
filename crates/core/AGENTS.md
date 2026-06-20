@@ -17,6 +17,10 @@ newtypes `ByteOffset`, `CharOffset`, `Utf16Offset`. All are `Copy` value types. 
 `DurationNanos(u64)` and `LatencyHistogram` (`new`, `record`, `percentile`, `merge`, `count`) —
 log-bucketed, clock-free.
 
+`StyleId(u32)` (+ `StyleId::DEFAULT` = 0 = unstyled) — a theme-agnostic style handle; `syntax`
+produces them (grammar capture → `StyleId`), `config` resolves them to concrete styles (spec D6).
+No new dependency (still L0).
+
 ## Allowed dependencies
 
 None. `core` is layer L0 and depends on no other crate (internal or external) in Phase 1.

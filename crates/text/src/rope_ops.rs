@@ -76,6 +76,15 @@ pub(crate) fn byte_to_point(rope: &Rope, byte: usize) -> lini_core::Point {
     }
 }
 
+/// The rope chunk containing `byte`, with the chunk's start byte. For a one-past-the-end `byte`
+/// ropey returns the last chunk (we clamp to `len_bytes` first, matching the other total accessors).
+/// Used by `syntax`'s parser callback to feed the rope chunk-by-chunk (no whole-document `String`).
+pub(crate) fn chunk_at_byte(rope: &Rope, byte: usize) -> (&str, usize) {
+    let byte = byte.min(rope.len_bytes());
+    let (chunk, chunk_byte_idx, _chunk_char_idx, _chunk_line_idx) = rope.chunk_at_byte(byte);
+    (chunk, chunk_byte_idx)
+}
+
 /// `Point` → byte offset, clamping `row` to a real line and `col` to that line's byte length.
 pub(crate) fn point_to_byte(rope: &Rope, p: lini_core::Point) -> usize {
     let row = p.row.min(rope.len_lines().saturating_sub(1));

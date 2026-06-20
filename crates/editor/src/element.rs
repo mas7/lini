@@ -5,9 +5,11 @@
 //! module accepts GPUI directly (the seam is core/projection, not a wrapper — spec D5); it converts
 //! `f32` logical pixels ↔ `gpui::Pixels` at the boundary.
 //!
-//! Plain text only at Phase 2: one uniform `TextRun`, no syntax (Phase 3). The caret quad is painted
-//! in task 8 (this module) at `row_top` × the shaped line's byte-column→x; selection highlights
-//! arrive in task 9 via `projection::selection_spans_for_row` and the shaped line's `x_for_index`.
+//! Phase 3: `prepaint` maps each visible row's token runs (from the `TokenCache`) to multiple
+//! `gpui::TextRun`s colored via `theme.style(run.style)`. A single-chunk Cow fast path borrows the
+//! rope slice (no per-frame String for single-chunk lines — INT-1). The caret quad is painted in
+//! task 8 (this module) at `row_top` × the shaped line's byte-column→x; selection highlights arrive
+//! in task 9 via `projection::selection_spans_for_row` and the shaped line's `x_for_index`.
 
 use crate::document::Document;
 use crate::projection::{self, Viewport};
@@ -15,6 +17,11 @@ use gpui::{
     App, Bounds, Element, Entity, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement,
     LayoutId, Pixels, ShapedLine, Style, TextAlign, TextRun, Window,
 };
+
+/// A cheaply-cloned closure that maps a document row index to its token runs for this frame.
+/// Wrapping in `Rc<dyn Fn>` avoids a per-row heap allocation while keeping the element type-erased.
+/// The type alias prevents `clippy::type_complexity` on the field and parameter.
+pub type SyntaxRuns = std::rc::Rc<dyn Fn(usize) -> Vec<lini_syntax::TokenRun>>;
 
 // Deterministic "lines shaped" probe: incremented once per line shaped in `prepaint`. The
 // virtualization gate asserts this is `<= visible_rows + margin` regardless of document size,
@@ -121,20 +128,31 @@ pub struct EditorElement {
     /// Shared cell: `prepaint` writes `height / line_height` here so the view can read the current
     /// number of rows in view for scroll clamping and page-motion without duplicating the math.
     viewport_rows: std::rc::Rc<std::cell::Cell<f32>>,
+    /// Per-row token-run provider. `None` when the view is in plain-text mode (no language/syntax).
+    /// Each call returns the token runs for that document row (cheaply cloned from the cache).
+    syntax_runs: Option<SyntaxRuns>,
+    /// The active theme for resolving `StyleId → Hsla` during run building.
+    theme: std::rc::Rc<lini_config::Theme>,
 }
 
 impl EditorElement {
     /// Build an element for `document` at scroll offset `scroll_top_lines` (fractional rows).
     /// `viewport_rows` is a shared cell written by `prepaint` so the view can read it.
+    /// `syntax_runs` is `Some` when syntax is active (see [`SyntaxRuns`]); `None` for plain text.
+    /// `theme` is used to resolve token style IDs to colors each frame.
     pub fn new(
         document: Entity<Document>,
         scroll_top_lines: f32,
         viewport_rows: std::rc::Rc<std::cell::Cell<f32>>,
+        syntax_runs: Option<SyntaxRuns>,
+        theme: std::rc::Rc<lini_config::Theme>,
     ) -> Self {
         Self {
             document,
             scroll_top_lines,
             viewport_rows,
+            syntax_runs,
+            theme,
         }
     }
 
@@ -209,26 +227,34 @@ impl Element for EditorElement {
         let mut shaped = Vec::with_capacity(visible.end.saturating_sub(visible.start));
         let mut row_line_starts = Vec::with_capacity(visible.end.saturating_sub(visible.start));
         for row in visible.start..visible.end {
-            row_line_starts.push(snap.point_to_byte(lini_core::Point { row, col: 0 }));
-            // Zero-copy per-line read (1.5 TextSlice). `Snapshot::line` includes the row's trailing
-            // line break; `shape_line` panics on a newline, so strip it before shaping.
-            let raw: String = snap.line(row).chunks().collect();
-            let line = strip_line_break(&raw);
-            // One uniform TextRun (no syntax yet). An empty line shapes from an empty run set.
-            let runs: Vec<TextRun> = if line.is_empty() {
-                Vec::new()
+            let line_start = snap.point_to_byte(lini_core::Point { row, col: 0 });
+            row_line_starts.push(line_start);
+            let line_end = if row + 1 < line_count {
+                snap.point_to_byte(lini_core::Point {
+                    row: row + 1,
+                    col: 0,
+                })
             } else {
-                vec![TextRun {
-                    len: line.len(),
-                    font: font.clone(),
-                    color: FOREGROUND,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                }]
+                snap.len_bytes()
             };
+            // INT-1: single-chunk fast path borrows the rope slice (no per-frame String for the
+            // common case); multi-chunk lines fall back to a collected String.
+            // `strip_line_break` removes the trailing break either way.
+            let (chunk, chunk_start) = snap.chunk_at_byte(line_start);
+            let raw: std::borrow::Cow<str> = if chunk_start + chunk.len() >= line_end {
+                std::borrow::Cow::Borrowed(&chunk[line_start - chunk_start..line_end - chunk_start])
+            } else {
+                std::borrow::Cow::Owned(snap.line(row).chunks().collect())
+            };
+            let line = strip_line_break(raw.as_ref());
+            let token_runs = self
+                .syntax_runs
+                .as_ref()
+                .map(|f| f(row))
+                .unwrap_or_default();
+            let runs = build_text_runs(&token_runs, line, &self.theme, &font);
             let shaped_line = window.text_system().shape_line(
-                line.to_owned().into(),
+                gpui::SharedString::from(line.to_owned()),
                 Pixels::from(FONT_SIZE_PX),
                 &runs,
                 None,
@@ -345,6 +371,86 @@ fn strip_line_break(line: &str) -> &str {
         .unwrap_or(line)
 }
 
+/// Convert a `lini_config::Rgba` (u8 channels) to a `gpui::Hsla` for use in `TextRun::color`.
+/// `gpui::Rgba` stores channels as `f32` in [0, 1]; `From<gpui::Rgba> for gpui::Hsla` is provided
+/// by GPUI and handles the HSL conversion.
+fn rgba_to_hsla(c: lini_config::Rgba) -> Hsla {
+    gpui::Rgba {
+        r: c.r as f32 / 255.0,
+        g: c.g as f32 / 255.0,
+        b: c.b as f32 / 255.0,
+        a: c.a as f32 / 255.0,
+    }
+    .into()
+}
+
+/// Build the `TextRun` list for one visible row.
+///
+/// - Empty line → zero runs (GPUI accepts an empty run set for an empty line).
+/// - No token runs (plain text or cache miss) → one uniform foreground run.
+/// - With token runs → one run per non-empty token span (clamped to `line.len()`); a trailing
+///   DEFAULT run fills any gap left if the cache underruns the line.
+///
+/// Run lengths are always clamped so their sum equals `line.len()`. This makes the function safe
+/// against a stale cache (e.g. a cache built before the last edit lands on the UI thread).
+pub(crate) fn build_text_runs(
+    token_runs: &[lini_syntax::TokenRun],
+    line: &str,
+    theme: &lini_config::Theme,
+    font: &Font,
+) -> Vec<TextRun> {
+    if line.is_empty() {
+        return Vec::new();
+    }
+    if token_runs.is_empty() {
+        return vec![TextRun {
+            len: line.len(),
+            font: font.clone(),
+            color: FOREGROUND,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+    }
+    let mut runs = Vec::with_capacity(token_runs.len() + 1);
+    let mut used = 0usize;
+    for tr in token_runs {
+        if used >= line.len() {
+            break;
+        }
+        let len = (tr.len as usize).min(line.len() - used);
+        if len == 0 {
+            continue;
+        }
+        let color = if tr.style == lini_core::StyleId::DEFAULT {
+            FOREGROUND
+        } else {
+            rgba_to_hsla(theme.style(tr.style).color)
+        };
+        runs.push(TextRun {
+            len,
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+        used += len;
+    }
+    // Fill any gap if the cache underruns the line (stale-cache safety).
+    if used < line.len() {
+        runs.push(TextRun {
+            len: line.len() - used,
+            font: font.clone(),
+            color: FOREGROUND,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    runs
+}
+
 /// Log a line-paint error without panicking (the editor must never crash on a draw hiccup). Takes a
 /// `Display` (gpui's `paint` returns `anyhow::Error`, which is `Display`) so this module needs no
 /// direct `anyhow` dependency.
@@ -417,6 +523,8 @@ mod tests {
                 doc.clone(),
                 0.0,
                 std::rc::Rc::new(std::cell::Cell::new(1.0)),
+                None,
+                std::rc::Rc::new(lini_config::default_dark_theme()),
             )
         });
         lines_shaped()
@@ -488,5 +596,53 @@ mod tests {
             "row 50 must be hidden in [{}, {})",
             vr.start, vr.end
         );
+    }
+
+    // ── Phase 3: build_text_runs unit tests ──────────────────────────────────
+
+    /// A colored line (keyword run + two default runs) must produce multiple TextRuns whose lengths
+    /// tile the whole line exactly. This is the multi-run shaping contract.
+    #[test]
+    fn colored_line_yields_multiple_text_runs() {
+        let theme = lini_config::default_dark_theme();
+        let kw = theme.resolve("keyword");
+        let token_runs = vec![
+            lini_syntax::TokenRun { style: kw, len: 2 },
+            lini_syntax::TokenRun {
+                style: lini_core::StyleId::DEFAULT,
+                len: 1,
+            },
+            lini_syntax::TokenRun {
+                style: lini_core::StyleId::DEFAULT,
+                len: 1,
+            },
+        ];
+        let runs = build_text_runs(&token_runs, "fn x", &theme, &Font::default());
+        assert!(
+            runs.len() > 1,
+            "a colored line must shape into multiple runs, got {}",
+            runs.len()
+        );
+        let total: usize = runs.iter().map(|r| r.len).sum();
+        assert_eq!(total, "fn x".len(), "runs must tile the whole line");
+    }
+
+    /// No syntax → exactly one foreground run covering the full line.
+    #[test]
+    fn no_syntax_yields_single_foreground_run() {
+        let theme = lini_config::default_dark_theme();
+        let line = "hello world";
+        let runs = build_text_runs(&[], line, &theme, &Font::default());
+        assert_eq!(runs.len(), 1, "no syntax -> exactly one run");
+        assert_eq!(runs[0].len, line.len());
+        assert_eq!(runs[0].color, FOREGROUND);
+    }
+
+    /// An empty line must produce zero runs (GPUI accepts an empty run set for empty lines).
+    #[test]
+    fn empty_line_yields_zero_runs() {
+        let theme = lini_config::default_dark_theme();
+        let runs = build_text_runs(&[], "", &theme, &Font::default());
+        assert_eq!(runs.len(), 0, "empty line -> zero runs");
     }
 }

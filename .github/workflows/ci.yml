@@ -47,6 +47,13 @@ jobs:
         # needed for the standard build. If a future runner drops Xcode, add:
         #   --features lini-editor/runtime_shaders
         # to this step and the Test step to compile Metal shaders at runtime instead.
+        #
+        # lini-syntax (L2, Phase 3): a cold build also compiles 11 C grammar crates via their
+        # build scripts (tree-sitter-rust/typescript/javascript/python/go/c/json/md/php/html/css).
+        # These are cached via the cargo registry + target/ after the first run (same rust-cache
+        # above). An ABI mismatch between tree-sitter core and any grammar crate surfaces as a
+        # set_language failure and is caught by lini-syntax's golden integration tests
+        # (*_grammar_loads_without_abi_panic); lini-syntax is covered by cargo build/test --workspace.
         run: cargo build --workspace
       - name: Test
         # gpui::test annotated smokes run headlessly via gpui_platform's headless test context

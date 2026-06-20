@@ -13,13 +13,16 @@ use crate::input::{
     MoveLeft, MoveRight, MoveUp, PageDown, PageUp, Redo, SelectDown, SelectLeft, SelectRight,
     SelectUp, Undo, WordLeft, WordRight,
 };
+use crate::syntax_state::EditorSyntax;
 use gpui::{
     div, prelude::*, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Render,
     ScrollWheelEvent, Window,
 };
+use lini_config::Theme;
 #[cfg(feature = "dev-hud")]
 use lini_core::latency::{DurationNanos, LatencyHistogram};
-use lini_text::Transaction;
+use lini_syntax::LanguageId;
+use lini_text::{ChangeSet, Snapshot, Transaction};
 
 /// Ephemeral scroll state: the vertical offset in fractional lines (whole = top row).
 #[derive(Debug, Clone, Copy, Default)]
@@ -39,6 +42,11 @@ pub struct EditorView {
     /// Rows currently visible in the viewport; written by `EditorElement::prepaint` each frame.
     /// Initialized to 1.0 so page-up/down have a safe fallback before the first frame.
     viewport_rows: Rc<Cell<f32>>,
+    /// The per-buffer syntax state: compiled query, highlight map, token cache, and generation
+    /// counter. `None` for plain-text mode (unknown language or failed query compile).
+    syntax: Option<EditorSyntax>,
+    /// The active theme, shared with the element each frame for per-run color resolution.
+    theme: Rc<Theme>,
     /// Frame-time histogram (pure, no clock) fed by the render callback. Used by the dev-hud
     /// overlay (`dev-hud` feature) to display p50/p99 latency. The clock read lives here (shell),
     /// keeping `core::latency` pure per spec D5.
@@ -50,25 +58,142 @@ pub struct EditorView {
 }
 
 impl EditorView {
-    /// Build a view over `document`, minting a focus handle and observing the document so edits
-    /// re-render. `cx.observe(&document, …)` is detached: it lives for the view's lifetime.
-    pub fn new(document: Entity<Document>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Build a plain-text view over `document` (no syntax highlighting). Delegates to
+    /// `with_language(document, None, …)` — behavior-identical to the previous implementation.
+    pub fn new(document: Entity<Document>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_language(
+            document,
+            None,
+            lini_config::default_dark_theme(),
+            window,
+            cx,
+        )
+    }
+
+    /// Build a view over `document` with optional syntax highlighting for `language` under `theme`.
+    /// When `language` is `None` or the query fails to compile, the view falls back to plain text.
+    /// An initial parse is triggered immediately so a freshly-opened file highlights before any edit.
+    pub fn with_language(
+        document: Entity<Document>,
+        language: Option<LanguageId>,
+        theme: Theme,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&document, |_this, _doc, cx| cx.notify())
             .detach();
-        Self {
+        let theme = Rc::new(theme);
+        let syntax = language.and_then(|l| match EditorSyntax::new(l, &theme) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("lini: syntax disabled: {e}");
+                None
+            }
+        });
+        let mut this = Self {
             document,
             scroll: ScrollState::default(),
             focus: cx.focus_handle(),
             viewport_rows: Rc::new(Cell::new(1.0)),
+            syntax,
+            theme,
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
             #[cfg(feature = "dev-hud")]
             last_frame_start: None,
+        };
+        // Trigger an initial parse so the file highlights before any keystroke.
+        if this.syntax.is_some() {
+            // on_edit with empty edits just bumps the generation; old_tree is None → full parse.
+            if let Some(s) = this.syntax.as_mut() {
+                s.on_edit(&[]);
+            }
+            let snap = this.document.read(cx).snapshot();
+            this.spawn_reparse(snap, cx);
         }
+        this
+    }
+
+    /// The visible byte range derived from scroll + viewport rows, for re-highlighting.
+    fn current_viewport_bytes(&self, snap: &Snapshot) -> std::ops::Range<usize> {
+        let line_height = crate::element::line_height_px();
+        let rows_in_view = self.viewport_rows.get().max(1.0);
+        let vp = crate::projection::Viewport {
+            scroll_top_lines: self.scroll.top_lines,
+            height: rows_in_view * line_height,
+            line_height,
+            width: 0.0,
+        };
+        let vr = crate::projection::visible_rows(&vp, snap.len_lines());
+        let start = snap.point_to_byte(lini_core::Point {
+            row: vr.start,
+            col: 0,
+        });
+        // `point_to_byte` clamps a past-end row to the last line's start, so `vr.end` (an exclusive
+        // row index that reaches `len_lines` when the viewport includes the last line) would collapse
+        // the range — emptying it entirely for a single-line doc. Use `len_bytes` for that case.
+        let end = if vr.end >= snap.len_lines() {
+            snap.len_bytes()
+        } else {
+            snap.point_to_byte(lini_core::Point {
+                row: vr.end,
+                col: 0,
+            })
+        };
+        start..end.max(start)
+    }
+
+    /// Interpolation already done by the caller via `syntax.on_edit`; this spawns an off-thread
+    /// reparse over `after` and installs it on the main thread IF still current (spec §10).
+    fn spawn_reparse(&mut self, after: Snapshot, cx: &mut Context<Self>) {
+        if self.syntax.is_none() {
+            return;
+        }
+        // Degraded mode: a pathological file renders plain — drop highlighting and skip the parse so the
+        // UI thread never blocks on the parser (spec §10).
+        if !lini_syntax::should_highlight(&after) {
+            if let Some(s) = self.syntax.as_mut() {
+                s.degrade();
+            }
+            cx.notify();
+            return;
+        }
+        let Some(syntax) = self.syntax.as_ref() else {
+            return; // unreachable given the is_none() check above; keeps the borrow clean (no unwrap)
+        };
+        let started = syntax.current_generation();
+        let lang = syntax.language();
+        let old_tree = syntax.tree_for_reparse();
+        let gen_handle = syntax.generation_handle();
+        let task = cx.spawn(async move |this, cx| {
+            let snapshot = after;
+            let parsed = cx
+                .background_executor()
+                .spawn(async move {
+                    let tree = lini_syntax::reparse(&snapshot, old_tree.as_ref(), lang, &|| {
+                        gen_handle.load(std::sync::atomic::Ordering::SeqCst) != started
+                    });
+                    (tree, snapshot)
+                })
+                .await;
+            let (tree, snapshot) = parsed;
+            if let Some(tree) = tree {
+                let _ = this.update(cx, |view, cx| {
+                    let viewport = view.current_viewport_bytes(&snapshot);
+                    if let Some(syntax) = view.syntax.as_mut() {
+                        if syntax.install_if_current(tree, started, &snapshot, viewport) {
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        });
+        task.detach();
     }
 
     /// Apply a transaction built from the current document state. Errors are logged; a rejected
-    /// edit leaves the buffer completely untouched (atomic, no panic).
+    /// edit leaves the buffer completely untouched (atomic, no panic). On success, triggers an
+    /// off-thread incremental reparse if syntax is active.
     fn edit_with(
         &mut self,
         build: impl FnOnce(
@@ -77,19 +202,34 @@ impl EditorView {
         ) -> Result<Transaction, lini_text::TextError>,
         cx: &mut Context<Self>,
     ) {
+        // Carry the applied change + snapshots out of the document.update closure.
+        let mut applied: Option<(ChangeSet, Snapshot, Snapshot)> = None;
         self.document.update(cx, |doc, cx| {
+            let before = doc.snapshot();
             let buf = doc.buffer_ref();
             let sel = buf.selection().clone();
             match build(buf, &sel) {
-                Ok(tx) => {
-                    if let Err(e) = doc.apply(tx) {
-                        eprintln!("lini: edit rejected: {e}");
+                Ok(tx) => match doc.apply(tx) {
+                    Ok(change) => {
+                        let after = doc.snapshot();
+                        applied = Some((change, before, after));
                     }
-                }
+                    Err(e) => eprintln!("lini: edit rejected: {e}"),
+                },
                 Err(e) => eprintln!("lini: failed to build transaction: {e}"),
             }
             cx.notify();
         });
+        // Wire in the syntax path outside document.update (needs &mut Context<Self>).
+        if let Some((change, before, after)) = applied {
+            if self.syntax.is_some() {
+                let edits = lini_syntax::input_edit_from_change(&change, &before, &after);
+                if let Some(s) = self.syntax.as_mut() {
+                    s.on_edit(&edits);
+                }
+                self.spawn_reparse(after, cx);
+            }
+        }
         self.ensure_caret_visible(cx);
     }
 
@@ -144,6 +284,16 @@ impl EditorView {
             line_count,
             rows_in_view,
         );
+        // Re-highlight the newly-visible region from the EXISTING tree (O(visible), no background
+        // parse) so scrolling keeps syntax colors instead of falling back to plain until the next
+        // edit. No-ops when there is no tree yet (initial parse in flight) or in degraded mode.
+        if self.syntax.is_some() {
+            let snap = self.document.read(cx).snapshot();
+            let viewport = self.current_viewport_bytes(&snap);
+            if let Some(s) = self.syntax.as_mut() {
+                s.rehighlight(&snap, viewport);
+            }
+        }
         cx.notify();
     }
 
@@ -298,18 +448,34 @@ impl EditorView {
 
     /// Undo the most recent edit step.
     fn on_undo(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
-        self.document.update(cx, |doc, cx| {
-            doc.undo();
+        let changed = self.document.update(cx, |doc, cx| {
+            let changed = doc.undo();
             cx.notify();
+            changed
         });
+        if changed && self.syntax.is_some() {
+            if let Some(s) = self.syntax.as_mut() {
+                s.invalidate();
+            }
+            let after = self.document.read(cx).snapshot();
+            self.spawn_reparse(after, cx);
+        }
     }
 
     /// Redo the most recently undone edit step.
     fn on_redo(&mut self, _: &Redo, _window: &mut Window, cx: &mut Context<Self>) {
-        self.document.update(cx, |doc, cx| {
-            doc.redo();
+        let changed = self.document.update(cx, |doc, cx| {
+            let changed = doc.redo();
             cx.notify();
+            changed
         });
+        if changed && self.syntax.is_some() {
+            if let Some(s) = self.syntax.as_mut() {
+                s.invalidate();
+            }
+            let after = self.document.read(cx).snapshot();
+            self.spawn_reparse(after, cx);
+        }
     }
 
     /// Catch-all for printable characters that are not bound to an action.
@@ -351,6 +517,15 @@ impl Render for EditorView {
             self.last_frame_start = Some(now);
         }
 
+        // Build a per-row run provider for the element. A cheap Rc clone of the token cache is
+        // captured in the closure so the element (which outlives `render`) owns the cache without
+        // requiring the element to borrow the view.
+        let theme = Rc::clone(&self.theme);
+        let syntax_runs: Option<crate::element::SyntaxRuns> =
+            self.syntax.as_ref().and_then(|s| s.cache()).map(|cache| {
+                Rc::new(move |row: usize| cache.runs(row).to_vec()) as crate::element::SyntaxRuns
+            });
+
         // `mut` is needed only when `dev-hud` is active (to append the HUD child); suppress the
         // lint when the feature is off so `-D warnings` stays clean.
         #[cfg_attr(not(feature = "dev-hud"), allow(unused_mut))]
@@ -385,6 +560,8 @@ impl Render for EditorView {
                 self.document.clone(),
                 self.scroll.top_lines,
                 Rc::clone(&self.viewport_rows),
+                syntax_runs,
+                theme,
             ));
         // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
         // shipped in normal builds). The HUD reads `frame_hist` which is fed above.
@@ -740,5 +917,171 @@ mod tests {
             "must clamp at max_scroll, got {clamped}"
         );
         assert!(clamped >= 0.0, "must not go negative, got {clamped}");
+    }
+
+    #[gpui::test]
+    fn editing_triggers_reparse_and_updates_token_cache(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("fn main() {}"));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked(); // initial parse lands
+                                // The freshly-opened file is highlighted before any edit.
+        let highlighted_on_open = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| !s.runs(0).is_empty())
+                .unwrap_or(false)
+        });
+        assert!(highlighted_on_open, "file should highlight on open");
+        // The production path (current_viewport_bytes -> highlight) must carry a real (non-default)
+        // styled run — not just gap-filling DEFAULT runs. This single-line doc's viewport reaches the
+        // last line, so it also guards `current_viewport_bytes` against collapsing to an empty range.
+        let styled_on_open = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| {
+                    s.runs(0)
+                        .iter()
+                        .any(|r| r.style != lini_core::StyleId::DEFAULT)
+                })
+                .unwrap_or(false)
+        });
+        assert!(
+            styled_on_open,
+            "row 0 should carry a real (non-default) styled run on open"
+        );
+        // Type inside the body; the edit path spawns a reparse.
+        vcx.simulate_keystrokes("a");
+        vcx.run_until_parked();
+        let has_runs = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| !s.runs(0).is_empty())
+                .unwrap_or(false)
+        });
+        assert!(has_runs, "an edit should keep a non-empty token cache");
+    }
+
+    #[gpui::test]
+    fn pathological_file_renders_plain(cx: &mut gpui::TestAppContext) {
+        // A single minified line over the long-line threshold must NOT be highlighted.
+        let big_line = "x".repeat(40 * 1024); // > MAX_LINE_BYTES (32 KiB)
+        let doc = cx.new(|_cx| Document::from_str(&big_line));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        // No token cache → runs(0) is empty (the element paints one foreground run = plain text).
+        let has_runs = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| !s.runs(0).is_empty())
+                .unwrap_or(false)
+        });
+        assert!(
+            !has_runs,
+            "a pathological file must render plain (no token runs)"
+        );
+    }
+
+    #[gpui::test]
+    fn undo_rehighlights_to_the_reverted_text(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("fn main() {}"));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked(); // initial parse of the 12-byte line
+                                // Type a character (row 0 grows to 13 bytes), then undo (back to 12).
+        vcx.simulate_keystrokes("x");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("ctrl-z");
+        vcx.run_until_parked();
+        // After undo, the cache must tile the REVERTED 12-byte row 0 — not the stale 13-byte text.
+        let reverted_len = doc.read_with(vcx, |d, _| d.snapshot().len_bytes());
+        let total: u32 = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| s.runs(0).iter().map(|r| r.len).sum())
+                .unwrap_or(0)
+        });
+        assert_eq!(reverted_len, 12, "sanity: undo reverted the buffer");
+        assert_eq!(
+            total as usize, reverted_len,
+            "undo must re-highlight to the reverted text length"
+        );
+    }
+
+    #[gpui::test]
+    fn scrolling_rehighlights_the_newly_visible_region(cx: &mut gpui::TestAppContext) {
+        // The initial parse highlights the top viewport; scrolling down must re-highlight the newly
+        // visible region from the EXISTING tree (no edit / no reparse), not fall back to plain. The
+        // document is far longer than any headless viewport so the scroll unambiguously moves.
+        let src: String = (0..500)
+            .map(|i| format!("fn f{i}() {{ let x = {i}; }}\n"))
+            .collect();
+        let doc = cx.new(|_cx| Document::from_str(&src));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked(); // initial parse covers the top of the document
+                                // Row 200 is far below the install-time viewport, so it is NOT yet highlighted.
+        let before_empty = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| s.runs(200).is_empty())
+                .unwrap_or(true)
+        });
+        assert!(
+            before_empty,
+            "row 200 should be unhighlighted before scrolling to it"
+        );
+        // Scroll down so row 200 enters the viewport; this must re-highlight it.
+        view.update(vcx, |v, cx| v.apply_scroll_delta(200.0, 500, cx));
+        vcx.run_until_parked();
+        let styled = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| {
+                    s.runs(200)
+                        .iter()
+                        .any(|r| r.style != lini_core::StyleId::DEFAULT)
+                })
+                .unwrap_or(false)
+        });
+        assert!(
+            styled,
+            "scrolling must re-highlight the newly-visible region"
+        );
     }
 }

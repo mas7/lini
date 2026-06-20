@@ -6,9 +6,12 @@ The GPU editor surface (L4): a custom GPUI `Element` that renders one `text::Buf
 `Document`) with strict viewport virtualization, cursor + multi-range selection, keyboard editing
 through the single `Buffer::apply` chokepoint, and keyboard + scroll-wheel scrolling. It owns the
 pure `projection` layout math (visible range, byte↔logical position, selection-per-row clipping,
-scroll-into-view) and the thin GPUI element/view/input glue. It does NOT own syntax highlighting
-(Phase 3), files/explorer/tabs (Phase 4), commands/keymap data (Phase 5), mouse selection, or IME
-(Phase 2.5).
+scroll-into-view) and the thin GPUI element/view/input glue. It also owns the syntax **scheduling +
+shaping seam** (Phase 3, shipped): `EditorSyntax` lives here (the engine is in `lini-syntax`);
+the view interpolates the tree on edit, spawns `reparse` off-thread via the gpui background executor,
+and shapes each visible row into multi-run `gpui::TextRun`s colored via `theme.style(run.style)`.
+It does NOT own files/explorer/tabs (Phase 4), commands/keymap data (Phase 5), mouse selection, or
+IME (Phase 2.5).
 
 ## Public API contract
 
@@ -42,11 +45,17 @@ Currently used:
 - `lini-core` (L0 — `Point`, latency value types)
 - `lini-text` (L1 — `Buffer`, `Snapshot`, `Transaction`, `ChangeSet`, `Selection`, `motion`,
   `TextSlice`, `TextError`)
+- `lini-syntax` (L2 — `Syntax`, `reparse`, `highlight`, `HighlightMap`, `TokenCache`, `TokenRun`,
+  `LanguageId`, `SyntaxError`, `input_edit_from_change`; the editor renders themed, syntax-highlighted
+  text — D6)
+- `lini-config` (L1 — `Theme`, `default_dark_theme`; the editor renders themed, syntax-highlighted
+  text — D6)
+- `tree-sitter` (external; pinned at the workspace rev — the `syntax` public API surfaces tree-sitter
+  types (`Query`/`Tree`/`InputEdit`), so the editor names them directly)
 - `gpui`, `gpui_platform` (the GPU framework; pinned at the workspace rev)
 - dev: `proptest`, `criterion`
 
 Permitted but not yet added:
-- `lini-syntax` (L2 — arrives Phase 3)
 - `lini-commands` (L3 — arrives Phase 5)
 
 ## Invariants
@@ -120,6 +129,38 @@ Deltas / gotchas the implementer must honor:
 - `anyhow` is NOT re-exported at the `gpui` crate root (only `gpui::Result` + hidden
   `gpui::private::anyhow`); `log_paint_error` takes `&impl std::fmt::Display` so the crate needs no
   direct `anyhow` dep. `paint`'s `Err` is logged, never `unwrap`ped (a dropped frame line > a crash).
+
+### Syntax scheduling + shaping seam (Phase 3 — shipped)
+
+`EditorSyntax` is the editor-side holder: a `Syntax` (per-buffer tree-sitter state from
+`lini-syntax`) + a compiled `Arc<Query>` + a `HighlightMap` built from the `config::Theme` +
+`Option<Rc<TokenCache>>` (last successful highlight result) + a generation `AtomicUsize`.
+
+**Off-thread parse lifecycle:**
+
+1. On edit: the view calls `Syntax::edit(&InputEdit)` to interpolate the tree, bumps the generation,
+   then spawns a reparse:
+   ```rust
+   cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+       let tree = cx.background_executor().spawn(fut).await;
+       this.update(cx, |view, cx| view.install_if_current(tree, gen, cx))
+   })
+   ```
+2. `install_if_current(tree, gen, cx)` discards the result if a newer generation has been started
+   (supersession check); otherwise writes the tree into `EditorSyntax` and calls `cx.notify()`.
+3. `invalidate()` (clear the tree + bump the generation, so the next parse is a full reparse) runs on
+   undo/redo, which produce no `ChangeSet` to interpolate the old tree with. `degrade()` (clear the
+   tree AND the token cache → renders plain) runs only when `should_highlight` returns `false` (file
+   too large or a pathological line), at the spawn chokepoint.
+4. Scrolling re-highlights the newly-visible region from the EXISTING tree (`rehighlight` at the
+   `apply_scroll_delta` chokepoint — O(visible), no background parse), so scrolling keeps colors
+   instead of falling back to plain until the next edit.
+
+**Multi-run prepaint shaping:** `prepaint` shapes each visible row by producing one `gpui::TextRun`
+per `TokenRun` (styled with `theme.style(run.style).color`). The INT-1 fast path: a row whose
+entire visible span falls in one token run uses a `Cow::Borrowed` string slice rather than a
+heap-allocated `String`. When no tree is available, `prepaint` falls back to one uniform foreground
+run — rendering never blocks on the parser.
 
 ### Headless element-draw harness (the gate test)
 
@@ -218,4 +259,4 @@ documented exception, since pixel colors are not headlessly assertable (spec §1
 - **`hud::tests::hud_label_reports_percentiles`** / **`hud_label_empty_histogram_formats_zero`** —
   unit tests for the pure formatting path (always compiled; no GPU needed).
 - **Criterion bench `benches/frametime.rs`** — drives `projection::visible_rows` + `selection_spans_for_row` over a ~1 MB / 20 000-line buffer, and applies a 1 000-char typing burst via `Buffer::apply`. Reports per-iteration wall-clock cost. **Informational, not a hard CI gate**: wall-clock measurements are flaky on shared runners.
-- **`prepaint_shapes_only_visible_rows`** (task 5, `--features perf-probe`) — the **hard, deterministic CI assertion**: lines shaped is bounded by `≤16` regardless of document size (O(visible) virtualization). Re-confirmed in task 11 over the same 20 k-line bench buffer. The 120 Hz figure is *measured* (bench + manual ProMotion run), not unit-gated.
+- **`prepaint_shapes_only_visible_rows`** (task 5, `--features perf-probe`) — the **hard, deterministic CI assertion**: lines shaped is bounded by `≤16` regardless of document size (O(visible) virtualization). Re-confirmed in task 11 over the same 20 k-line bench buffer; re-confirmed again with the multi-run syntax path active (task 14). The 120 Hz figure is *measured* (bench + manual ProMotion run), not unit-gated.

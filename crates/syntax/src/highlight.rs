@@ -1,0 +1,291 @@
+//! Viewport-first highlighting via a raw `QueryCursor` (NOT `tree-sitter-highlight`) + the per-line
+//! token cache (spec §6; brief §3/§4/§6).
+
+use lini_core::StyleId;
+use lini_text::Snapshot;
+use std::ops::Range;
+use std::sync::Arc;
+use tree_sitter::StreamingIterator as _;
+
+/// Per-frame query bound (Zed `MAX_BYTES_TO_QUERY`): the highlight pass never queries more than this
+/// many bytes around the viewport, capping pathological per-frame cost.
+const MAX_BYTES_TO_QUERY: usize = 16 * 1024;
+/// Per-frame match cap (Zed `set_match_limit`): bounds the cursor's in-flight match set, a secondary
+/// defense against a pathological query exploding match state within the byte window.
+const MATCH_LIMIT: u32 = 64;
+
+/// A flat capture-id → `StyleId` table, built ONCE per (grammar, theme). `get` is O(1); a capture id
+/// past the table resolves to `StyleId::DEFAULT`.
+#[derive(Clone)]
+pub struct HighlightMap(Arc<[StyleId]>);
+
+impl HighlightMap {
+    /// Build the table by resolving each capture name (in capture-id order) through `resolve`
+    /// (typically `Theme::resolve`). `capture_names` come from `Query::capture_names()`.
+    pub fn build(capture_names: &[&str], resolve: impl Fn(&str) -> StyleId) -> Self {
+        HighlightMap(capture_names.iter().map(|n| resolve(n)).collect())
+    }
+
+    /// The `StyleId` for a capture id (O(1); `DEFAULT` past the end).
+    pub fn get(&self, capture_id: usize) -> StyleId {
+        self.0.get(capture_id).copied().unwrap_or(StyleId::DEFAULT)
+    }
+}
+
+/// A run of `len` bytes painted with `style` (run-length, not per-char). Packs into 8 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenRun {
+    /// The resolved style for this run.
+    pub style: StyleId,
+    /// The run's byte length on its row.
+    pub len: u32,
+}
+
+/// Per-visible-row token runs. Row indices are document rows (the editor reads only its visible
+/// rows). A row with no entry (off the cached viewport) yields an empty slice when read.
+pub struct TokenCache {
+    /// `first_row` is the document row of `rows[0]`.
+    first_row: usize,
+    rows: Vec<Vec<TokenRun>>,
+}
+
+impl TokenCache {
+    /// The token runs for document `row`. An out-of-cache row returns an empty slice (the editor
+    /// then paints one default run — today's plain-text behavior).
+    pub fn runs(&self, row: usize) -> &[TokenRun] {
+        row.checked_sub(self.first_row)
+            .and_then(|i| self.rows.get(i))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+/// Highlight the rows overlapping `viewport` (a byte range). Runs a raw `QueryCursor` with
+/// `set_byte_range` over the (precompiled) highlights `query` (bounded by `MAX_BYTES_TO_QUERY`),
+/// walking captures into per-row run lists tagged with `HighlightMap`-resolved `StyleId`s.
+/// Captures are clamped at row and capture boundaries; gaps are filled with `StyleId::DEFAULT`
+/// runs so each row's runs tile its full glyph byte length.
+pub fn highlight(
+    tree: &tree_sitter::Tree,
+    text: &Snapshot,
+    viewport: Range<usize>,
+    query: &tree_sitter::Query,
+    map: &HighlightMap,
+) -> TokenCache {
+    let doc_len = text.len_bytes();
+    let q_start = viewport.start.min(doc_len);
+    let q_end = (q_start + MAX_BYTES_TO_QUERY)
+        .min(viewport.end.max(q_start))
+        .min(doc_len);
+    let first_row = text.byte_to_point(q_start).row;
+    let last_row = text.byte_to_point(q_end.saturating_sub(1).max(q_start)).row;
+    let row_count = last_row + 1 - first_row;
+
+    let mut per_row: Vec<Vec<(usize, usize, StyleId)>> = vec![Vec::new(); row_count];
+
+    let mut cursor = tree_sitter::QueryCursor::new();
+    cursor.set_byte_range(q_start..q_end);
+    cursor.set_match_limit(MATCH_LIMIT);
+
+    let provider = RopeProvider(text);
+    let mut it = cursor.captures(query, tree.root_node(), provider);
+    // `captures()` yields once PER capture, in document order; `capture_index` selects the relevant
+    // capture in this match. Process only that one — re-walking `m.captures` would re-process every
+    // capture k times (O(k²)) and break the document-order contract.
+    while let Some((m, capture_index)) = it.next() {
+        let cap = m.captures[*capture_index];
+        let node = cap.node;
+        let style = map.get(cap.index as usize);
+        if style == StyleId::DEFAULT {
+            continue;
+        }
+        let (mut s, e) = (node.start_byte().max(q_start), node.end_byte().min(q_end));
+        while s < e {
+            let row = text.byte_to_point(s).row;
+            if row < first_row || row >= first_row + row_count {
+                break;
+            }
+            let row_start = text.point_to_byte(lini_core::Point { row, col: 0 });
+            // point_to_byte clamps to valid lines, so for the last row of the document
+            // asking for row+1 returns the same row's start. Use doc_len instead when on
+            // the last row.
+            let row_end = if row + 1 < text.len_lines() {
+                text.point_to_byte(lini_core::Point {
+                    row: row + 1,
+                    col: 0,
+                })
+            } else {
+                doc_len
+            };
+            let span_end = e.min(row_end);
+            if span_end == s {
+                // empty span — skip to avoid infinite loop (shouldn't happen for valid nodes)
+                break;
+            }
+            per_row[row - first_row].push((s - row_start, span_end - row_start, style));
+            s = span_end;
+        }
+    }
+
+    let rows = per_row
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut caps)| {
+            let row = first_row + i;
+            let row_start = text.point_to_byte(lini_core::Point { row, col: 0 });
+            let row_end = if row + 1 < text.len_lines() {
+                text.point_to_byte(lini_core::Point {
+                    row: row + 1,
+                    col: 0,
+                })
+            } else {
+                doc_len
+            };
+            let line_len = strip_break_len(text, row, row_end - row_start);
+            caps.sort_by_key(|(s, _, _)| *s);
+            fill_runs(&caps, line_len)
+        })
+        .collect();
+
+    TokenCache { first_row, rows }
+}
+
+/// Walk sorted, possibly-overlapping captures into non-overlapping, gap-filled runs covering
+/// `[0, line_len)`. Earlier (outer) captures lose to later (inner) ones at the same byte by simple
+/// last-write semantics; Phase 3 grammars rarely overlap at a byte.
+fn fill_runs(caps: &[(usize, usize, StyleId)], line_len: usize) -> Vec<TokenRun> {
+    let mut runs = Vec::new();
+    let mut cursor = 0usize;
+    for &(s, e, style) in caps {
+        let s = s.min(line_len);
+        let e = e.min(line_len);
+        if e <= cursor || s >= e {
+            continue;
+        }
+        if s > cursor {
+            runs.push(TokenRun {
+                style: StyleId::DEFAULT,
+                len: (s - cursor) as u32,
+            });
+        }
+        runs.push(TokenRun {
+            style,
+            len: (e - s.max(cursor)) as u32,
+        });
+        cursor = e;
+    }
+    if cursor < line_len {
+        runs.push(TokenRun {
+            style: StyleId::DEFAULT,
+            len: (line_len - cursor) as u32,
+        });
+    }
+    runs
+}
+
+/// The line's glyph byte length (its byte span minus a single trailing line break).
+fn strip_break_len(text: &Snapshot, row: usize, span_len: usize) -> usize {
+    let line = text.line(row);
+    let raw: String = line.chunks().collect();
+    let stripped = raw
+        .strip_suffix('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .unwrap_or(&raw);
+    stripped.len().min(span_len)
+}
+
+/// A `tree_sitter::TextProvider` over a `Snapshot`'s rope. Returns the node's bytes for predicate
+/// evaluation (`#eq?`/`#match?`). Used when a pre-materialised byte vec is not available.
+struct RopeProvider<'a>(&'a Snapshot);
+
+impl tree_sitter::TextProvider<Vec<u8>> for RopeProvider<'_> {
+    type I = std::iter::Once<Vec<u8>>;
+    fn text(&mut self, node: tree_sitter::Node) -> Self::I {
+        let slice = self.0.byte_slice(node.start_byte()..node.end_byte());
+        let bytes: String = slice.chunks().collect();
+        std::iter::once(bytes.into_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::{grammar, reparse, LanguageId};
+    use lini_core::StyleId;
+    use lini_text::Buffer;
+
+    /// A resolver that gives every distinct capture name a distinct non-default StyleId, so the
+    /// golden test asserts run *structure* without depending on a theme.
+    fn capture_resolver<'a>(names: &'a [&'a str]) -> impl Fn(&str) -> StyleId + 'a {
+        move |name: &str| match names.iter().position(|n| *n == name) {
+            Some(i) => StyleId((i + 1) as u32), // +1: 0 is reserved for DEFAULT
+            None => StyleId::DEFAULT,
+        }
+    }
+
+    #[test]
+    fn highlight_map_build_and_get() {
+        let names = ["keyword", "function"];
+        let map = HighlightMap::build(&names, |n| {
+            if n == "keyword" {
+                StyleId(1)
+            } else {
+                StyleId::DEFAULT
+            }
+        });
+        assert_eq!(map.get(0), StyleId(1)); // capture id 0 = "keyword"
+        assert_eq!(map.get(1), StyleId::DEFAULT); // "function" unmapped
+        assert_eq!(map.get(999), StyleId::DEFAULT); // past the end
+    }
+
+    #[test]
+    fn rust_keyword_run_is_styled_over_a_viewport() {
+        let src = "fn main() {}";
+        let snap = Buffer::new(src).snapshot();
+        let tree = reparse(&snap, None, LanguageId::Rust, &|| false).unwrap();
+        let (lang, query_src) = grammar(LanguageId::Rust);
+        let query = tree_sitter::Query::new(&lang, query_src).unwrap();
+        let names: Vec<&str> = query.capture_names().to_vec();
+        let map = HighlightMap::build(&names, capture_resolver(&names));
+
+        let cache = highlight(&tree, &snap, 0..src.len(), &query, &map);
+        let row0 = cache.runs(0);
+        // The "fn" keyword is the first token; its run must carry a non-default style and the
+        // run lengths must cover the whole line.
+        assert!(!row0.is_empty());
+        let total: u32 = row0.iter().map(|r| r.len).sum();
+        assert_eq!(total as usize, src.len());
+        assert!(
+            row0.iter().any(|r| r.style != StyleId::DEFAULT),
+            "at least one styled run"
+        );
+    }
+
+    /// Multi-capture patterns (`println!` fires the 2-capture `macro_invocation` rule; `Vec<u8>` the
+    /// multi-capture `type_arguments` rule) exercise the per-capture iteration path the single-capture
+    /// golden test misses. Every row's runs must still tile its glyph byte length exactly, across rows.
+    #[test]
+    fn multi_capture_patterns_tile_each_row_exactly() {
+        let src =
+            "fn main() {\n    let v: Vec<u8> = Vec::new();\n    println!(\"{}\", v.len());\n}";
+        let snap = Buffer::new(src).snapshot();
+        let tree = reparse(&snap, None, LanguageId::Rust, &|| false).unwrap();
+        let (lang, query_src) = grammar(LanguageId::Rust);
+        let query = tree_sitter::Query::new(&lang, query_src).unwrap();
+        let names: Vec<&str> = query.capture_names().to_vec();
+        let map = HighlightMap::build(&names, capture_resolver(&names));
+
+        let cache = highlight(&tree, &snap, 0..src.len(), &query, &map);
+        for (row, line) in src.split('\n').enumerate() {
+            let total: u32 = cache.runs(row).iter().map(|r| r.len).sum();
+            assert_eq!(
+                total as usize,
+                line.len(),
+                "row {row} runs must tile its glyph length"
+            );
+        }
+        // The macro row carries styled runs (the 2-capture pattern resolved without dropping bytes).
+        assert!(cache.runs(2).iter().any(|r| r.style != StyleId::DEFAULT));
+    }
+}

@@ -166,6 +166,43 @@ impl ChangeSet {
         Ok(())
     }
 
+    /// The bounding `(start_byte, old_end_byte, new_end_byte)` of the changed region, derived by
+    /// walking the sections once. Keep-only spans at the start and end are excluded. Returns
+    /// `(0, 0, 0)` for a no-op change (all `Keep`s). Intended for `syntax` to mint
+    /// `tree_sitter::InputEdit` values without diffing the before/after snapshots (which fails when
+    /// inserted bytes match their neighbors — e.g. inserting `\n` before `\n`).
+    pub fn edited_byte_range(&self) -> (usize, usize, usize) {
+        let mut old_pos = 0usize; // cursor in old document
+        let mut new_pos = 0usize; // cursor in new document
+        let mut start: Option<usize> = None;
+        let mut old_end = 0usize;
+        let mut new_end = 0usize;
+        for sec in &self.sections {
+            match sec {
+                Section::Keep(n) => {
+                    old_pos += n;
+                    new_pos += n;
+                }
+                Section::Insert(t) => {
+                    start.get_or_insert(old_pos);
+                    new_pos += t.len();
+                    new_end = new_pos;
+                    old_end = old_pos;
+                }
+                Section::Remove(n) => {
+                    start.get_or_insert(old_pos);
+                    old_pos += n;
+                    old_end = old_pos;
+                    new_end = new_pos;
+                }
+            }
+        }
+        match start {
+            None => (0, 0, 0),
+            Some(s) => (s, old_end, new_end),
+        }
+    }
+
     /// Remap a byte position from the old document to the new one. A position strictly inside a
     /// removed run collapses to the deletion point; at an insertion boundary, `bias` decides
     /// whether it lands before (`Left`) or after (`Right`) the inserted text.
@@ -703,6 +740,65 @@ mod tests {
             sections: vec![Section::Insert("a".into()), Section::Insert("b".into())],
         };
         assert!(!bad.is_well_formed());
+    }
+
+    // --- edited_byte_range unit tests ---
+
+    #[test]
+    fn edited_byte_range_pure_insert() {
+        // Insert "xy" at offset 3 in a 10-byte doc: Keep(3), Insert("xy"), Keep(7).
+        // Expected: start=3, old_end=3 (no old bytes consumed), new_end=3+2=5.
+        let c = ChangeSet::replace(10, 3..3, "xy").unwrap();
+        assert_eq!(c.edited_byte_range(), (3, 3, 5));
+    }
+
+    #[test]
+    fn edited_byte_range_pure_remove() {
+        // Remove bytes [2, 6) from an 11-byte doc: Keep(2), Remove(4), Keep(5).
+        // Expected: start=2, old_end=6, new_end=2 (nothing inserted).
+        let c = ChangeSet::replace(11, 2..6, "").unwrap();
+        assert_eq!(c.edited_byte_range(), (2, 6, 2));
+    }
+
+    #[test]
+    fn edited_byte_range_replace() {
+        // Replace bytes [4, 9) with "hi" in an 11-byte doc: Keep(4), Insert("hi"), Remove(5), Keep(2).
+        // Expected: start=4, old_end=9, new_end=4+2=6.
+        let c = ChangeSet::replace(11, 4..9, "hi").unwrap();
+        assert_eq!(c.edited_byte_range(), (4, 9, 6));
+    }
+
+    #[test]
+    fn edited_byte_range_noop() {
+        // A keep-only change (empty range, empty text) is a no-op: returns (0, 0, 0).
+        let c = ChangeSet::replace(8, 3..3, "").unwrap();
+        assert_eq!(c.edited_byte_range(), (0, 0, 0));
+    }
+
+    #[test]
+    fn edited_byte_range_multi_section_compose() {
+        // Build a composed change that has edits at two distinct old-doc positions.
+        //
+        // Doc "abcdefgh" (8 bytes).
+        // Change 1: insert "X" at position 2 → sections Keep(2), Insert("X"), Keep(6).
+        // Change 2: remove byte at position 6 of mid-doc "abXcdefgh" → Keep(6), Remove(1), Keep(2).
+        //
+        // Composed (old→new "abcdefgh"→"abXcde_gh" with 'f' removed):
+        //   sections: Keep(2), Insert("X"), Keep(3), Remove(1), Keep(2)
+        //
+        // edited_byte_range walk:
+        //   Keep(2)   → old_pos=2, new_pos=2
+        //   Insert("X")→ start=2, new_pos=3, new_end=3, old_end=2
+        //   Keep(3)   → old_pos=5, new_pos=6
+        //   Remove(1) → old_pos=6, old_end=6, new_end=6
+        //   Keep(2)   → old_pos=8, new_pos=8
+        // Result: (2, 6, 6).
+        // old doc 8 bytes: "abcdefgh"; c1 produces 9-byte mid-doc "abXcdefgh"
+        let c1 = ChangeSet::replace(8, 2..2, "X").unwrap();
+        // remove mid-doc byte 6 ('f') from the 9-byte mid-doc
+        let c2 = ChangeSet::replace(9, 6..7, "").unwrap();
+        let composed = c1.compose(c2).unwrap();
+        assert_eq!(composed.edited_byte_range(), (2, 6, 6));
     }
 
     proptest! {

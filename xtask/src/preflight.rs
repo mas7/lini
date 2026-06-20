@@ -267,7 +267,7 @@ const CRATE_DEPS: &[(&str, &[&str])] = &[
     ("search", &["core", "fs"]),
     ("commands", &["core", "config"]),
     ("extension", &["core", "config", "commands"]),
-    ("editor", &["core", "text", "syntax", "commands"]),
+    ("editor", &["core", "text", "syntax", "config", "commands"]),
     (
         "workbench",
         // AGENTS.md "L5 workbench → core, all services, editor, extension, gpui"
@@ -1120,6 +1120,46 @@ mod tests {
             vs.iter()
                 .any(|v| v.0.contains("text") && v.0.contains("charter")),
             "bare-substring drift evasion missed: {vs:?}"
+        );
+    }
+
+    #[test]
+    fn config_may_depend_on_core_only() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "config", &["core"]); // L1 -> L0 allowed
+        let vs = check_layering_only(root);
+        assert!(
+            !vs.iter()
+                .any(|v| v.0.contains("crate `config`") && v.0.contains("not allowed")),
+            "config->core should be allowed, got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn editor_may_depend_on_config_but_syntax_may_not() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "text", &["core"]);
+        crate_with_dep(root, "config", &["core"]);
+        crate_with_dep(root, "syntax", &["core", "text"]);
+        crate_with_dep(root, "editor", &["core", "text", "syntax", "config"]); // D6: config allowed
+        let vs = check_layering_only(root);
+        assert!(
+            !vs.iter()
+                .any(|v| v.0.contains("crate `editor`") && v.0.contains("not allowed")),
+            "editor->config should be allowed (spec D6), got {vs:?}"
+        );
+        // syntax must NOT be allowed to depend on config (theme-agnostic).
+        crate_with_dep(root, "syntax", &["core", "text", "config"]);
+        let vs2 = check_layering_only(root);
+        assert!(
+            vs2.iter().any(|v| v.0.contains("crate `syntax`")
+                && v.0.contains("config")
+                && v.0.contains("not allowed")),
+            "syntax->config must be forbidden, got {vs2:?}"
         );
     }
 }

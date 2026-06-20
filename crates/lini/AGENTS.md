@@ -16,6 +16,9 @@ private to the binary.
 ## Allowed dependencies
 
 - `lini-editor` (L4 — the editor view/element/document; wired in task 6)
+- `lini-syntax` (L2 — the binary picks a language by file extension via `language_for_path` and
+  passes it to `EditorView::with_language` so `.rs` files highlight on open)
+- `lini-config` (L1 — the binary loads `default_dark_theme()` to construct the themed `EditorView`)
 - `gpui`, `gpui_platform` (the GPU app/window/text backend; pinned at one git rev — see workspace
   `Cargo.toml`)
 - `anyhow` (binary-edge error handling only)
@@ -35,6 +38,10 @@ private to the binary.
 
 `gpui_platform::application().run(|cx| { … cx.open_window(opts, |window, cx| cx.new(|cx|
 EditorView::new(document, window, cx))) … })`. Hold the editor core as `Entity<Document>`.
+
+Language-by-extension + theme wiring: call `lini_syntax::language_for_path(path)` before entering
+the app closure, then pass the `Option<LanguageId>` and `lini_config::default_dark_theme()` into
+`EditorView::with_language` so the opened file highlights immediately (e.g. `.rs` → Rust).
 
 Spike API findings vs the research brief (rev `f99df1a1`), recorded for tasks 5/8/9:
 

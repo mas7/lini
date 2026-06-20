@@ -23,13 +23,16 @@ L0 core
 L1 text · fs · config            -> core
 L2 syntax -> core,text   search -> core,fs   commands -> core,config
 L3 extension                     -> core, config, commands (+ narrow service traits)
-L4 editor                        -> core, text, syntax, commands, gpui
+L4 editor                        -> core, text, syntax, config, commands, gpui
 L5 workbench                     -> core, all services, editor, extension, gpui
 L6 lini (bin)                    -> workbench, editor, services
 ```
 
 Only `editor`, `workbench`, and the binary may depend on GPUI. `text`, `syntax`, `search`,
 `config` are GPU-free and headless-testable.
+
+*Phase 3 (D6): `config` joins `editor`'s allowed set — the editor renders themed text; `StyleId` in
+`core` keeps `syntax` theme-agnostic so there is no `syntax↔config` edge.*
 
 *(Anchoring is offset-based, remapped through `ChangeSet`; a distinct `Anchor` type is deferred.)*
 
@@ -73,6 +76,10 @@ Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `perf`, `ci`
 ## Index
 
 ### Crate index
+
+- syntax — crates/syntax/AGENTS.md
+
+- config — crates/config/AGENTS.md
 
 - editor — crates/editor/AGENTS.md
 
