@@ -66,3 +66,5 @@ New decoration/marker kinds as RangeSets over the buffer; see `docs/workflows/ad
 proptest is the gate (rope vs oracle, ChangeSet laws, undo/redo, selection mapping, motion,
 conversions). Unit tests beside each module. Coverage ≥90%.
 Keystone proptest suites (apply-equivalence, compose, invert, caret, redo) run at 1024 cases.
+A deterministic scaling gate (`apply_into_is_o_edit_independent_of_size`) proves `apply` is O(edit);
+the `apply_into_1mb` criterion bench tracks wall-time against the 8.33 ms budget.

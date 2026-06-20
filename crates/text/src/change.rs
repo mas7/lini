@@ -653,6 +653,26 @@ mod tests {
     }
 
     #[test]
+    fn apply_into_is_o_edit_independent_of_size() {
+        // The same one-char insert into buffers of size N and 100*N must move the SAME byte count.
+        let measure = |n: usize| -> usize {
+            let rope = ropey::Rope::from_str(&"x".repeat(n));
+            let c = ChangeSet::replace(n, n / 2..n / 2, "y").unwrap();
+            let mut out = rope.clone();
+            probe_reset();
+            c.apply_into(&mut out).unwrap();
+            probe_read()
+        };
+        let small = measure(1_000);
+        let big = measure(100_000);
+        assert_eq!(
+            small, big,
+            "apply_into bytes-moved scales with document size"
+        );
+        assert_eq!(small, 1, "a one-byte insert moves exactly one byte");
+    }
+
+    #[test]
     fn compose_mismatch_errors_not_silent_ok() {
         // left produces 3 new bytes; right expects 5 old bytes -> mismatch.
         let left = ChangeSet::replace(0, 0..0, "abc").unwrap(); // new_len 3
