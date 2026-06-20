@@ -108,6 +108,31 @@ PrepaintState)` — it runs the REAL `request_layout → prepaint → paint`. Ge
 VisualTestContext` from `TestAppContext::add_window_view(|_w,_cx| gpui::Empty)`. So the element is
 driven directly headlessly — no `test_support::draw_once` seam was needed (the plan's fallback).
 
+### Scrolling (task 10 — complete)
+
+Scroll state lives in `EditorView::scroll: ScrollState { top_lines: f32 }`. The current rows-in-view
+travels from `EditorElement::prepaint` to `EditorView` via a shared `Rc<Cell<f32>>` (`viewport_rows`):
+`prepaint` writes `height / line_height` each frame; the view reads it for clamping and page motions.
+
+`input::clamp_scroll(proposed, line_count, rows_in_view) -> f32` is a pure, unit-tested function that
+caps the offset at `max(0, line_count − rows_in_view)`. All scroll mutations go through
+`EditorView::apply_scroll_delta(delta_lines, line_count, cx)`, which calls `clamp_scroll`.
+
+`on_scroll_wheel` converts the GPUI `ScrollWheelEvent` via `ev.delta.pixel_delta(line_height)`, takes
+the y component, negates and divides by `line_height` to get fractional lines (negative y = scroll
+down = increase `top_lines`), then calls `apply_scroll_delta`.
+
+`on_page_up` / `on_page_down` read `viewport_rows`, scroll by ±one viewport height, then call
+`move_selection` to move the caret by the same page delta (caret follows the scroll).
+
+`ensure_caret_visible` is called at the end of every `move_selection` and `edit_with`: it reads the
+selection head, builds a `Viewport` from the current state, calls `projection::scroll_into_view`, and
+notifies only if the offset actually changed. This guarantees the caret is always in view after any
+cursor motion or edit, without an extra `cx.notify()` on unchanged state.
+
+`element::line_height_px() -> f32` (`pub(crate)`) is the single source of truth shared between
+`element.rs` and `view.rs` — no duplication of `FONT_SIZE_PX * LINE_HEIGHT_FACTOR`.
+
 ## Anti-patterns
 
 - Do NOT abstract GPUI behind a god-wrapper — the seam is core/projection, not a GPUI facade

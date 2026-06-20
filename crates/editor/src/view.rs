@@ -3,16 +3,19 @@
 //! `EditorElement` with focus + key context. The view owns ephemeral view state (scroll, focus);
 //! durable state lives in `Document` (the State/View seam).
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use crate::document::Document;
 use crate::element::EditorElement;
 use crate::input::{
     Backspace, DeleteForward, DocEnd, DocStart, InsertNewline, LineEnd, LineStart, MoveDown,
-    MoveLeft, MoveRight, MoveUp, Redo, SelectDown, SelectLeft, SelectRight, SelectUp, Undo,
-    WordLeft, WordRight,
+    MoveLeft, MoveRight, MoveUp, PageDown, PageUp, Redo, SelectDown, SelectLeft, SelectRight,
+    SelectUp, Undo, WordLeft, WordRight,
 };
 use gpui::{
     div, prelude::*, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Render,
-    Window,
+    ScrollWheelEvent, Window,
 };
 use lini_text::Transaction;
 
@@ -31,6 +34,9 @@ pub struct EditorView {
     scroll: ScrollState,
     /// Keyboard focus handle (minted in the view; tracked in `render`).
     focus: FocusHandle,
+    /// Rows currently visible in the viewport; written by `EditorElement::prepaint` each frame.
+    /// Initialized to 1.0 so page-up/down have a safe fallback before the first frame.
+    viewport_rows: Rc<Cell<f32>>,
 }
 
 impl EditorView {
@@ -43,6 +49,7 @@ impl EditorView {
             document,
             scroll: ScrollState::default(),
             focus: cx.focus_handle(),
+            viewport_rows: Rc::new(Cell::new(1.0)),
         }
     }
 
@@ -69,6 +76,7 @@ impl EditorView {
             }
             cx.notify();
         });
+        self.ensure_caret_visible(cx);
     }
 
     /// Apply a pure cursor motion (no history entry). The closure receives `(buf, sel)` and returns
@@ -85,6 +93,86 @@ impl EditorView {
             doc.set_selection(next_sel);
             cx.notify();
         });
+        self.ensure_caret_visible(cx);
+    }
+
+    /// Adjust `scroll.top_lines` so the primary caret head row is visible. Reads the current
+    /// document selection, derives the head row, then delegates to `projection::scroll_into_view`.
+    /// Calls `cx.notify()` only when the scroll offset actually changes.
+    fn ensure_caret_visible(&mut self, cx: &mut Context<Self>) {
+        let (caret_row, line_count) = {
+            let doc = self.document.read(cx);
+            let snap = doc.snapshot();
+            let head = doc.selection().primary().head;
+            (snap.byte_to_point(head).row, snap.len_lines())
+        };
+        let rows_in_view = self.viewport_rows.get().max(1.0);
+        let line_height = crate::element::line_height_px();
+        let vp = crate::projection::Viewport {
+            scroll_top_lines: self.scroll.top_lines,
+            height: rows_in_view * line_height,
+            line_height,
+            width: 0.0, // width not needed for vertical scroll-into-view
+        };
+        let new_top = crate::projection::scroll_into_view(&vp, caret_row, line_count);
+        if (new_top - self.scroll.top_lines).abs() > f32::EPSILON {
+            self.scroll.top_lines = new_top;
+            cx.notify();
+        }
+    }
+
+    /// Apply a raw scroll delta in fractional lines (positive = scroll content up = increase offset).
+    /// Clamps to `[0, max_scroll]` before storing.
+    fn apply_scroll_delta(&mut self, delta_lines: f32, line_count: usize, cx: &mut Context<Self>) {
+        let rows_in_view = self.viewport_rows.get().max(1.0);
+        self.scroll.top_lines = crate::input::clamp_scroll(
+            self.scroll.top_lines + delta_lines,
+            line_count,
+            rows_in_view,
+        );
+        cx.notify();
+    }
+
+    /// Scroll-wheel handler: converts `ScrollDelta` to fractional lines and delegates to
+    /// `apply_scroll_delta`. Negative y pixel delta (wheel down) increases `top_lines`.
+    fn on_scroll_wheel(
+        &mut self,
+        ev: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line_height = gpui::Pixels::from(crate::element::line_height_px());
+        // pixel_delta converts Lines or Pixels deltas to a pixel Point.
+        // Negative y = scrolling downward (content moves up → top_lines increases).
+        let dy = f32::from(ev.delta.pixel_delta(line_height).y);
+        let delta_lines = -(dy / f32::from(line_height));
+        let line_count = {
+            let doc = self.document.read(cx);
+            doc.snapshot().len_lines()
+        };
+        self.apply_scroll_delta(delta_lines, line_count, cx);
+    }
+
+    /// Page Up: scroll and move the caret up by one viewport height (in fractional lines).
+    fn on_page_up(&mut self, _: &PageUp, _window: &mut Window, cx: &mut Context<Self>) {
+        let page = self.viewport_rows.get().max(1.0);
+        let line_count = self.document.read(cx).snapshot().len_lines();
+        self.apply_scroll_delta(-page, line_count, cx);
+        self.move_selection(
+            |buf, sel| crate::input::move_vertical(buf, sel, -(page as isize), false),
+            cx,
+        );
+    }
+
+    /// Page Down: scroll and move the caret down by one viewport height (in fractional lines).
+    fn on_page_down(&mut self, _: &PageDown, _window: &mut Window, cx: &mut Context<Self>) {
+        let page = self.viewport_rows.get().max(1.0);
+        let line_count = self.document.read(cx).snapshot().len_lines();
+        self.apply_scroll_delta(page, line_count, cx);
+        self.move_selection(
+            |buf, sel| crate::input::move_vertical(buf, sel, page as isize, false),
+            cx,
+        );
     }
 
     /// Backspace: delete grapheme left of caret (or selected range).
@@ -284,10 +372,14 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_word_right))
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_redo))
+            .on_action(cx.listener(Self::on_page_up))
+            .on_action(cx.listener(Self::on_page_down))
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(EditorElement::new(
                 self.document.clone(),
                 self.scroll.top_lines,
+                Rc::clone(&self.viewport_rows),
             ))
     }
 }
@@ -374,5 +466,40 @@ mod tests {
         vcx.simulate_keystrokes("ctrl-shift-z");
         vcx.run_until_parked();
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a");
+    }
+
+    /// Verify that the scroll-wheel handler advances `scroll.top_lines` downward and that the
+    /// clamping logic prevents it from going negative. The handler is called directly (bypassing
+    /// hitbox routing) via `apply_scroll_delta`, which is the same code path `on_scroll_wheel` uses.
+    #[gpui::test]
+    fn scroll_wheel_updates_offset(cx: &mut gpui::TestAppContext) {
+        // A 200-line document so there is room to scroll.
+        let big = "x\n".repeat(200);
+        let doc = cx.new(|_cx| Document::from_str(&big));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.run_until_parked();
+
+        let before = view.read_with(vcx, |v, _| v.scroll.top_lines);
+
+        // Scroll down by 3 lines directly through the internal helper.
+        view.update(vcx, |v, cx| {
+            v.apply_scroll_delta(3.0, 200, cx);
+        });
+        vcx.run_until_parked();
+
+        let after = view.read_with(vcx, |v, _| v.scroll.top_lines);
+        assert!(
+            after > before,
+            "scroll did not advance offset: {before} -> {after}"
+        );
+
+        // Scrolling far past the top should clamp at 0.
+        view.update(vcx, |v, cx| {
+            v.apply_scroll_delta(-9999.0, 200, cx);
+        });
+        vcx.run_until_parked();
+
+        let clamped = view.read_with(vcx, |v, _| v.scroll.top_lines);
+        assert!(clamped >= 0.0, "scroll must not go below 0, got {clamped}");
     }
 }

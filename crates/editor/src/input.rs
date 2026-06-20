@@ -26,7 +26,9 @@ actions!(
         DeleteForward,
         InsertNewline,
         Undo,
-        Redo
+        Redo,
+        PageUp,
+        PageDown
     ]
 );
 
@@ -50,7 +52,16 @@ pub fn default_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("enter", InsertNewline, Some("Editor")),
         KeyBinding::new("ctrl-z", Undo, Some("Editor")),
         KeyBinding::new("ctrl-shift-z", Redo, Some("Editor")),
+        KeyBinding::new("pageup", PageUp, Some("Editor")),
+        KeyBinding::new("pagedown", PageDown, Some("Editor")),
     ]
+}
+
+/// Clamp a proposed scroll offset (fractional lines) to `[0, max_scroll]` where
+/// `max_scroll = max(0, line_count - rows_in_view)`. Pure; unit-tested.
+pub fn clamp_scroll(proposed: f32, line_count: usize, rows_in_view: f32) -> f32 {
+    let max_scroll = (line_count as f32 - rows_in_view).max(0.0);
+    proposed.clamp(0.0, max_scroll)
 }
 
 /// Insert `text` at the primary selection range (collapsing it). Builds a `Transaction` from the
@@ -378,6 +389,15 @@ mod tests {
         assert_eq!(next.primary().head, 1);
         // Verify it IS a grapheme boundary by checking the next move is correct.
         assert!(next.primary().head <= b.len_bytes());
+    }
+
+    #[test]
+    fn clamp_scroll_bounds_the_offset() {
+        assert_eq!(clamp_scroll(-5.0, 100, 10.0), 0.0);
+        assert_eq!(clamp_scroll(999.0, 100, 10.0), 90.0); // max_scroll = 100 - 10
+        assert_eq!(clamp_scroll(20.0, 100, 10.0), 20.0);
+        // Fewer lines than rows_in_view → max_scroll is 0, always clamp to 0.
+        assert_eq!(clamp_scroll(5.0, 5, 10.0), 0.0);
     }
 
     #[test]

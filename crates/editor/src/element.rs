@@ -52,6 +52,13 @@ fn note_line_shaped() {}
 const FONT_SIZE_PX: f32 = 14.0;
 /// The line height as a multiple of the font size.
 const LINE_HEIGHT_FACTOR: f32 = 1.4;
+
+/// The line height in logical pixels: `FONT_SIZE_PX * LINE_HEIGHT_FACTOR`.
+/// Exposed so `view.rs` can use the same value for scroll calculations without duplicating the constant.
+pub(crate) fn line_height_px() -> f32 {
+    FONT_SIZE_PX * LINE_HEIGHT_FACTOR
+}
+
 /// The default foreground color (themed uniform style; syntax is Phase 3).
 const FOREGROUND: Hsla = Hsla {
     h: 0.0,
@@ -111,14 +118,23 @@ pub struct EditorElement {
     document: Entity<Document>,
     /// The view's scroll offset in fractional lines (read each frame).
     scroll_top_lines: f32,
+    /// Shared cell: `prepaint` writes `height / line_height` here so the view can read the current
+    /// number of rows in view for scroll clamping and page-motion without duplicating the math.
+    viewport_rows: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
 impl EditorElement {
     /// Build an element for `document` at scroll offset `scroll_top_lines` (fractional rows).
-    pub fn new(document: Entity<Document>, scroll_top_lines: f32) -> Self {
+    /// `viewport_rows` is a shared cell written by `prepaint` so the view can read it.
+    pub fn new(
+        document: Entity<Document>,
+        scroll_top_lines: f32,
+        viewport_rows: std::rc::Rc<std::cell::Cell<f32>>,
+    ) -> Self {
         Self {
             document,
             scroll_top_lines,
+            viewport_rows,
         }
     }
 
@@ -176,12 +192,15 @@ impl Element for EditorElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let line_height = FONT_SIZE_PX * LINE_HEIGHT_FACTOR;
+        let height = f32::from(bounds.size.height);
         let viewport = Viewport {
             scroll_top_lines: self.scroll_top_lines,
-            height: f32::from(bounds.size.height),
+            height,
             line_height,
             width: f32::from(bounds.size.width),
         };
+        // Share the computed rows-in-view with the view so it can clamp scroll and drive page motions.
+        self.viewport_rows.set(height / line_height);
         let snap = self.document.read(cx).snapshot();
         let line_count = snap.len_lines();
         let visible = projection::visible_rows(&viewport, line_count);
@@ -394,7 +413,11 @@ mod tests {
         );
         lines_shaped_reset();
         vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_window, _cx| {
-            EditorElement::new(doc.clone(), 0.0)
+            EditorElement::new(
+                doc.clone(),
+                0.0,
+                std::rc::Rc::new(std::cell::Cell::new(1.0)),
+            )
         });
         lines_shaped()
     }
