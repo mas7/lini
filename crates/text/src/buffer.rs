@@ -168,7 +168,8 @@ impl Buffer {
         }
         let old_rope = self.rope.clone();
         let selection_before = self.selection.clone();
-        self.rope = tx.changes.apply(&self.rope);
+        let new_rope = tx.changes.apply(&self.rope)?; // refined in task 6
+        self.rope = new_rope;
         self.selection = match &tx.selection {
             Some(s) => s.clone(),
             None => selection_before.map(&tx.changes),
@@ -190,7 +191,10 @@ impl Buffer {
     /// Undo the most recent (coalesced) edit step. Returns `true` if something was undone.
     pub fn undo(&mut self) -> bool {
         if let Some((inverse, sel)) = self.history.undo() {
-            self.rope = inverse.apply(&self.rope);
+            let Ok(r) = inverse.apply(&self.rope) else {
+                return false;
+            }; // refined in task 10
+            self.rope = r;
             self.selection = sel;
             self.version += 1;
             true
@@ -202,7 +206,10 @@ impl Buffer {
     /// Redo the most recently undone edit step. Returns `true` if something was redone.
     pub fn redo(&mut self) -> bool {
         if let Some((forward, sel)) = self.history.redo() {
-            self.rope = forward.apply(&self.rope);
+            let Ok(r) = forward.apply(&self.rope) else {
+                return false;
+            }; // refined in task 10
+            self.rope = r;
             self.selection = sel;
             self.version += 1;
             true

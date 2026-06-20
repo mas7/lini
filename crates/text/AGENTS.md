@@ -15,7 +15,7 @@ anchoring is offset-based, remapped through `ChangeSet` (no separate `Anchor` ty
 
 `TextError` carries `LengthMismatch`, `MismatchedChangeSets`, `InvertLengthMismatch`, `NotCharBoundary`, and `InvalidRange` (the change-set algebra and edit chokepoint fail loud and recoverable).
 
-`ChangeSet::replace` is fallible (`-> Result<_, TextError>`); it returns `InvalidRange` when the range is malformed. `Transaction::edit` propagates this as `-> Result<_, TextError>`. `ChangeSet::compose` is fallible (`-> Result<_, TextError>`); it returns `MismatchedChangeSets` when `self.new_len() != other.old_len()`. `ChangeSet::invert` is fallible (`-> Result<_, TextError>`); it returns `InvertLengthMismatch` when `old`'s byte length doesn't match the change's declared old length.
+`ChangeSet::replace` is fallible (`-> Result<_, TextError>`); it returns `InvalidRange` when the range is malformed. `Transaction::edit` propagates this as `-> Result<_, TextError>`. `ChangeSet::compose` is fallible (`-> Result<_, TextError>`); it returns `MismatchedChangeSets` when `self.new_len() != other.old_len()`. `ChangeSet::invert` is fallible (`-> Result<_, TextError>`); it returns `InvertLengthMismatch` when `old`'s byte length doesn't match the change's declared old length. `ChangeSet::apply` is `-> Result<Rope, TextError>` (clones the rope and delegates to `apply_into`); `ChangeSet::apply_into(&mut Rope) -> Result<(), TextError>` mutates the rope in place. Both return `NotCharBoundary` when a Keep/Remove boundary falls mid-multibyte.
 
 ## Allowed dependencies
 
@@ -31,6 +31,7 @@ anchoring is offset-based, remapped through `ChangeSet` (no separate `Anchor` ty
 - `ChangeSet::replace` rejects malformed ranges (`start>end` or `end>old_len`); char-boundary validation happens at apply time.
 - `compose` errors (`MismatchedChangeSets`) on misaligned change-sets in all builds — never silently drops a section.
 - `invert` slices only the removed runs out of the old rope via `byte_slice` (never materializes the whole document) and errors (`InvertLengthMismatch`) on a length mismatch in all builds — replaces the former debug-only assert.
+- `apply`/`apply_into` mutate incrementally (O(edit), ropey `insert`/`remove` under one byte cursor) and validate every Keep/Remove boundary with `is_char_boundary` (`NotCharBoundary` on a mid-multibyte boundary, in all builds).
 
 ## Patterns
 
@@ -40,6 +41,7 @@ coalesced change-sets. Cheap `Snapshot` clones for off-thread reads.
 ## Anti-patterns
 
 - Do NOT mutate the rope outside `apply`.
+- Do NOT materialize the whole rope to apply an edit — mutate the clone in place.
 - Do NOT add unit-conversion logic outside the single conversion site.
 - Do NOT depend on GPUI or any higher layer.
 
