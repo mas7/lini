@@ -21,6 +21,8 @@ gpui = { workspace = true, features = ["test-support"] }
 [features]
 # The deterministic "lines shaped" probe used by the virtualization gate (task 5). Off in release.
 perf-probe = []
+# A dev-only frame-time HUD overlay (p50/p99 in ms). Never compiled into normal builds.
+dev-hud = []
 
 [[bench]]
 name = "frametime"

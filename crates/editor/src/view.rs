@@ -17,6 +17,8 @@ use gpui::{
     div, prelude::*, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Render,
     ScrollWheelEvent, Window,
 };
+#[cfg(feature = "dev-hud")]
+use lini_core::latency::{DurationNanos, LatencyHistogram};
 use lini_text::Transaction;
 
 /// Ephemeral scroll state: the vertical offset in fractional lines (whole = top row).
@@ -37,6 +39,14 @@ pub struct EditorView {
     /// Rows currently visible in the viewport; written by `EditorElement::prepaint` each frame.
     /// Initialized to 1.0 so page-up/down have a safe fallback before the first frame.
     viewport_rows: Rc<Cell<f32>>,
+    /// Frame-time histogram (pure, no clock) fed by the render callback. Used by the dev-hud
+    /// overlay (`dev-hud` feature) to display p50/p99 latency. The clock read lives here (shell),
+    /// keeping `core::latency` pure per spec D5.
+    #[cfg(feature = "dev-hud")]
+    frame_hist: LatencyHistogram,
+    /// Last-frame start timestamp; paired with the `dev-hud` histogram.
+    #[cfg(feature = "dev-hud")]
+    last_frame_start: Option<std::time::Instant>,
 }
 
 impl EditorView {
@@ -50,6 +60,10 @@ impl EditorView {
             scroll: ScrollState::default(),
             focus: cx.focus_handle(),
             viewport_rows: Rc::new(Cell::new(1.0)),
+            #[cfg(feature = "dev-hud")]
+            frame_hist: LatencyHistogram::new(),
+            #[cfg(feature = "dev-hud")]
+            last_frame_start: None,
         }
     }
 
@@ -349,7 +363,22 @@ impl Focusable for EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        // Record inter-frame time for the dev-hud histogram (clock read in the shell, keeping
+        // core::latency pure per spec D5). Compiled out unless `--features dev-hud`.
+        #[cfg(feature = "dev-hud")]
+        {
+            let now = std::time::Instant::now();
+            if let Some(prev) = self.last_frame_start {
+                let elapsed_ns = now.duration_since(prev).as_nanos() as u64;
+                self.frame_hist.record(DurationNanos(elapsed_ns));
+            }
+            self.last_frame_start = Some(now);
+        }
+
+        // `mut` is needed only when `dev-hud` is active (to append the HUD child); suppress the
+        // lint when the feature is off so `-D warnings` stays clean.
+        #[cfg_attr(not(feature = "dev-hud"), allow(unused_mut))]
+        let mut el = div()
             .size_full()
             .track_focus(&self.focus)
             .key_context("Editor")
@@ -380,7 +409,14 @@ impl Render for EditorView {
                 self.document.clone(),
                 self.scroll.top_lines,
                 Rc::clone(&self.viewport_rows),
-            ))
+            ));
+        // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
+        // shipped in normal builds). The HUD reads `frame_hist` which is fed above.
+        #[cfg(feature = "dev-hud")]
+        {
+            el = el.child(crate::hud::hud(&self.frame_hist));
+        }
+        el
     }
 }
 

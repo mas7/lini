@@ -177,9 +177,23 @@ modifier is held) by calling `insert_text` through `edit_with`.
 New motions/actions extend `input.rs`'s `actions!` + keymap; new layout math extends `projection`
 with a proptest first. Syntax runs/colors arrive with `syntax` (Phase 3).
 
+## Features
+
+| Feature | Purpose |
+|---|---|
+| `perf-probe` | Exposes `lines_shaped()` / `lines_shaped_reset()` for the O(visible) virtualization gate (task 5). Off in release; on in tests automatically. |
+| `dev-hud` | Activates the frame-time HUD overlay (`hud::hud`), the `hud_label` formatter, and the `frame_hist: LatencyHistogram` field in `EditorView`. Never compiled in normal builds. The clock read (`std::time::Instant`) lives in the view (`render`), keeping `core::latency` pure (spec D5). |
+
 ## Tests
 
 `projection` is the gate: unit + proptests, fully headless, ≥90% coverage. GPU glue
 (`element`/`view`/`input`/scroll) is covered by `gpui::test` headless smoke tests + the deterministic
 lines-shaped gate; `paint` draw calls (pixel output) are not held to the line-coverage bar — a
 documented exception, since pixel colors are not headlessly assertable (spec §11).
+
+### Perf instrumentation (task 11)
+
+- **`hud::tests::hud_label_reports_percentiles`** / **`hud_label_empty_histogram_formats_zero`** —
+  unit tests for the pure formatting path (always compiled; no GPU needed).
+- **Criterion bench `benches/frametime.rs`** — drives `projection::visible_rows` + `selection_spans_for_row` over a ~1 MB / 20 000-line buffer, and applies a 1 000-char typing burst via `Buffer::apply`. Reports per-iteration wall-clock cost. **Informational, not a hard CI gate**: wall-clock measurements are flaky on shared runners.
+- **`prepaint_shapes_only_visible_rows`** (task 5, `--features perf-probe`) — the **hard, deterministic CI assertion**: lines shaped is bounded by `≤16` regardless of document size (O(visible) virtualization). Re-confirmed in task 11 over the same 20 k-line bench buffer. The 120 Hz figure is *measured* (bench + manual ProMotion run), not unit-gated.

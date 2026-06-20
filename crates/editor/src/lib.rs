@@ -19,5 +19,7 @@ pub use view::{EditorView, ScrollState};
 mod input;
 pub use input::default_keymap;
 
-// Filled in by later tasks:
-// mod hud;       // task 11
+// Task 11: dev-only frame-time HUD. The module is always compiled (it contains the hud_label
+// unit test, which is always available); the gpui element (`hud::hud`) is only compiled when
+// `--features dev-hud` is active.
+mod hud;
