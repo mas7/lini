@@ -5,8 +5,10 @@
 
 pub mod projection;
 
+mod document;
+pub use document::Document;
+
 // Filled in by later tasks:
-// mod document;  // task 4
 // mod element;   // task 5
 // mod view;      // task 6
 // mod input;     // task 7

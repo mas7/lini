@@ -16,6 +16,7 @@ gpui_platform = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }
+gpui = { workspace = true, features = ["test-support"] }
 
 [features]
 # The deterministic "lines shaped" probe used by the virtualization gate (task 5). Off in release.
