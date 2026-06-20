@@ -233,6 +233,8 @@ fn heading_title(line: &str) -> Option<&str> {
 
 /// Returns the markdown body with fenced code regions blanked out, so heading/bullet parsing
 /// never sees content inside ``` or ~~~ fences.
+/// An unterminated fence blanks the rest of the document (fail-closed: a missing index/section
+/// then surfaces a loud violation rather than silently passing).
 fn strip_fences(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut in_fence = false;
@@ -405,21 +407,39 @@ mod tests {
     #[test]
     fn substring_heading_does_not_satisfy_section() {
         let mut body = String::from("## Purposefully wrong\n\nx\n");
-        for s in ["Public API contract","Allowed dependencies","Invariants","Patterns","Anti-patterns","How to extend","Tests"] {
+        for s in [
+            "Public API contract",
+            "Allowed dependencies",
+            "Invariants",
+            "Patterns",
+            "Anti-patterns",
+            "How to extend",
+            "Tests",
+        ] {
             body.push_str(&format!("## {s}\n\nx\n"));
         }
         let d = fixture(&[("foo", Some(&body))], &["foo"], &[]);
         let vs = check(d.path());
-        assert!(vs.iter().any(|v| v.0.contains("foo") && v.0.contains("Purpose")), "got {vs:?}");
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("foo") && v.0.contains("Purpose")),
+            "got {vs:?}"
+        );
     }
 
     #[test]
     fn unfilled_template_charter_is_rejected() {
         let mut body = String::from("# `lini-foo` — Charter\n\n> Copy this file to `crates/<name>/AGENTS.md` and fill every section.\n\n");
-        for s in REQUIRED_CHARTER_SECTIONS { body.push_str(&format!("## {s}\n\n\n")); }
+        for s in REQUIRED_CHARTER_SECTIONS {
+            body.push_str(&format!("## {s}\n\n\n"));
+        }
         let d = fixture(&[("foo", Some(&body))], &["foo"], &[]);
         let vs = check(d.path());
-        assert!(vs.iter().any(|v| v.0.contains("foo") && v.0.contains("template")), "got {vs:?}");
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("foo") && v.0.contains("template")),
+            "got {vs:?}"
+        );
     }
 
     #[test]
@@ -430,7 +450,10 @@ mod tests {
             "# C\n\n```\n## Crate index\n- ghost — crates/ghost/AGENTS.md\n```\n\n## Index\n\n### Crate index\n\n### Workflow playbooks\n",
         ).unwrap();
         let vs = check(d.path());
-        assert!(!vs.iter().any(|v| v.0.contains("ghost")), "fenced heading leaked: {vs:?}");
+        assert!(
+            !vs.iter().any(|v| v.0.contains("ghost")),
+            "fenced heading leaked: {vs:?}"
+        );
     }
 
     #[test]
@@ -443,19 +466,33 @@ mod tests {
         std::fs::create_dir_all(d.path().join("docs/workflows")).unwrap();
         std::fs::write(d.path().join("docs/workflows/add-a-crate.md"), "x").unwrap();
         let vs = check(d.path());
-        assert!(vs.iter().any(|v| v.0.contains("duplicate") && v.0.contains("add-a-crate")), "got {vs:?}");
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("duplicate") && v.0.contains("add-a-crate")),
+            "got {vs:?}"
+        );
     }
 
     #[test]
     fn uppercase_md_orphan_is_flagged_and_readme_is_ignored() {
         let d = TempDir::new().unwrap();
-        std::fs::write(d.path().join("AGENTS.md"), "# C\n\n## Index\n\n### Crate index\n\n### Workflow playbooks\n").unwrap();
+        std::fs::write(
+            d.path().join("AGENTS.md"),
+            "# C\n\n## Index\n\n### Crate index\n\n### Workflow playbooks\n",
+        )
+        .unwrap();
         let w = d.path().join("docs/workflows");
         std::fs::create_dir_all(&w).unwrap();
         std::fs::write(w.join("ghost.MD"), "x").unwrap();
         std::fs::write(w.join("README.md"), "x").unwrap();
         let vs = check(d.path());
-        assert!(vs.iter().any(|v| v.0.contains("ghost")), "uppercase orphan missed: {vs:?}");
-        assert!(!vs.iter().any(|v| v.0.contains("README")), "README falsely flagged: {vs:?}");
+        assert!(
+            vs.iter().any(|v| v.0.contains("ghost")),
+            "uppercase orphan missed: {vs:?}"
+        );
+        assert!(
+            !vs.iter().any(|v| v.0.contains("README")),
+            "README falsely flagged: {vs:?}"
+        );
     }
 }

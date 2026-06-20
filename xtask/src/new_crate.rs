@@ -71,8 +71,10 @@ mod tests {
         let root = d.path();
         fs::create_dir_all(root.join("crates")).unwrap();
         fs::create_dir_all(root.join("docs/templates")).unwrap();
-        // Minimal template containing the required section headers.
-        let mut tmpl = String::new();
+        // Real template: banner line + required section headers (mirrors docs/templates/crate-AGENTS.md).
+        let mut tmpl = String::from(
+            "# `lini-<name>` — Charter\n\n> Copy this file to `crates/<name>/AGENTS.md` and fill every section.\n\n",
+        );
         for s in [
             "Purpose",
             "Public API contract",
@@ -96,14 +98,29 @@ mod tests {
     }
 
     #[test]
-    fn scaffold_creates_charter_and_passes_preflight() {
+    fn scaffold_pends_until_charter_filled() {
         let d = skeleton();
         let root = d.path();
         scaffold(root, "demo").unwrap();
         assert!(root.join("crates/demo/Cargo.toml").is_file());
         assert!(root.join("crates/demo/src/lib.rs").is_file());
         assert!(root.join("crates/demo/AGENTS.md").is_file());
-        // Charter has all required sections, and the crate is now indexed → preflight clean.
+        // A freshly scaffolded charter still carries the template banner -> preflight flags it
+        // (create-first pressure to fill the charter before the crate counts as governed).
+        let vs = preflight::check(root);
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("demo") && v.0.contains("template")),
+            "expected a 'template' violation, got {vs:?}"
+        );
+        // After the author fills it (removes the banner line), preflight is clean.
+        let charter = std::fs::read_to_string(root.join("crates/demo/AGENTS.md")).unwrap();
+        let filled: String = charter
+            .lines()
+            .filter(|l| !l.contains("Copy this file to"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(root.join("crates/demo/AGENTS.md"), filled).unwrap();
         assert_eq!(preflight::check(root), vec![]);
     }
 
