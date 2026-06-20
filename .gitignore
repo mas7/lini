@@ -21,6 +21,9 @@ coverage/
 /target
 **/*.rs.bk
 
+# Subagent worktrees (created under .claude/ by the agent harness; transient)
+.claude/worktrees/
+
 # Archived web app artifacts
 /design-reference/node_modules
 /design-reference/dist
