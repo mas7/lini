@@ -402,13 +402,11 @@ fn check_layering(root: &Path, out: &mut Vec<Violation>) {
                     )));
                 }
             }
-            // Drift check. NOTE: the bare-name `contains(internal)` fallback is loose (a charter
-            // mentioning the name in prose satisfies it). This can only MASK drift, never raise a
-            // false alarm, so it is soundness-preserving; tighten once charters consistently use
-            // the `lini-` prefix.
-            if !charter.contains(&format!("lini-{internal}")) && !charter.contains(internal) {
+            // Drift check: the charter must name the dep in its canonical `lini-<name>` form.
+            // (review G5: the old bare-substring fallback let an unrelated prose mention pass.)
+            if !charter.contains(&format!("lini-{internal}")) {
                 out.push(Violation(format!(
-                    "crate `{name}` depends on `{internal}` but its charter 'Allowed dependencies' does not mention it"
+                    "crate `{name}` depends on `{internal}` but its charter 'Allowed dependencies' does not mention `lini-{internal}`"
                 )));
             }
         }
@@ -1047,6 +1045,34 @@ mod tests {
         assert!(
             !vs.iter().any(|v| v.0.contains("README")),
             "README falsely flagged: {vs:?}"
+        );
+    }
+
+    #[test]
+    fn bare_substring_does_not_satisfy_drift_check() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        // `text` depends on `core`, but its charter mentions "core" only in unrelated prose
+        // ("the core idea"), never as `lini-core`. The tightened check must still flag drift.
+        let cdir = root.join("crates/text");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(cdir.join("Cargo.toml"), "[package]\nname=\"lini-text\"\nversion=\"0.0.0\"\n\n[dependencies]\nlini-core = { path = \"../core\" }\n").unwrap();
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\n"));
+            if *s == "Allowed dependencies" {
+                charter.push_str("the core idea is purity\n\n"); // bare "core" in prose, NOT lini-core
+            } else {
+                charter.push_str("body\n\n");
+            }
+        }
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("text") && v.0.contains("charter")),
+            "bare-substring drift evasion missed: {vs:?}"
         );
     }
 }
