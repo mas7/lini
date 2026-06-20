@@ -166,6 +166,43 @@ impl ChangeSet {
         Ok(())
     }
 
+    /// The bounding `(start_byte, old_end_byte, new_end_byte)` of the changed region, derived by
+    /// walking the sections once. Keep-only spans at the start and end are excluded. Returns
+    /// `(0, 0, 0)` for a no-op change (all `Keep`s). Intended for `syntax` to mint
+    /// `tree_sitter::InputEdit` values without diffing the before/after snapshots (which fails when
+    /// inserted bytes match their neighbors — e.g. inserting `\n` before `\n`).
+    pub fn edited_byte_range(&self) -> (usize, usize, usize) {
+        let mut old_pos = 0usize; // cursor in old document
+        let mut new_pos = 0usize; // cursor in new document
+        let mut start: Option<usize> = None;
+        let mut old_end = 0usize;
+        let mut new_end = 0usize;
+        for sec in &self.sections {
+            match sec {
+                Section::Keep(n) => {
+                    old_pos += n;
+                    new_pos += n;
+                }
+                Section::Insert(t) => {
+                    start.get_or_insert(old_pos);
+                    new_pos += t.len();
+                    new_end = new_pos;
+                    old_end = old_pos;
+                }
+                Section::Remove(n) => {
+                    start.get_or_insert(old_pos);
+                    old_pos += n;
+                    old_end = old_pos;
+                    new_end = new_pos;
+                }
+            }
+        }
+        match start {
+            None => (0, 0, 0),
+            Some(s) => (s, old_end, new_end),
+        }
+    }
+
     /// Remap a byte position from the old document to the new one. A position strictly inside a
     /// removed run collapses to the deletion point; at an insertion boundary, `bias` decides
     /// whether it lands before (`Left`) or after (`Right`) the inserted text.
