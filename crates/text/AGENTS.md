@@ -19,6 +19,10 @@ anchoring is offset-based, remapped through `ChangeSet` (no separate `Anchor` ty
 `Buffer` and `Snapshot`; `text()` still returns an owned `String`. `ropey::RopeSlice` is not
 exposed in the public API — it is wrapped inside `TextSlice`.
 
+`Snapshot::chunk_at_byte(byte) -> (&str, usize)` (chunk + its start byte; total/clamping) — the
+zero-copy accessor for `syntax`'s parser callback (spec §5, §11). Concatenating chunks from 0
+reconstructs the text without materializing a whole-document `String`.
+
 The six conversions live on **both** `Buffer` and `Snapshot` (an off-thread snapshot can read *and* convert).
 
 `TextError` carries `LengthMismatch`, `MismatchedChangeSets`, `InvertLengthMismatch`, `NotCharBoundary`, and `InvalidRange` (the change-set algebra and edit chokepoint fail loud and recoverable).
