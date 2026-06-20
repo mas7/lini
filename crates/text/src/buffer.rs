@@ -71,28 +71,33 @@ impl Buffer {
         self.rope.len_chars()
     }
 
-    /// Byte offset → char index.
+    /// Byte offset → char index. Clamps `byte` to `[0, len_bytes]` (total; never panics).
     pub fn byte_to_char(&self, byte: usize) -> usize {
+        let byte = byte.min(self.rope.len_bytes());
         self.rope.byte_to_char(byte)
     }
 
-    /// Char index → byte offset.
+    /// Char index → byte offset. Clamps `ch` to `[0, len_chars]` (total; never panics).
     pub fn char_to_byte(&self, ch: usize) -> usize {
+        let ch = ch.min(self.rope.len_chars());
         self.rope.char_to_byte(ch)
     }
 
-    /// Byte offset → UTF-16 code-unit index.
+    /// Byte offset → UTF-16 code-unit index. Clamps `byte` to `[0, len_bytes]`.
     pub fn byte_to_utf16(&self, byte: usize) -> usize {
+        let byte = byte.min(self.rope.len_bytes());
         self.rope.char_to_utf16_cu(self.rope.byte_to_char(byte))
     }
 
-    /// UTF-16 code-unit index → byte offset.
+    /// UTF-16 code-unit index → byte offset. Clamps `cu` to `[0, len_utf16]`.
     pub fn utf16_to_byte(&self, cu: usize) -> usize {
+        let cu = cu.min(self.rope.len_utf16_cu());
         self.rope.char_to_byte(self.rope.utf16_cu_to_char(cu))
     }
 
-    /// Byte offset → row/col `Point` (`col` is the byte offset within the line).
+    /// Byte offset → row/col `Point` (`col` is the byte offset within the line). Clamps `byte`.
     pub fn byte_to_point(&self, byte: usize) -> lini_core::Point {
+        let byte = byte.min(self.rope.len_bytes());
         let row = self.rope.byte_to_line(byte);
         let line_start = self.rope.line_to_byte(row);
         lini_core::Point {
@@ -101,9 +106,15 @@ impl Buffer {
         }
     }
 
-    /// `Point` → byte offset.
+    /// `Point` → byte offset. Clamps `row` to a real line and `col` to that line's byte length,
+    /// so the result is always a valid in-document byte offset (review H2; a fuzzy UI/IME point
+    /// snaps to a boundary rather than overrunning the line).
     pub fn point_to_byte(&self, p: lini_core::Point) -> usize {
-        self.rope.line_to_byte(p.row) + p.col
+        let last_line = self.rope.len_lines().saturating_sub(1);
+        let row = p.row.min(last_line);
+        let line_start = self.rope.line_to_byte(row);
+        let line_len = self.rope.line(row).len_bytes();
+        line_start + p.col.min(line_len)
     }
 
     /// Number of lines (a trailing newline yields a final empty line, per ropey semantics).
@@ -353,6 +364,33 @@ mod tests {
         b.apply(tx).unwrap();
         assert_eq!(b.text(), "hello!");
         assert_eq!(b.selection().primary().head, 0);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn conversions_are_total_no_panic(doc in "[a-zé€😀\n]{0,40}", probe in 0usize..200) {
+            let b = Buffer::new(&doc);
+            // None of these may panic for any probe, in-range or far past the end.
+            let _ = b.byte_to_char(probe);
+            let _ = b.char_to_byte(probe);
+            let _ = b.byte_to_utf16(probe);
+            let _ = b.utf16_to_byte(probe);
+            let _ = b.byte_to_point(probe);
+            let p = lini_core::Point { row: probe, col: probe };
+            let off = b.point_to_byte(p);
+            // point_to_byte never points past the document.
+            proptest::prop_assert!(off <= b.len_bytes());
+        }
+    }
+
+    #[test]
+    fn out_of_range_conversions_clamp_to_boundary() {
+        let b = Buffer::new("héllo"); // 6 bytes, 5 chars
+        assert_eq!(b.byte_to_char(999), b.len_chars()); // clamp byte -> len_chars
+        assert_eq!(b.char_to_byte(999), b.len_bytes()); // clamp char -> len_bytes
+                                                        // col past the line clamps to line end (line 0 is the whole doc, 6 bytes).
+        let off = b.point_to_byte(lini_core::Point { row: 0, col: 999 });
+        assert_eq!(off, b.len_bytes());
     }
 
     proptest::proptest! {

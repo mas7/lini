@@ -28,6 +28,7 @@ anchoring is offset-based, remapped through `ChangeSet` (no separate `Anchor` ty
 - All buffer mutation goes through `Buffer::apply(Transaction)` (the single edit chokepoint).
 - `Buffer::apply` is atomic — it applies into a rope clone and computes the inverse before committing, so a validation error leaves the buffer (rope, selection, version, history) untouched.
 - All unit conversions live in `buffer.rs` (the single conversion site); units never leak elsewhere.
+- The six conversions are total — out-of-range inputs clamp to the nearest valid boundary (`point_to_byte` clamps `row` to a real line and `col` to that line's byte length); they never panic.
 - Never split a CRLF pair (ropey guarantees this; pinned by tests).
 - `ChangeSet::replace` rejects malformed ranges (`start>end` or `end>old_len`); char-boundary validation happens at apply time.
 - `compose` errors (`MismatchedChangeSets`) on misaligned change-sets in all builds — never silently drops a section.
