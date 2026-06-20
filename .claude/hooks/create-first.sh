@@ -3,6 +3,7 @@
 # crate's AGENTS.md charter is missing. Authoring the charter itself is always allowed.
 # All parsing/canonicalization is done in Python for portability (no bash-version dependency).
 # Reads the tool call as JSON on stdin; exit 2 blocks the call, exit 0 allows it.
+command -v python3 >/dev/null 2>&1 || exit 0  # fail-open if python3 is unavailable (only exit 2 blocks)
 exec python3 -c '
 import json, os, sys
 root = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
