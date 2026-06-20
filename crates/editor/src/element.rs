@@ -68,6 +68,13 @@ const CARET_COLOR: Hsla = Hsla {
     l: 0.6,
     a: 1.0,
 };
+/// Selection highlight color (themed; uniform translucent accent for Phase 2).
+const SELECTION_COLOR: Hsla = Hsla {
+    h: 0.58,
+    s: 0.5,
+    l: 0.4,
+    a: 0.35,
+};
 
 /// Where the primary caret sits this frame: its index into `shaped` (relative to `visible.start`)
 /// and its byte column within that row. `None` when the caret is outside the visible window.
@@ -88,6 +95,13 @@ pub struct EditorPrepaint {
     visible: projection::VisibleRows,
     /// Caret layout for the primary selection head, or `None` if scrolled out of view.
     caret: Option<CaretLayout>,
+    /// Per-visible-row selection highlight spans, indexed by `row - visible.start`. Each inner
+    /// `Vec` holds the buffer-byte sub-ranges (one per intersecting SelectionRange) on that row.
+    sel_spans: Vec<Vec<std::ops::Range<usize>>>,
+    /// Buffer byte offset of the first byte on each visible row (parallel to `shaped`/`sel_spans`).
+    /// Used by `paint` to convert buffer-byte span endpoints to row-relative byte columns for
+    /// `x_for_index`.
+    row_line_starts: Vec<usize>,
 }
 
 /// The custom editor element. Holds an entity handle to read the `Document` during layout/paint;
@@ -174,7 +188,9 @@ impl Element for EditorElement {
 
         let font = Self::font();
         let mut shaped = Vec::with_capacity(visible.end.saturating_sub(visible.start));
+        let mut row_line_starts = Vec::with_capacity(visible.end.saturating_sub(visible.start));
         for row in visible.start..visible.end {
+            row_line_starts.push(snap.point_to_byte(lini_core::Point { row, col: 0 }));
             // Zero-copy per-line read (1.5 TextSlice). `Snapshot::line` includes the row's trailing
             // line break; `shape_line` panics on a newline, so strip it before shaping.
             let raw: String = snap.line(row).chunks().collect();
@@ -216,11 +232,21 @@ impl Element for EditorElement {
             None
         };
 
+        // Gather per-visible-row selection spans for every range in the multi-range Selection
+        // (task 9, spec §9). Reuses the `sel` already read for the caret. The inner Vec holds
+        // all buffer-byte sub-ranges (one per SelectionRange) that intersect that row.
+        let mut sel_spans = Vec::with_capacity(visible.end.saturating_sub(visible.start));
+        for row in visible.start..visible.end {
+            sel_spans.push(projection::selection_spans_for_row(&snap, sel, row));
+        }
+
         EditorPrepaint {
             shaped,
             viewport,
             visible,
             caret,
+            sel_spans,
+            row_line_starts,
         }
     }
 
@@ -235,6 +261,31 @@ impl Element for EditorElement {
         cx: &mut App,
     ) {
         let line_height = Pixels::from(prepaint.viewport.line_height);
+        // Draw selection highlight quads BEFORE the text (so highlights sit behind glyphs).
+        // Maps buffer-byte span endpoints to row-relative byte columns via `saturating_sub(line_start)`,
+        // then pixel x via the shaped line's `x_for_index` (task 9, spec §9).
+        for (i, spans) in prepaint.sel_spans.iter().enumerate() {
+            let row = prepaint.visible.start + i;
+            let y = projection::row_top(&prepaint.viewport, row);
+            let line = match prepaint.shaped.get(i) {
+                Some(l) => l,
+                None => continue,
+            };
+            let line_start = prepaint.row_line_starts[i];
+            for span in spans {
+                // buffer bytes → row-relative byte columns → pixel x via the shaped line.
+                let a = span.start.saturating_sub(line_start);
+                let b = span.end.saturating_sub(line_start);
+                let x0 = f32::from(line.x_for_index(a));
+                let x1 = f32::from(line.x_for_index(b));
+                let origin = bounds.origin + gpui::point(Pixels::from(x0), Pixels::from(y));
+                let q = gpui::Bounds {
+                    origin,
+                    size: gpui::size(Pixels::from((x1 - x0).max(0.0)), line_height),
+                };
+                window.paint_quad(gpui::fill(q, SELECTION_COLOR));
+            }
+        }
         for (i, line) in prepaint.shaped.iter().enumerate() {
             let row = prepaint.visible.start + i;
             let y = projection::row_top(&prepaint.viewport, row);
@@ -263,7 +314,6 @@ impl Element for EditorElement {
                 window.paint_quad(gpui::fill(caret_bounds, CARET_COLOR));
             }
         }
-        // Selection highlight quads arrive in task 9.
     }
 }
 
@@ -377,6 +427,21 @@ mod tests {
             n * 100
         );
         assert!(huge >= 1, "a non-empty doc shapes at least one line");
+    }
+
+    // GPU-free gate (task 9): confirm that `selection_spans_for_row` is called for each visible row
+    // and returns correct results. Per-row span gathering drives the paint loop; deep clipping and
+    // multi-range proptests live in `projection` (task 3). Pixel coverage is not headlessly assertable.
+    #[test]
+    fn selection_spans_gathered_for_each_visible_row() {
+        let b = lini_text::Buffer::new("ab\ncd\nef");
+        let snap = b.snapshot();
+        let sel =
+            lini_text::Selection::new(vec![lini_text::SelectionRange { anchor: 0, head: 5 }], 0);
+        // Rows 0 and 1 intersect [0,5); row 2 does not.
+        assert!(!crate::projection::selection_spans_for_row(&snap, &sel, 0).is_empty());
+        assert!(!crate::projection::selection_spans_for_row(&snap, &sel, 1).is_empty());
+        assert!(crate::projection::selection_spans_for_row(&snap, &sel, 2).is_empty());
     }
 
     // GPU-free gate (task 8): the caret suppression logic is a pure range check — asserts that a

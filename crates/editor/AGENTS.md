@@ -51,6 +51,10 @@ The caret quad is painted at `row_top` × the shaped line's byte-column→x; the
 comes from `projection::caret_cell` (maps selection head byte → `Point { row, col }`), and the
 pixel x comes from `shaped_line.x_for_index(col)` (via `ShapedLine`'s `Deref` to `Arc<LineLayout>`).
 The caret is suppressed (no draw, no panic) when the caret row is outside `[visible.start, visible.end)`.
+Selection highlights are per-row quads from `projection::selection_spans_for_row`, painted behind
+text for EVERY range of the multi-range selection. Buffer-byte span endpoints are converted to
+row-relative byte columns via `saturating_sub(line_start)` before being passed to `x_for_index`;
+off-screen rows and collapsed selections (anchor == head → no span) draw nothing.
 
 ### Real gpui `Element` API at rev `f99df1a1` (task 5 — recorded for tasks 8/9)
 
