@@ -73,6 +73,68 @@ mod tests {
         assert_eq!(e.new_end_position, tree_sitter::Point { row: 1, column: 1 });
     }
 
+    #[test]
+    fn remove_yields_matching_input_edit() {
+        // Doc "foo\nbar\nbaz" (11 bytes).
+        // Remove bytes [4, 8) which is "bar\n" (row 1, col 0 through row 2, col 0).
+        //
+        // Before layout:
+        //   row 0: "foo\n"  bytes 0-3
+        //   row 1: "bar\n"  bytes 4-7
+        //   row 2: "baz"    bytes 8-10
+        //
+        // After removing [4, 8): "foo\nbaz" (7 bytes).
+        //   row 0: "foo\n"  bytes 0-3
+        //   row 1: "baz"    bytes 4-6
+        //
+        // Expected InputEdit:
+        //   start_byte=4, old_end_byte=8, new_end_byte=4
+        //   start_position     = { row: 1, column: 0 }  (before, byte 4)
+        //   old_end_position   = { row: 2, column: 0 }  (before, byte 8)
+        //   new_end_position   = { row: 1, column: 0 }  (after,  byte 4)
+        let (before, after, change) = edit("foo\nbar\nbaz", 4..8, "");
+        let edits = input_edit_from_change(&change, &before, &after);
+        assert_eq!(edits.len(), 1);
+        let e = &edits[0];
+        assert_eq!(e.start_byte, 4);
+        assert_eq!(e.old_end_byte, 8);
+        assert_eq!(e.new_end_byte, 4);
+        assert_eq!(e.start_position, tree_sitter::Point { row: 1, column: 0 });
+        assert_eq!(e.old_end_position, tree_sitter::Point { row: 2, column: 0 });
+        assert_eq!(e.new_end_position, tree_sitter::Point { row: 1, column: 0 });
+    }
+
+    #[test]
+    fn replace_yields_matching_input_edit() {
+        // Doc "foo\nbar\nbaz" (11 bytes).
+        // Replace bytes [4, 8) ("bar\n") with "XY" (2 bytes).
+        //
+        // Before layout:
+        //   row 0: "foo\n"  bytes 0-3
+        //   row 1: "bar\n"  bytes 4-7
+        //   row 2: "baz"    bytes 8-10
+        //
+        // After replacing [4, 8) with "XY": "foo\nXYbaz" (9 bytes).
+        //   row 0: "foo\n"  bytes 0-3
+        //   row 1: "XYbaz"  bytes 4-8
+        //
+        // Expected InputEdit:
+        //   start_byte=4,  old_end_byte=8,  new_end_byte=6  (4 + "XY".len())
+        //   start_position     = { row: 1, column: 0 }  (before, byte 4)
+        //   old_end_position   = { row: 2, column: 0 }  (before, byte 8)
+        //   new_end_position   = { row: 1, column: 2 }  (after,  byte 6)
+        let (before, after, change) = edit("foo\nbar\nbaz", 4..8, "XY");
+        let edits = input_edit_from_change(&change, &before, &after);
+        assert_eq!(edits.len(), 1);
+        let e = &edits[0];
+        assert_eq!(e.start_byte, 4);
+        assert_eq!(e.old_end_byte, 8);
+        assert_eq!(e.new_end_byte, 6);
+        assert_eq!(e.start_position, tree_sitter::Point { row: 1, column: 0 });
+        assert_eq!(e.old_end_position, tree_sitter::Point { row: 2, column: 0 });
+        assert_eq!(e.new_end_position, tree_sitter::Point { row: 1, column: 2 });
+    }
+
     proptest::proptest! {
         #[test]
         fn input_edit_byte_offsets_bracket_the_change(
