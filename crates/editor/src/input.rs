@@ -150,10 +150,12 @@ pub fn line_end(buf: &Buffer, sel: &Selection) -> Selection {
 }
 
 /// Move the caret one row up (`delta = -1`) or down (`delta = +1`), preserving the byte-column
-/// offset within the line.  The target column is clamped to the target line's byte length, then
-/// snapped to the nearest grapheme boundary at-or-before that position so the caret never lands
-/// mid-grapheme.  When `extend` is `true` the anchor is kept (shift+arrow selection); when
-/// `false` the result is a collapsed cursor.
+/// offset within the line.  The delta magnitude is honored (e.g. `delta = -25` moves up 25 rows),
+/// which makes PageUp/PageDown work correctly.  The target column is clamped to the target line's
+/// CONTENT end (before any trailing `\n`/`\r\n`), then snapped to the nearest grapheme boundary
+/// at-or-before that position so the caret never lands on a trailing newline or mid-grapheme.
+/// When `extend` is `true` the anchor is kept (shift+arrow selection); when `false` the result is
+/// a collapsed cursor.
 ///
 /// **Goal-column memory** (remembering the *widest* column across a sequence of vertical moves
 /// through short intervening lines) is deferred to a later phase; passing through a line that is
@@ -161,15 +163,29 @@ pub fn line_end(buf: &Buffer, sel: &Selection) -> Selection {
 pub fn move_vertical(buf: &Buffer, sel: &Selection, delta: isize, extend: bool) -> Selection {
     let head = sel.primary().head;
     let p = buf.byte_to_point(head);
+    // Honor the full magnitude of `delta`, not just its sign.
+    let n = delta.unsigned_abs();
     let target_row = if delta < 0 {
-        p.row.saturating_sub(1)
+        p.row.saturating_sub(n)
     } else {
-        p.row + 1 // point_to_byte clamps row to the last real line
+        p.row + n // point_to_byte clamps the row to the last real line
     };
-    let raw = buf.point_to_byte(lini_core::Point {
+    // Compute the content end of the target line (before any trailing '\n'/'\r\n') so the caret
+    // cannot land on the newline character itself.  `buf.line_end(line_start)` returns the byte
+    // offset immediately before the line terminator (or the document end for the last line).
+    let target_line_start = buf.point_to_byte(lini_core::Point {
         row: target_row,
-        col: p.col,
+        col: 0,
     });
+    let target_content_end = buf.line_end(target_line_start);
+    // Convert (target_row, same col) to a byte offset, then clamp to the content end so we never
+    // land on the newline, then snap to a grapheme boundary.
+    let raw = buf
+        .point_to_byte(lini_core::Point {
+            row: target_row,
+            col: p.col,
+        })
+        .min(target_content_end);
     let new_head = buf.clip_to_grapheme(raw);
     if extend {
         Selection::new(
@@ -188,6 +204,34 @@ pub fn move_vertical(buf: &Buffer, sel: &Selection, delta: isize, extend: bool) 
             0,
         )
     }
+}
+
+/// Extend the selection one grapheme to the left (keep anchor, move head).  Used by SelectLeft;
+/// extracted from the view so both selection and non-selection horizontal motion share the same
+/// grapheme-stepping code path.
+pub fn select_left(buf: &Buffer, sel: &Selection) -> Selection {
+    let head = buf.prev_grapheme_boundary(sel.primary().head);
+    Selection::new(
+        vec![SelectionRange {
+            anchor: sel.primary().anchor,
+            head,
+        }],
+        0,
+    )
+}
+
+/// Extend the selection one grapheme to the right (keep anchor, move head).  Used by SelectRight;
+/// extracted from the view so both selection and non-selection horizontal motion share the same
+/// grapheme-stepping code path.
+pub fn select_right(buf: &Buffer, sel: &Selection) -> Selection {
+    let head = buf.next_grapheme_boundary(sel.primary().head);
+    Selection::new(
+        vec![SelectionRange {
+            anchor: sel.primary().anchor,
+            head,
+        }],
+        0,
+    )
 }
 
 /// Move the caret to the very start of the document.
@@ -389,6 +433,117 @@ mod tests {
         assert_eq!(next.primary().head, 1);
         // Verify it IS a grapheme boundary by checking the next move is correct.
         assert!(next.primary().head <= b.len_bytes());
+    }
+
+    // ── Fix 1 tests: move_vertical honors the delta magnitude ────────────────
+
+    #[test]
+    fn move_vertical_multi_row_up_honors_magnitude() {
+        // 20 rows of "x\n"; caret on row 10, col 0.  Moving up by 5 must land on row 5, not row 9.
+        let text = "x\n".repeat(20);
+        let b = Buffer::new(&text);
+        // Row 10 starts at byte 20 (each "x\n" is 2 bytes).
+        let sel = Selection::cursor(20);
+        let next = move_vertical(&b, &sel, -5, false);
+        // Row 5 starts at byte 10.
+        assert_eq!(next.primary().head, 10, "should land on row 5 (byte 10)");
+    }
+
+    #[test]
+    fn move_vertical_multi_row_down_honors_magnitude() {
+        // 20 rows; caret on row 10, move down 5 → row 15.
+        let text = "x\n".repeat(20);
+        let b = Buffer::new(&text);
+        // Row 10 starts at byte 20.
+        let sel = Selection::cursor(20);
+        let next = move_vertical(&b, &sel, 5, false);
+        // Row 15 starts at byte 30.
+        assert_eq!(next.primary().head, 30, "should land on row 15 (byte 30)");
+    }
+
+    // ── Fix 2 tests: move_vertical clamps to content end, not past the '\n' ──
+
+    #[test]
+    fn move_vertical_onto_shorter_non_last_line_stays_before_newline() {
+        // "ab\nhello" — caret at (row 1, col 4) = byte 7 ('o'); moving UP should land at
+        // row 0, clamped to content end = byte 2 (just before '\n'), NOT byte 3 (the '\n').
+        let b = Buffer::new("ab\nhello");
+        // row 0: "ab\n" (bytes 0-2, content end at byte 2)
+        // row 1: "hello" (bytes 3-7, content end at byte 8 = doc end)
+        // caret at byte 7 (col 4 within row 1)
+        let sel = Selection::cursor(7);
+        let next = move_vertical(&b, &sel, -1, false);
+        assert_eq!(
+            next.primary().head,
+            2,
+            "should land at byte 2 (row 0, col 2 = content end), not byte 3 (the \\n)"
+        );
+    }
+
+    #[test]
+    fn move_vertical_onto_last_line_no_newline_clamps_correctly() {
+        // "hello\nab" — caret at row 0, col 4 = byte 4 ('o'); moving DOWN to row 1 (2 chars,
+        // no trailing newline) should clamp to byte 8 = content end of "ab".
+        let b = Buffer::new("hello\nab");
+        let sel = Selection::cursor(4); // row 0, col 4
+        let next = move_vertical(&b, &sel, 1, false);
+        // row 1 starts at byte 6 ("ab"), content end at byte 8.
+        assert_eq!(
+            next.primary().head,
+            8,
+            "should clamp to content end of last row (byte 8)"
+        );
+    }
+
+    // ── Fix 3 tests: select_left / select_right ───────────────────────────────
+
+    #[test]
+    fn select_left_extends_one_grapheme_keeps_anchor() {
+        // "aé" (a=byte 0, é=bytes 1-2); caret at byte 3, anchor at byte 3.
+        let b = Buffer::new("aé");
+        let sel = Selection::new(vec![SelectionRange { anchor: 3, head: 3 }], 0);
+        let next = select_left(&b, &sel);
+        // é is 2 bytes; prev boundary from 3 = 1.
+        assert_eq!(next.primary().anchor, 3, "anchor must stay");
+        assert_eq!(
+            next.primary().head,
+            1,
+            "head moves left one grapheme (past é)"
+        );
+    }
+
+    #[test]
+    fn select_right_extends_one_grapheme_keeps_anchor() {
+        // "aé"; caret at byte 0, anchor at byte 0.
+        let b = Buffer::new("aé");
+        let sel = Selection::new(vec![SelectionRange { anchor: 0, head: 0 }], 0);
+        let next = select_right(&b, &sel);
+        assert_eq!(next.primary().anchor, 0, "anchor must stay");
+        assert_eq!(
+            next.primary().head,
+            1,
+            "head moves right one grapheme (past 'a')"
+        );
+    }
+
+    #[test]
+    fn select_left_across_multibyte_emoji() {
+        // "😀b" (😀=4 bytes, boundaries: 0,4,5); caret+anchor at byte 5.
+        let b = Buffer::new("😀b");
+        let sel = Selection::new(vec![SelectionRange { anchor: 5, head: 5 }], 0);
+        let next = select_left(&b, &sel);
+        assert_eq!(next.primary().anchor, 5);
+        assert_eq!(next.primary().head, 4); // prev boundary from 5 = 4 (start of 'b')
+    }
+
+    #[test]
+    fn select_right_across_multibyte_emoji() {
+        // "😀b"; caret+anchor at byte 0.
+        let b = Buffer::new("😀b");
+        let sel = Selection::new(vec![SelectionRange { anchor: 0, head: 0 }], 0);
+        let next = select_right(&b, &sel);
+        assert_eq!(next.primary().anchor, 0);
+        assert_eq!(next.primary().head, 4); // next boundary from 0 = 4 (end of 😀)
     }
 
     #[test]
