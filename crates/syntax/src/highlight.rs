@@ -10,6 +10,9 @@ use tree_sitter::StreamingIterator as _;
 /// Per-frame query bound (Zed `MAX_BYTES_TO_QUERY`): the highlight pass never queries more than this
 /// many bytes around the viewport, capping pathological per-frame cost.
 const MAX_BYTES_TO_QUERY: usize = 16 * 1024;
+/// Per-frame match cap (Zed `set_match_limit`): bounds the cursor's in-flight match set, a secondary
+/// defense against a pathological query exploding match state within the byte window.
+const MATCH_LIMIT: u32 = 64;
 
 /// A flat capture-id → `StyleId` table, built ONCE per (grammar, theme). `get` is O(1); a capture id
 /// past the table resolves to `StyleId::DEFAULT`.
@@ -82,6 +85,7 @@ pub fn highlight(
 
     let mut cursor = tree_sitter::QueryCursor::new();
     cursor.set_byte_range(q_start..q_end);
+    cursor.set_match_limit(MATCH_LIMIT);
 
     let provider = RopeProvider(text);
     let mut it = cursor.captures(query, tree.root_node(), provider);
