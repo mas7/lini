@@ -1,0 +1,541 @@
+//! `EditorView` — the GPUI `Render` view (spec §3): holds the `Document` entity, the scroll state,
+//! and a focus handle; observes the document to re-render on edits; `render` returns the
+//! `EditorElement` with focus + key context. The view owns ephemeral view state (scroll, focus);
+//! durable state lives in `Document` (the State/View seam).
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use crate::document::Document;
+use crate::element::EditorElement;
+use crate::input::{
+    Backspace, DeleteForward, DocEnd, DocStart, InsertNewline, LineEnd, LineStart, MoveDown,
+    MoveLeft, MoveRight, MoveUp, PageDown, PageUp, Redo, SelectDown, SelectLeft, SelectRight,
+    SelectUp, Undo, WordLeft, WordRight,
+};
+use gpui::{
+    div, prelude::*, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Render,
+    ScrollWheelEvent, Window,
+};
+#[cfg(feature = "dev-hud")]
+use lini_core::latency::{DurationNanos, LatencyHistogram};
+use lini_text::Transaction;
+
+/// Ephemeral scroll state: the vertical offset in fractional lines (whole = top row).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScrollState {
+    /// Vertical scroll offset in fractional lines.
+    pub top_lines: f32,
+}
+
+/// The editor view: a `Document` + scroll + focus. `Entity<EditorView>` is what the binary mounts.
+pub struct EditorView {
+    /// The durable document State.
+    document: Entity<Document>,
+    /// Ephemeral scroll offset.
+    scroll: ScrollState,
+    /// Keyboard focus handle (minted in the view; tracked in `render`).
+    focus: FocusHandle,
+    /// Rows currently visible in the viewport; written by `EditorElement::prepaint` each frame.
+    /// Initialized to 1.0 so page-up/down have a safe fallback before the first frame.
+    viewport_rows: Rc<Cell<f32>>,
+    /// Frame-time histogram (pure, no clock) fed by the render callback. Used by the dev-hud
+    /// overlay (`dev-hud` feature) to display p50/p99 latency. The clock read lives here (shell),
+    /// keeping `core::latency` pure per spec D5.
+    #[cfg(feature = "dev-hud")]
+    frame_hist: LatencyHistogram,
+    /// Last-frame start timestamp; paired with the `dev-hud` histogram.
+    #[cfg(feature = "dev-hud")]
+    last_frame_start: Option<std::time::Instant>,
+}
+
+impl EditorView {
+    /// Build a view over `document`, minting a focus handle and observing the document so edits
+    /// re-render. `cx.observe(&document, …)` is detached: it lives for the view's lifetime.
+    pub fn new(document: Entity<Document>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe(&document, |_this, _doc, cx| cx.notify())
+            .detach();
+        Self {
+            document,
+            scroll: ScrollState::default(),
+            focus: cx.focus_handle(),
+            viewport_rows: Rc::new(Cell::new(1.0)),
+            #[cfg(feature = "dev-hud")]
+            frame_hist: LatencyHistogram::new(),
+            #[cfg(feature = "dev-hud")]
+            last_frame_start: None,
+        }
+    }
+
+    /// Apply a transaction built from the current document state. Errors are logged; a rejected
+    /// edit leaves the buffer completely untouched (atomic, no panic).
+    fn edit_with(
+        &mut self,
+        build: impl FnOnce(
+            &lini_text::Buffer,
+            &lini_text::Selection,
+        ) -> Result<Transaction, lini_text::TextError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.document.update(cx, |doc, cx| {
+            let buf = doc.buffer_ref();
+            let sel = buf.selection().clone();
+            match build(buf, &sel) {
+                Ok(tx) => {
+                    if let Err(e) = doc.apply(tx) {
+                        eprintln!("lini: edit rejected: {e}");
+                    }
+                }
+                Err(e) => eprintln!("lini: failed to build transaction: {e}"),
+            }
+            cx.notify();
+        });
+        self.ensure_caret_visible(cx);
+    }
+
+    /// Apply a pure cursor motion (no history entry). The closure receives `(buf, sel)` and returns
+    /// the new `Selection`; `Document::set_selection` stores it without going through undo history.
+    fn move_selection(
+        &mut self,
+        compute: impl FnOnce(&lini_text::Buffer, &lini_text::Selection) -> lini_text::Selection,
+        cx: &mut Context<Self>,
+    ) {
+        self.document.update(cx, |doc, cx| {
+            let buf = doc.buffer_ref();
+            let sel = buf.selection().clone();
+            let next_sel = compute(buf, &sel);
+            doc.set_selection(next_sel);
+            cx.notify();
+        });
+        self.ensure_caret_visible(cx);
+    }
+
+    /// Adjust `scroll.top_lines` so the primary caret head row is visible. Reads the current
+    /// document selection, derives the head row, then delegates to `projection::scroll_into_view`.
+    /// Calls `cx.notify()` only when the scroll offset actually changes.
+    fn ensure_caret_visible(&mut self, cx: &mut Context<Self>) {
+        let (caret_row, line_count) = {
+            let doc = self.document.read(cx);
+            let snap = doc.snapshot();
+            let head = doc.selection().primary().head;
+            (snap.byte_to_point(head).row, snap.len_lines())
+        };
+        let rows_in_view = self.viewport_rows.get().max(1.0);
+        let line_height = crate::element::line_height_px();
+        let vp = crate::projection::Viewport {
+            scroll_top_lines: self.scroll.top_lines,
+            height: rows_in_view * line_height,
+            line_height,
+            width: 0.0, // width not needed for vertical scroll-into-view
+        };
+        let new_top = crate::projection::scroll_into_view(&vp, caret_row, line_count);
+        if (new_top - self.scroll.top_lines).abs() > f32::EPSILON {
+            self.scroll.top_lines = new_top;
+            cx.notify();
+        }
+    }
+
+    /// Apply a raw scroll delta in fractional lines (positive = scroll content up = increase offset).
+    /// Clamps to `[0, max_scroll]` before storing.
+    fn apply_scroll_delta(&mut self, delta_lines: f32, line_count: usize, cx: &mut Context<Self>) {
+        let rows_in_view = self.viewport_rows.get().max(1.0);
+        self.scroll.top_lines = crate::input::clamp_scroll(
+            self.scroll.top_lines + delta_lines,
+            line_count,
+            rows_in_view,
+        );
+        cx.notify();
+    }
+
+    /// Scroll-wheel handler: converts `ScrollDelta` to fractional lines and delegates to
+    /// `apply_scroll_delta`. Negative y pixel delta (wheel down) increases `top_lines`.
+    fn on_scroll_wheel(
+        &mut self,
+        ev: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line_height = gpui::Pixels::from(crate::element::line_height_px());
+        // pixel_delta converts Lines or Pixels deltas to a pixel Point.
+        // Negative y = scrolling downward (content moves up → top_lines increases).
+        let dy = f32::from(ev.delta.pixel_delta(line_height).y);
+        let delta_lines = -(dy / f32::from(line_height));
+        let line_count = {
+            let doc = self.document.read(cx);
+            doc.snapshot().len_lines()
+        };
+        self.apply_scroll_delta(delta_lines, line_count, cx);
+    }
+
+    /// Page Up: scroll and move the caret up by one viewport height (in fractional lines).
+    fn on_page_up(&mut self, _: &PageUp, _window: &mut Window, cx: &mut Context<Self>) {
+        let page = self.viewport_rows.get().max(1.0);
+        let line_count = self.document.read(cx).snapshot().len_lines();
+        self.apply_scroll_delta(-page, line_count, cx);
+        self.move_selection(
+            |buf, sel| crate::input::move_vertical(buf, sel, -(page as isize), false),
+            cx,
+        );
+    }
+
+    /// Page Down: scroll and move the caret down by one viewport height (in fractional lines).
+    fn on_page_down(&mut self, _: &PageDown, _window: &mut Window, cx: &mut Context<Self>) {
+        let page = self.viewport_rows.get().max(1.0);
+        let line_count = self.document.read(cx).snapshot().len_lines();
+        self.apply_scroll_delta(page, line_count, cx);
+        self.move_selection(
+            |buf, sel| crate::input::move_vertical(buf, sel, page as isize, false),
+            cx,
+        );
+    }
+
+    /// Backspace: delete grapheme left of caret (or selected range).
+    fn on_backspace(&mut self, _: &Backspace, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(crate::input::backspace, cx);
+    }
+
+    /// Delete forward: delete grapheme right of caret (or selected range).
+    fn on_delete_forward(
+        &mut self,
+        _: &DeleteForward,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(crate::input::delete_forward, cx);
+    }
+
+    /// Insert a newline at the caret.
+    fn on_insert_newline(
+        &mut self,
+        _: &InsertNewline,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(|buf, sel| crate::input::insert_text(buf, sel, "\n"), cx);
+    }
+
+    /// Move left one grapheme.
+    fn on_move_left(&mut self, _: &MoveLeft, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(crate::input::move_left, cx);
+    }
+
+    /// Move right one grapheme.
+    fn on_move_right(&mut self, _: &MoveRight, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(crate::input::move_right, cx);
+    }
+
+    /// Move up one row, preserving the byte-column (clamped + grapheme-snapped).
+    fn on_move_up(&mut self, _: &MoveUp, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(
+            |buf, sel| crate::input::move_vertical(buf, sel, -1, false),
+            cx,
+        );
+    }
+
+    /// Move down one row, preserving the byte-column (clamped + grapheme-snapped).
+    fn on_move_down(&mut self, _: &MoveDown, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(
+            |buf, sel| crate::input::move_vertical(buf, sel, 1, false),
+            cx,
+        );
+    }
+
+    /// Move to start of line.
+    fn on_line_start(&mut self, _: &LineStart, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(crate::input::line_start, cx);
+    }
+
+    /// Move to end of line.
+    fn on_line_end(&mut self, _: &LineEnd, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(crate::input::line_end, cx);
+    }
+
+    /// Move to document start.
+    fn on_doc_start(&mut self, _: &DocStart, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(|_buf, _sel| crate::input::doc_start(), cx);
+    }
+
+    /// Move to document end.
+    fn on_doc_end(&mut self, _: &DocEnd, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(|buf, _sel| crate::input::doc_end(buf), cx);
+    }
+
+    /// Select left one grapheme (extend selection).
+    fn on_select_left(&mut self, _: &SelectLeft, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(
+            |buf, sel| {
+                let head = buf.prev_grapheme_boundary(sel.primary().head);
+                lini_text::Selection::new(
+                    vec![lini_text::SelectionRange {
+                        anchor: sel.primary().anchor,
+                        head,
+                    }],
+                    0,
+                )
+            },
+            cx,
+        );
+    }
+
+    /// Select right one grapheme (extend selection).
+    fn on_select_right(&mut self, _: &SelectRight, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(
+            |buf, sel| {
+                let head = buf.next_grapheme_boundary(sel.primary().head);
+                lini_text::Selection::new(
+                    vec![lini_text::SelectionRange {
+                        anchor: sel.primary().anchor,
+                        head,
+                    }],
+                    0,
+                )
+            },
+            cx,
+        );
+    }
+
+    /// Select up one row, extending the selection head while keeping the anchor.
+    fn on_select_up(&mut self, _: &SelectUp, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(
+            |buf, sel| crate::input::move_vertical(buf, sel, -1, true),
+            cx,
+        );
+    }
+
+    /// Select down one row, extending the selection head while keeping the anchor.
+    fn on_select_down(&mut self, _: &SelectDown, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(
+            |buf, sel| crate::input::move_vertical(buf, sel, 1, true),
+            cx,
+        );
+    }
+
+    /// Word left — placeholder for Phase-2.5 (moves left one grapheme for now).
+    fn on_word_left(&mut self, _: &WordLeft, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(crate::input::move_left, cx);
+    }
+
+    /// Word right — placeholder for Phase-2.5 (moves right one grapheme for now).
+    fn on_word_right(&mut self, _: &WordRight, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(crate::input::move_right, cx);
+    }
+
+    /// Undo the most recent edit step.
+    fn on_undo(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
+        self.document.update(cx, |doc, cx| {
+            doc.undo();
+            cx.notify();
+        });
+    }
+
+    /// Redo the most recently undone edit step.
+    fn on_redo(&mut self, _: &Redo, _window: &mut Window, cx: &mut Context<Self>) {
+        self.document.update(cx, |doc, cx| {
+            doc.redo();
+            cx.notify();
+        });
+    }
+
+    /// Catch-all for printable characters that are not bound to an action.
+    fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        // Only handle printable characters (key_char is Some for printable, None for e.g. ctrl-z).
+        let Some(ref ch) = ev.keystroke.key_char else {
+            return;
+        };
+        // Skip if any modifier (other than shift, which is already in key_char) is held.
+        let m = &ev.keystroke.modifiers;
+        if m.control || m.platform || m.alt || m.function {
+            return;
+        }
+        let text = ch.clone();
+        self.edit_with(
+            move |buf, sel| crate::input::insert_text(buf, sel, &text),
+            cx,
+        );
+    }
+}
+
+impl Focusable for EditorView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for EditorView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Record inter-frame time for the dev-hud histogram (clock read in the shell, keeping
+        // core::latency pure per spec D5). Compiled out unless `--features dev-hud`.
+        #[cfg(feature = "dev-hud")]
+        {
+            let now = std::time::Instant::now();
+            if let Some(prev) = self.last_frame_start {
+                let elapsed_ns = now.duration_since(prev).as_nanos() as u64;
+                self.frame_hist.record(DurationNanos(elapsed_ns));
+            }
+            self.last_frame_start = Some(now);
+        }
+
+        // `mut` is needed only when `dev-hud` is active (to append the HUD child); suppress the
+        // lint when the feature is off so `-D warnings` stays clean.
+        #[cfg_attr(not(feature = "dev-hud"), allow(unused_mut))]
+        let mut el = div()
+            .size_full()
+            .track_focus(&self.focus)
+            .key_context("Editor")
+            .on_action(cx.listener(Self::on_backspace))
+            .on_action(cx.listener(Self::on_delete_forward))
+            .on_action(cx.listener(Self::on_insert_newline))
+            .on_action(cx.listener(Self::on_move_left))
+            .on_action(cx.listener(Self::on_move_right))
+            .on_action(cx.listener(Self::on_move_up))
+            .on_action(cx.listener(Self::on_move_down))
+            .on_action(cx.listener(Self::on_line_start))
+            .on_action(cx.listener(Self::on_line_end))
+            .on_action(cx.listener(Self::on_doc_start))
+            .on_action(cx.listener(Self::on_doc_end))
+            .on_action(cx.listener(Self::on_select_left))
+            .on_action(cx.listener(Self::on_select_right))
+            .on_action(cx.listener(Self::on_select_up))
+            .on_action(cx.listener(Self::on_select_down))
+            .on_action(cx.listener(Self::on_word_left))
+            .on_action(cx.listener(Self::on_word_right))
+            .on_action(cx.listener(Self::on_undo))
+            .on_action(cx.listener(Self::on_redo))
+            .on_action(cx.listener(Self::on_page_up))
+            .on_action(cx.listener(Self::on_page_down))
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(EditorElement::new(
+                self.document.clone(),
+                self.scroll.top_lines,
+                Rc::clone(&self.viewport_rows),
+            ));
+        // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
+        // shipped in normal builds). The HUD reads `frame_hist` which is fed above.
+        #[cfg(feature = "dev-hud")]
+        {
+            el = el.child(crate::hud::hud(&self.frame_hist));
+        }
+        el
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::input::default_keymap;
+    use lini_text::{Selection, SelectionRange};
+
+    #[gpui::test]
+    fn view_renders_without_panic(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("hello\nworld"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        // Draw once: must not panic. (Headless smoke — no pixel assertion.)
+        view.update(vcx, |_v, cx| cx.notify());
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn editing_the_document_notifies_the_view(cx: &mut gpui::TestAppContext) {
+        use lini_text::{Origin, Transaction};
+        let doc = cx.new(|_cx| Document::from_str(""));
+        let (_view, vcx) =
+            cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        // Applying an edit bumps the doc version; the observe wiring requests a re-render.
+        doc.update(vcx, |d, cx| {
+            d.apply(Transaction::edit(0, 0..0, "z", Origin::Type).unwrap())
+                .unwrap();
+            cx.notify();
+        });
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "z");
+    }
+
+    #[gpui::test]
+    fn dispatched_backspace_mutates_the_buffer(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+
+        let doc = cx.new(|_cx| Document::from_str("ab"));
+        // Place the caret at the end (byte 2).
+        doc.update(cx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange { anchor: 2, head: 2 }],
+                0,
+            ));
+        });
+
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+
+        // Focus the view so key dispatch reaches it.
+        vcx.focus(&view);
+        vcx.run_until_parked();
+
+        vcx.simulate_keystrokes("backspace");
+        vcx.run_until_parked();
+
+        let text = doc.read_with(vcx, |d, _| d.snapshot().text());
+        assert_eq!(text, "a");
+    }
+
+    #[gpui::test]
+    fn undo_redo_round_trip_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+
+        let doc = cx.new(|_cx| Document::from_str(""));
+
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+
+        vcx.focus(&view);
+        vcx.run_until_parked();
+
+        // Type 'a' via on_key_down (printable char path).
+        vcx.simulate_keystrokes("a");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a");
+
+        // Undo via ctrl-z.
+        vcx.simulate_keystrokes("ctrl-z");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "");
+
+        // Redo via ctrl-shift-z.
+        vcx.simulate_keystrokes("ctrl-shift-z");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a");
+    }
+
+    /// Verify that the scroll-wheel handler advances `scroll.top_lines` downward and that the
+    /// clamping logic prevents it from going negative. The handler is called directly (bypassing
+    /// hitbox routing) via `apply_scroll_delta`, which is the same code path `on_scroll_wheel` uses.
+    #[gpui::test]
+    fn scroll_wheel_updates_offset(cx: &mut gpui::TestAppContext) {
+        // A 200-line document so there is room to scroll.
+        let big = "x\n".repeat(200);
+        let doc = cx.new(|_cx| Document::from_str(&big));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.run_until_parked();
+
+        let before = view.read_with(vcx, |v, _| v.scroll.top_lines);
+
+        // Scroll down by 3 lines directly through the internal helper.
+        view.update(vcx, |v, cx| {
+            v.apply_scroll_delta(3.0, 200, cx);
+        });
+        vcx.run_until_parked();
+
+        let after = view.read_with(vcx, |v, _| v.scroll.top_lines);
+        assert!(
+            after > before,
+            "scroll did not advance offset: {before} -> {after}"
+        );
+
+        // Scrolling far past the top should clamp at 0.
+        view.update(vcx, |v, cx| {
+            v.apply_scroll_delta(-9999.0, 200, cx);
+        });
+        vcx.run_until_parked();
+
+        let clamped = view.read_with(vcx, |v, _| v.scroll.top_lines);
+        assert!(clamped >= 0.0, "scroll must not go below 0, got {clamped}");
+    }
+}

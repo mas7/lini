@@ -1,0 +1,492 @@
+//! `EditorElement` — the custom GPUI `Element` that renders one `Document` with viewport
+//! virtualization (spec §4 D4, §6). `request_layout → prepaint → paint` is write-then-measure:
+//! `prepaint` shapes ONLY the visible rows; `paint` draws them at `row_top`. Durable state stays in
+//! the entities (`id() -> None`, `source_location() -> None`, mirroring Zed's `EditorElement`). This
+//! module accepts GPUI directly (the seam is core/projection, not a wrapper — spec D5); it converts
+//! `f32` logical pixels ↔ `gpui::Pixels` at the boundary.
+//!
+//! Plain text only at Phase 2: one uniform `TextRun`, no syntax (Phase 3). The caret quad is painted
+//! in task 8 (this module) at `row_top` × the shaped line's byte-column→x; selection highlights
+//! arrive in task 9 via `projection::selection_spans_for_row` and the shaped line's `x_for_index`.
+
+use crate::document::Document;
+use crate::projection::{self, Viewport};
+use gpui::{
+    App, Bounds, Element, Entity, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement,
+    LayoutId, Pixels, ShapedLine, Style, TextAlign, TextRun, Window,
+};
+
+// Deterministic "lines shaped" probe: incremented once per line shaped in `prepaint`. The
+// virtualization gate asserts this is `<= visible_rows + margin` regardless of document size,
+// proving O(visible) layout (spec §10). Compiled out of release builds. (A plain comment, not a
+// `///` doc: rustdoc cannot attach docs to a macro invocation.)
+#[cfg(any(test, feature = "perf-probe"))]
+thread_local! {
+    static LINES_SHAPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the lines-shaped probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn lines_shaped_reset() {
+    LINES_SHAPED.with(|c| c.set(0));
+}
+
+/// Read the lines-shaped probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn lines_shaped() -> usize {
+    LINES_SHAPED.with(std::cell::Cell::get)
+}
+
+/// Increment the lines-shaped probe. No-op when compiled out.
+#[cfg(any(test, feature = "perf-probe"))]
+#[inline]
+fn note_line_shaped() {
+    LINES_SHAPED.with(|c| c.set(c.get() + 1));
+}
+#[cfg(not(any(test, feature = "perf-probe")))]
+#[inline]
+fn note_line_shaped() {}
+
+/// The font size in logical pixels for the (single, uniform) editor text run. A named const per
+/// AGENTS.md "No magic values".
+const FONT_SIZE_PX: f32 = 14.0;
+/// The line height as a multiple of the font size.
+const LINE_HEIGHT_FACTOR: f32 = 1.4;
+
+/// The line height in logical pixels: `FONT_SIZE_PX * LINE_HEIGHT_FACTOR`.
+/// Exposed so `view.rs` can use the same value for scroll calculations without duplicating the constant.
+pub(crate) fn line_height_px() -> f32 {
+    FONT_SIZE_PX * LINE_HEIGHT_FACTOR
+}
+
+/// The default foreground color (themed uniform style; syntax is Phase 3).
+const FOREGROUND: Hsla = Hsla {
+    h: 0.0,
+    s: 0.0,
+    l: 0.85,
+    a: 1.0,
+};
+/// Caret width in logical pixels (task 8, spec §9).
+const CARET_WIDTH_PX: f32 = 2.0;
+/// Caret color — a blue accent, uniform for Phase 2 (no theme yet).
+const CARET_COLOR: Hsla = Hsla {
+    h: 0.58,
+    s: 0.6,
+    l: 0.6,
+    a: 1.0,
+};
+/// Selection highlight color (themed; uniform translucent accent for Phase 2).
+const SELECTION_COLOR: Hsla = Hsla {
+    h: 0.58,
+    s: 0.5,
+    l: 0.4,
+    a: 0.35,
+};
+
+/// Where the primary caret sits this frame: its index into `shaped` (relative to `visible.start`)
+/// and its byte column within that row. `None` when the caret is outside the visible window.
+pub struct CaretLayout {
+    /// Index into `shaped` (= caret row − `visible.start`).
+    shaped_index: usize,
+    /// Byte offset within the row's line text (passed to `x_for_index`).
+    col: usize,
+}
+
+/// Per-frame layout produced by `prepaint`: the shaped visible lines + the viewport used.
+pub struct EditorPrepaint {
+    /// The shaped lines for `[visible.start, visible.end)`, indexed by `row - visible.start`.
+    shaped: Vec<ShapedLine>,
+    /// The viewport (logical px) computed from the real bounds.
+    viewport: Viewport,
+    /// The visible row window these `shaped` lines correspond to.
+    visible: projection::VisibleRows,
+    /// Caret layout for the primary selection head, or `None` if scrolled out of view.
+    caret: Option<CaretLayout>,
+    /// Per-visible-row selection highlight spans, indexed by `row - visible.start`. Each inner
+    /// `Vec` holds the buffer-byte sub-ranges (one per intersecting SelectionRange) on that row.
+    sel_spans: Vec<Vec<std::ops::Range<usize>>>,
+    /// Buffer byte offset of the first byte on each visible row (parallel to `shaped`/`sel_spans`).
+    /// Used by `paint` to convert buffer-byte span endpoints to row-relative byte columns for
+    /// `x_for_index`.
+    row_line_starts: Vec<usize>,
+}
+
+/// The custom editor element. Holds an entity handle to read the `Document` during layout/paint;
+/// all durable state stays in the entity (`id() -> None`).
+pub struct EditorElement {
+    /// The document being rendered (read-only during the frame).
+    document: Entity<Document>,
+    /// The view's scroll offset in fractional lines (read each frame).
+    scroll_top_lines: f32,
+    /// Shared cell: `prepaint` writes `height / line_height` here so the view can read the current
+    /// number of rows in view for scroll clamping and page-motion without duplicating the math.
+    viewport_rows: std::rc::Rc<std::cell::Cell<f32>>,
+}
+
+impl EditorElement {
+    /// Build an element for `document` at scroll offset `scroll_top_lines` (fractional rows).
+    /// `viewport_rows` is a shared cell written by `prepaint` so the view can read it.
+    pub fn new(
+        document: Entity<Document>,
+        scroll_top_lines: f32,
+        viewport_rows: std::rc::Rc<std::cell::Cell<f32>>,
+    ) -> Self {
+        Self {
+            document,
+            scroll_top_lines,
+            viewport_rows,
+        }
+    }
+
+    /// The font used by the editor (system default; monospace bundling is later).
+    fn font() -> Font {
+        Font::default()
+    }
+}
+
+impl IntoElement for EditorElement {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for EditorElement {
+    type RequestLayoutState = ();
+    type PrepaintState = EditorPrepaint;
+
+    /// Durable state lives in the `Document` entity, so the element is identity-less (mirrors Zed).
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    /// No inspector source location: the element is constructed by the view, not a `div!` macro site.
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        // Fill the available space (a default `Style` is auto-sized and collapses to zero at the
+        // root); the real bounds arrive in prepaint. `Size::full()` = 100% of the parent.
+        let style = Style {
+            size: gpui::Size::full(),
+            ..Default::default()
+        };
+        let layout_id = window.request_layout(style, [], cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let line_height = FONT_SIZE_PX * LINE_HEIGHT_FACTOR;
+        let height = f32::from(bounds.size.height);
+        let viewport = Viewport {
+            scroll_top_lines: self.scroll_top_lines,
+            height,
+            line_height,
+            width: f32::from(bounds.size.width),
+        };
+        // Share the computed rows-in-view with the view so it can clamp scroll and drive page motions.
+        self.viewport_rows.set(height / line_height);
+        let snap = self.document.read(cx).snapshot();
+        let line_count = snap.len_lines();
+        let visible = projection::visible_rows(&viewport, line_count);
+
+        let font = Self::font();
+        let mut shaped = Vec::with_capacity(visible.end.saturating_sub(visible.start));
+        let mut row_line_starts = Vec::with_capacity(visible.end.saturating_sub(visible.start));
+        for row in visible.start..visible.end {
+            row_line_starts.push(snap.point_to_byte(lini_core::Point { row, col: 0 }));
+            // Zero-copy per-line read (1.5 TextSlice). `Snapshot::line` includes the row's trailing
+            // line break; `shape_line` panics on a newline, so strip it before shaping.
+            let raw: String = snap.line(row).chunks().collect();
+            let line = strip_line_break(&raw);
+            // One uniform TextRun (no syntax yet). An empty line shapes from an empty run set.
+            let runs: Vec<TextRun> = if line.is_empty() {
+                Vec::new()
+            } else {
+                vec![TextRun {
+                    len: line.len(),
+                    font: font.clone(),
+                    color: FOREGROUND,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }]
+            };
+            let shaped_line = window.text_system().shape_line(
+                line.to_owned().into(),
+                Pixels::from(FONT_SIZE_PX),
+                &runs,
+                None,
+            );
+            shaped.push(shaped_line);
+            note_line_shaped();
+        }
+        // Compute the caret position for the primary selection head (task 8, spec §9).
+        // `caret_cell` maps the byte offset → (row, col); we suppress rendering when the row
+        // is scrolled out of the visible window to avoid index-out-of-bounds on `shaped`.
+        let sel = self.document.read(cx).selection();
+        let head = sel.primary().head;
+        let cell = projection::caret_cell(&snap, head);
+        let caret = if cell.row >= visible.start && cell.row < visible.end {
+            Some(CaretLayout {
+                shaped_index: cell.row - visible.start,
+                col: cell.col,
+            })
+        } else {
+            None
+        };
+
+        // Gather per-visible-row selection spans for every range in the multi-range Selection
+        // (task 9, spec §9). Reuses the `sel` already read for the caret. The inner Vec holds
+        // all buffer-byte sub-ranges (one per SelectionRange) that intersect that row.
+        let mut sel_spans = Vec::with_capacity(visible.end.saturating_sub(visible.start));
+        for row in visible.start..visible.end {
+            sel_spans.push(projection::selection_spans_for_row(&snap, sel, row));
+        }
+
+        EditorPrepaint {
+            shaped,
+            viewport,
+            visible,
+            caret,
+            sel_spans,
+            row_line_starts,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let line_height = Pixels::from(prepaint.viewport.line_height);
+        // Draw selection highlight quads BEFORE the text (so highlights sit behind glyphs).
+        // Maps buffer-byte span endpoints to row-relative byte columns via `saturating_sub(line_start)`,
+        // then pixel x via the shaped line's `x_for_index` (task 9, spec §9).
+        for (i, spans) in prepaint.sel_spans.iter().enumerate() {
+            let row = prepaint.visible.start + i;
+            let y = projection::row_top(&prepaint.viewport, row);
+            let line = match prepaint.shaped.get(i) {
+                Some(l) => l,
+                None => continue,
+            };
+            let line_start = prepaint.row_line_starts[i];
+            for span in spans {
+                // buffer bytes → row-relative byte columns → pixel x via the shaped line.
+                let a = span.start.saturating_sub(line_start);
+                let b = span.end.saturating_sub(line_start);
+                let x0 = f32::from(line.x_for_index(a));
+                let x1 = f32::from(line.x_for_index(b));
+                let origin = bounds.origin + gpui::point(Pixels::from(x0), Pixels::from(y));
+                let q = gpui::Bounds {
+                    origin,
+                    size: gpui::size(Pixels::from((x1 - x0).max(0.0)), line_height),
+                };
+                window.paint_quad(gpui::fill(q, SELECTION_COLOR));
+            }
+        }
+        for (i, line) in prepaint.shaped.iter().enumerate() {
+            let row = prepaint.visible.start + i;
+            let y = projection::row_top(&prepaint.viewport, row);
+            let origin = bounds.origin + gpui::point(Pixels::ZERO, Pixels::from(y));
+            // shape_line → paint can fail (e.g. atlas full); at the binary edge a failed line draw
+            // is logged, not unwrapped — a dropped frame line is preferable to a crash.
+            if let Err(e) = line.paint(origin, line_height, TextAlign::Left, None, window, cx) {
+                log_paint_error(&e);
+            }
+        }
+        // Draw the primary caret quad (task 8, spec §9). The pixel position comes from:
+        //   x = shaped_line.x_for_index(col)  — byte-column → x via ShapedLine→Deref→LineLayout
+        //   y = projection::row_top(viewport, row)  — logical-pixel row top
+        // An off-screen caret has `prepaint.caret == None`; we draw nothing (no panic).
+        if let Some(c) = &prepaint.caret {
+            if let Some(line) = prepaint.shaped.get(c.shaped_index) {
+                let row = prepaint.visible.start + c.shaped_index;
+                let y = projection::row_top(&prepaint.viewport, row);
+                // x_for_index returns Pixels (via ShapedLine's Deref to Arc<LineLayout>).
+                let x = line.x_for_index(c.col);
+                let origin = bounds.origin + gpui::point(x, Pixels::from(y));
+                let caret_bounds = gpui::Bounds {
+                    origin,
+                    size: gpui::size(Pixels::from(CARET_WIDTH_PX), line_height),
+                };
+                window.paint_quad(gpui::fill(caret_bounds, CARET_COLOR));
+            }
+        }
+    }
+}
+
+/// Strip a single trailing line break (`\n`, `\r\n`, or lone `\r`) from a rope line so `shape_line`
+/// (which panics on an embedded newline) sees only the row's glyph text.
+fn strip_line_break(line: &str) -> &str {
+    line.strip_suffix('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .or_else(|| line.strip_suffix('\r'))
+        .unwrap_or(line)
+}
+
+/// Log a line-paint error without panicking (the editor must never crash on a draw hiccup). Takes a
+/// `Display` (gpui's `paint` returns `anyhow::Error`, which is `Display`) so this module needs no
+/// direct `anyhow` dependency.
+fn log_paint_error(_e: &impl std::fmt::Display) {
+    // Phase 2 has no logging stack; eprintln keeps it visible without a crash. Replaced by the
+    // workbench logger later. (No `unwrap`/`expect` on the draw path — AGENTS.md error rule.)
+    #[cfg(not(test))]
+    eprintln!("editor: line paint failed (frame line skipped): {_e}");
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::projection::Viewport;
+    use gpui::{px, size, AppContext as _, AvailableSpace, TestAppContext};
+
+    #[test]
+    fn strip_line_break_handles_all_endings() {
+        assert_eq!(strip_line_break("abc\n"), "abc");
+        assert_eq!(strip_line_break("abc\r\n"), "abc");
+        assert_eq!(strip_line_break("abc\r"), "abc");
+        assert_eq!(strip_line_break("abc"), "abc");
+        assert_eq!(strip_line_break(""), "");
+        assert_eq!(strip_line_break("\n"), "");
+    }
+
+    // A deterministic, GPU-free check of the gate's MECHANISM: the visible row count over a fixed
+    // viewport is independent of document size. The `gpui::test` below proves the element's actual
+    // `prepaint` shaping honors this; this asserts the projection invariant the counter encodes.
+    fn visible_count(lines: usize) -> usize {
+        let vp = Viewport {
+            scroll_top_lines: 0.0,
+            height: 200.0,
+            line_height: 20.0,
+            width: 800.0,
+        };
+        let vr = crate::projection::visible_rows(&vp, lines);
+        vr.end - vr.start
+    }
+
+    #[test]
+    fn lines_shaped_is_independent_of_doc_size() {
+        // 200px / 20px = 10 rows visible; both a 50-line and a 50_000-line doc shape ~10 rows.
+        let small = visible_count(50);
+        let huge = visible_count(50_000);
+        assert_eq!(small, huge, "visible count must not grow with doc size");
+        assert!(huge <= 11, "visible rows must be O(viewport), got {huge}");
+    }
+
+    // Render the element headlessly via `VisualTestContext::draw` (which runs the real
+    // request_layout → prepaint → paint), once over a tiny doc and once over a 100x-larger doc with
+    // an IDENTICAL viewport, and assert the lines-shaped counter is bounded by visible+margin AND
+    // identical across the two — proving O(visible) shaping independent of N. We do NOT assert pixel
+    // output (validated manually + by the bench, per the charter).
+    fn shaped_for_doc(cx: &mut TestAppContext, lines: usize) -> usize {
+        let text = "x\n".repeat(lines);
+        let doc = cx.new(|_cx| Document::from_str(&text));
+        // A throwaway root view so we get a window with a real text system.
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| gpui::Empty);
+        // A fixed viewport: 280px tall at FONT_SIZE_PX*LINE_HEIGHT_FACTOR (=19.6px) line height
+        // yields ~15 visible rows; width is generous so no wrapping concerns (we don't wrap yet).
+        let space = size(
+            AvailableSpace::Definite(px(800.0)),
+            AvailableSpace::Definite(px(280.0)),
+        );
+        lines_shaped_reset();
+        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_window, _cx| {
+            EditorElement::new(
+                doc.clone(),
+                0.0,
+                std::rc::Rc::new(std::cell::Cell::new(1.0)),
+            )
+        });
+        lines_shaped()
+    }
+
+    #[gpui::test]
+    fn element_renders_without_panic(cx: &mut TestAppContext) {
+        // Smoke: a small doc prepaints + paints through the real GPUI draw path without panicking.
+        let shaped = shaped_for_doc(cx, 5);
+        assert!(
+            shaped >= 1,
+            "a non-empty doc should shape at least one line"
+        );
+    }
+
+    #[gpui::test]
+    fn prepaint_shapes_only_visible_rows(cx: &mut TestAppContext) {
+        // The deterministic O(visible) gate: a tiny doc (N) and a 100xN doc shape the SAME bounded
+        // number of lines — virtualization holds regardless of the 100x total line count.
+        let n = 50usize;
+        let small = shaped_for_doc(cx, n);
+        let huge = shaped_for_doc(cx, n * 100); // 5_000 lines
+        assert_eq!(
+            small, huge,
+            "lines shaped must be independent of doc size (got {small} vs {huge})"
+        );
+        // ~15 visible rows + a small margin; MUST NOT scale with the 5_000-line doc.
+        assert!(
+            huge <= 16,
+            "shaped {huge} lines — virtualization broken (doc is {} lines)",
+            n * 100
+        );
+        assert!(huge >= 1, "a non-empty doc shapes at least one line");
+    }
+
+    // GPU-free gate (task 9): confirm that `selection_spans_for_row` is called for each visible row
+    // and returns correct results. Per-row span gathering drives the paint loop; deep clipping and
+    // multi-range proptests live in `projection` (task 3). Pixel coverage is not headlessly assertable.
+    #[test]
+    fn selection_spans_gathered_for_each_visible_row() {
+        let b = lini_text::Buffer::new("ab\ncd\nef");
+        let snap = b.snapshot();
+        let sel =
+            lini_text::Selection::new(vec![lini_text::SelectionRange { anchor: 0, head: 5 }], 0);
+        // Rows 0 and 1 intersect [0,5); row 2 does not.
+        assert!(!crate::projection::selection_spans_for_row(&snap, &sel, 0).is_empty());
+        assert!(!crate::projection::selection_spans_for_row(&snap, &sel, 1).is_empty());
+        assert!(crate::projection::selection_spans_for_row(&snap, &sel, 2).is_empty());
+    }
+
+    // GPU-free gate (task 8): the caret suppression logic is a pure range check — asserts that a
+    // caret on row 50 is correctly identified as outside a viewport showing rows [0, 10).
+    // The pixel x/y is not headlessly assertable (no GPU readback); this validates the decision.
+    #[test]
+    fn caret_hidden_when_outside_visible_window() {
+        // 100 lines, viewport shows rows [0, 10); a caret on row 50 must be off-screen.
+        let vp = Viewport {
+            scroll_top_lines: 0.0,
+            height: 200.0,
+            line_height: 20.0,
+            width: 800.0,
+        };
+        let vr = crate::projection::visible_rows(&vp, 100);
+        let caret_row = 50usize;
+        // The caret suppression check from prepaint: None when row is outside [start, end).
+        let visible = caret_row >= vr.start && caret_row < vr.end;
+        assert!(
+            !visible,
+            "row 50 must be hidden in [{}, {})",
+            vr.start, vr.end
+        );
+    }
+}

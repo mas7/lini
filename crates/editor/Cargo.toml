@@ -1,0 +1,29 @@
+[package]
+name = "lini-editor"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lini-core = { path = "../core" }
+lini-text = { path = "../text" }
+gpui = { workspace = true }
+gpui_platform = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+gpui = { workspace = true, features = ["test-support"] }
+
+[features]
+# The deterministic "lines shaped" probe used by the virtualization gate (task 5). Off in release.
+perf-probe = []
+# A dev-only frame-time HUD overlay (p50/p99 in ms). Never compiled into normal builds.
+dev-hud = []
+
+[[bench]]
+name = "frametime"
+harness = false

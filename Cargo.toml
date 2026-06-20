@@ -25,3 +25,14 @@ anyhow = "1.0"
 toml = "1.1"
 proptest = "1.5"
 criterion = "0.8"
+
+# GPUI (Zed's GPU UI framework) — pinned at ONE git rev for gpui + gpui_platform, >= the 120fps
+# frame-pacing work (zed.dev/blog/120fps: CADisplayLink + triple-buffering). crates.io 0.2.2 is
+# stale vs the custom-Element / ShapedLine::paint APIs we need (spec §2 D1). The exact rev was
+# selected from zed-industries/zed `main` and VALIDATED by Phase 2 task 1 (window opens + builds;
+# 120 Hz on ProMotion is a manual visual confirmation by the user). At this rev gpui is modular:
+# the `gpui` umbrella already pulls `gpui_platform` (font-kit) transitively on macOS; `gpui_platform`
+# is also pinned here for the editor surface (tasks 5/8/9). `runtime_shaders` (on `gpui_platform`) is
+# the non-Xcode / CI escape hatch.
+gpui          = { git = "https://github.com/zed-industries/zed", rev = "f99df1a155673598965d35b73528557cedcfe6f2" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "f99df1a155673598965d35b73528557cedcfe6f2", features = ["font-kit"] }

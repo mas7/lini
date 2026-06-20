@@ -74,6 +74,10 @@ Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `perf`, `ci`
 
 ### Crate index
 
+- editor — crates/editor/AGENTS.md
+
+- lini — crates/lini/AGENTS.md
+
 - text — crates/text/AGENTS.md
 
 - core — crates/core/AGENTS.md
