@@ -54,6 +54,17 @@ Raw `QueryCursor` over an incrementally-`edit`ed `Tree`. The const-naming adapte
 inconsistencies (`LANGUAGE` vs `LANGUAGE_TYPESCRIPT`/`_PHP`; `HIGHLIGHTS_QUERY` vs `HIGHLIGHT_QUERY`).
 A `TextProvider` over the rope chunks feeds `QueryCursor::captures`.
 
+### Grammar const/conversion reference (verified — update in task 15 fan-out)
+
+| Language | Crate + version | Language const | Conversion | Query const |
+|----------|----------------|---------------|------------|-------------|
+| Rust | `tree-sitter-rust 0.24.2` | `tree_sitter_rust::LANGUAGE` (`LanguageFn` from `tree_sitter_language`) | `tree_sitter::Language::from(tree_sitter_rust::LANGUAGE)` | `tree_sitter_rust::HIGHLIGHTS_QUERY` (`&'static str`) |
+
+`LanguageFn` is defined in the `tree_sitter_language` crate; `tree_sitter::Language::from(LanguageFn)`
+is the canonical conversion (verified against `tree-sitter 0.26.9`). The crate's own doc example uses
+`&language.into()` (equivalent). The ABI roundtrip (`Parser::set_language` + `Query::new` on
+`HIGHLIGHTS_QUERY`) is integration-tested in `language::tests::rust_grammar_loads_without_abi_panic`.
+
 ## Anti-patterns
 
 - Do NOT import `config` or any color/theme type — `syntax` is theme-agnostic (spec D6).
