@@ -2928,6 +2928,7 @@ dependencies = [
  "anyhow",
  "gpui",
  "gpui_platform",
+ "lini-editor",
 ]
 
 [[package]]

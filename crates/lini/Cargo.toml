@@ -15,4 +15,4 @@ path = "src/main.rs"
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
 anyhow = { workspace = true }
-# lini-editor is added in task 6 when EditorView is wired in.
+lini-editor = { path = "../editor" }

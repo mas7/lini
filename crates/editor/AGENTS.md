@@ -15,7 +15,7 @@ scroll-into-view) and the thin GPUI element/view/input glue. It does NOT own syn
 - `Document` (wraps `text::Buffer`; `apply(Transaction) -> Result<ChangeSet, TextError>`,
   `snapshot() -> Snapshot`, `selection()`, `version()`) — the durable State, held by the view as
   `Entity<Document>`.
-- `EditorView` (`impl Render`) and `EditorView::new(Entity<Document>, &mut Window, &mut Context)`.
+- `EditorView` (`impl Render`) and `EditorView::new(Entity<Document>, &mut Window, &mut Context)`; `ScrollState` (ephemeral scroll offset, `top_lines: f32`).
 - `projection` (pure, no gpui): `Viewport`, `VisibleRows`, `visible_rows`, `row_top`, `caret_cell`,
   `selection_spans_for_row`, `scroll_into_view` — framework-free, proptested.
 - The `actions!` set and the Phase-2 keymap are internal; only the view is mounted by the binary.
