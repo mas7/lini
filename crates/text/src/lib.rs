@@ -15,7 +15,7 @@ pub enum TextError {
 }
 
 mod buffer;
-pub use buffer::Buffer;
+pub use buffer::{Buffer, Snapshot};
 
 mod history;
 

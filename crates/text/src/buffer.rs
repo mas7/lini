@@ -3,6 +3,30 @@
 
 use ropey::Rope;
 
+/// An immutable, cheap (O(1)) clone of a buffer's text + version, safe to read off-thread.
+#[derive(Clone)]
+pub struct Snapshot {
+    rope: ropey::Rope,
+    version: u64,
+}
+
+impl Snapshot {
+    /// The snapshot text as a `String`.
+    pub fn text(&self) -> String {
+        self.rope.chunks().collect()
+    }
+
+    /// Total length in bytes.
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    /// The buffer version this snapshot was taken at.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+}
+
 /// An editable text buffer backed by a rope.
 pub struct Buffer {
     rope: Rope,
@@ -95,6 +119,15 @@ impl Buffer {
     /// A read-only reference to the underlying rope (crate-internal; used by `motion`).
     pub(crate) fn rope(&self) -> &ropey::Rope {
         &self.rope
+    }
+
+    /// Take a cheap, immutable snapshot for off-thread reads (parse/search). The live buffer keeps
+    /// editing independently.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            rope: self.rope.clone(),
+            version: self.version,
+        }
     }
 
     /// Apply a transaction — the single edit chokepoint. Records an undo step when
@@ -240,6 +273,20 @@ mod tests {
         b.undo();
         assert_eq!(b.text(), "hello");
         assert_eq!(b.selection().primary().head, 5); // restored to before
+    }
+
+    #[test]
+    fn snapshot_is_independent_of_later_edits() {
+        use crate::{Origin, Transaction};
+        let mut b = Buffer::new("hello");
+        let snap = b.snapshot();
+        b.apply(Transaction::edit(5, 5..5, " world", Origin::Type))
+            .unwrap();
+        // The snapshot is readable from another thread and unaffected by the later edit.
+        let s = std::thread::spawn(move || snap.text()).join().unwrap();
+        assert_eq!(s, "hello");
+        assert_eq!(b.text(), "hello world");
+        assert_eq!(b.version(), 1);
     }
 
     proptest::proptest! {
