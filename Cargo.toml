@@ -42,4 +42,16 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "f99df1a1
 # Grammars vendor generated C compiled by their build.rs + cc (needs a C compiler — CI already has
 # one for gpui). The other 10 grammars land in task 15, pinned to versions confirmed ABI-compatible.
 tree-sitter      = "0.26"
-tree-sitter-rust = "0.24"   # VERIFY the latest ABI-15 build at implementation time
+tree-sitter-rust = "0.24"
+# The other 10 bundled grammars (task 15). Versions confirmed ABI 13-15 against tree-sitter 0.26;
+# const-name quirks are papered over by the `grammar()` adapter in syntax/src/language.rs.
+tree-sitter-typescript = "0.23"   # LANGUAGE_TYPESCRIPT / LANGUAGE_TSX ; HIGHLIGHTS_QUERY
+tree-sitter-javascript = "0.25"   # LANGUAGE ; HIGHLIGHT_QUERY (singular)
+tree-sitter-python     = "0.25"   # LANGUAGE ; HIGHLIGHTS_QUERY
+tree-sitter-go         = "0.25"   # LANGUAGE ; HIGHLIGHTS_QUERY
+tree-sitter-c          = "0.24"   # LANGUAGE ; HIGHLIGHT_QUERY (singular)
+tree-sitter-json       = "0.24"   # LANGUAGE ; HIGHLIGHTS_QUERY
+tree-sitter-md         = "0.5"    # LANGUAGE (outer block grammar) ; HIGHLIGHT_QUERY_BLOCK
+tree-sitter-php        = "0.24"   # LANGUAGE_PHP ; HIGHLIGHTS_QUERY
+tree-sitter-html       = "0.23"   # LANGUAGE ; HIGHLIGHTS_QUERY (outer-only, injections deferred D7)
+tree-sitter-css        = "0.25"   # LANGUAGE ; HIGHLIGHTS_QUERY
