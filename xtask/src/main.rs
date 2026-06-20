@@ -1,26 +1,70 @@
 //! Lini workspace dev task-runner. Run via `cargo xtask <subcommand>`.
-//!
-//! Subcommands are added across Phase 0:
-//! - `preflight` — governance checks (Task 3)
-//! - `check`     — CI mirror (Task 6)
-//! - `new-crate` — scaffold a crate + charter (Task 6)
-//! - `book`      — build the mdBook (Task 7)
 
+mod new_crate;
 mod preflight;
 
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("preflight") => preflight::run(),
+        Some("check") => cmd_check(),
+        Some("new-crate") => match args.get(1) {
+            Some(name) => {
+                let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+                let root = root.parent().unwrap();
+                match new_crate::scaffold(root, name) {
+                    Ok(()) => {
+                        println!("created crate `{name}` (fill in its AGENTS.md before coding)");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("new-crate: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            None => {
+                eprintln!("usage: cargo xtask new-crate <name>");
+                ExitCode::FAILURE
+            }
+        },
         Some(other) => {
             eprintln!("xtask: unknown subcommand `{other}`");
             ExitCode::FAILURE
         }
         None => {
-            eprintln!("usage: cargo xtask <preflight>");
+            eprintln!("usage: cargo xtask <preflight|check|new-crate>");
             ExitCode::FAILURE
         }
     }
+}
+
+/// CI mirror: fmt, clippy, test, then preflight. Stops at the first failure.
+fn cmd_check() -> ExitCode {
+    let steps: &[(&str, &[&str])] = &[
+        ("cargo", &["fmt", "--all", "--check"]),
+        (
+            "cargo",
+            &[
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ),
+        ("cargo", &["test", "--workspace"]),
+    ];
+    for (bin, sub) in steps {
+        eprintln!("check: {bin} {}", sub.join(" "));
+        let status = Command::new(bin).args(*sub).status();
+        match status {
+            Ok(s) if s.success() => {}
+            _ => return ExitCode::FAILURE,
+        }
+    }
+    preflight::run()
 }

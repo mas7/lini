@@ -129,7 +129,11 @@ fn reconcile_crates(root: &Path, listed: &[String], out: &mut Vec<Violation>) {
 /// Index lists a playbook ⇒ the file must exist; a *.md on disk ⇒ it must be in the index.
 fn reconcile_playbooks(root: &Path, listed: &[String], out: &mut Vec<Violation>) {
     for p in listed {
-        if !root.join("docs/workflows").join(format!("{p}.md")).is_file() {
+        if !root
+            .join("docs/workflows")
+            .join(format!("{p}.md"))
+            .is_file()
+        {
             out.push(Violation(format!(
                 "root index references missing playbook: docs/workflows/{p}.md (`{p}`)"
             )));
@@ -168,7 +172,11 @@ fn index_entries(body: &str, title: &str) -> Option<Vec<String>> {
         }
         if in_section {
             if let Some(rest) = line.trim().strip_prefix("- ") {
-                let name = rest.split([' ', '\t', '\u{2014}']).next().unwrap_or("").trim();
+                let name = rest
+                    .split([' ', '\t', '\u{2014}'])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
                 if !name.is_empty() {
                     entries.push(name.to_string());
                 }
@@ -205,7 +213,11 @@ mod tests {
 
     /// Build a fixture repo: a crate dir (with Cargo.toml) and an optional charter body,
     /// plus a root AGENTS.md whose index lists the given crates and playbooks.
-    fn fixture(crates: &[(&str, Option<&str>)], index_crates: &[&str], index_playbooks: &[&str]) -> TempDir {
+    fn fixture(
+        crates: &[(&str, Option<&str>)],
+        index_crates: &[&str],
+        index_playbooks: &[&str],
+    ) -> TempDir {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
         for (name, charter) in crates {
@@ -244,7 +256,11 @@ mod tests {
     fn missing_charter_is_violation() {
         let d = fixture(&[("foo", None)], &["foo"], &[]);
         let vs = check(d.path());
-        assert!(vs.iter().any(|v| v.0.contains("foo") && v.0.contains("AGENTS.md")), "got {vs:?}");
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("foo") && v.0.contains("AGENTS.md")),
+            "got {vs:?}"
+        );
     }
 
     #[test]
@@ -252,7 +268,11 @@ mod tests {
         let partial = "## Purpose\n\nbody\n"; // missing the other 7 sections
         let d = fixture(&[("foo", Some(partial))], &["foo"], &[]);
         let vs = check(d.path());
-        assert!(vs.iter().any(|v| v.0.contains("foo") && v.0.contains("Tests")), "got {vs:?}");
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("foo") && v.0.contains("Tests")),
+            "got {vs:?}"
+        );
     }
 
     #[test]
@@ -267,7 +287,11 @@ mod tests {
         let body = full_charter();
         let d = fixture(&[("foo", Some(&body))], &[], &[]); // crate exists but index omits it
         let vs = check(d.path());
-        assert!(vs.iter().any(|v| v.0.contains("foo") && v.0.contains("index")), "got {vs:?}");
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("foo") && v.0.contains("index")),
+            "got {vs:?}"
+        );
     }
 
     #[test]
@@ -290,6 +314,9 @@ mod tests {
         std::fs::write(d.path().join("AGENTS.md"), "# C\n\nno index here\n").unwrap();
         let vs = check(d.path());
         assert!(vs.iter().any(|v| v.0.contains("Crate index")), "got {vs:?}");
-        assert!(vs.iter().any(|v| v.0.contains("Workflow playbooks")), "got {vs:?}");
+        assert!(
+            vs.iter().any(|v| v.0.contains("Workflow playbooks")),
+            "got {vs:?}"
+        );
     }
 }
