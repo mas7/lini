@@ -3,3 +3,6 @@
 
 mod buffer;
 pub use buffer::Buffer;
+
+mod change;
+pub use change::{ChangeSet, Section};
