@@ -6,3 +6,6 @@ pub use buffer::Buffer;
 
 mod change;
 pub use change::{ChangeSet, Section};
+
+mod selection;
+pub use selection::{Selection, SelectionRange};
