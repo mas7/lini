@@ -1,0 +1,31 @@
+# Lini bundled dark theme (Phase 3). Canonical Helix-baseline scope set (spec §7).
+# A bare string = fg only; a table = { fg, bold, italic, underline }.
+keyword = "#c586c0"
+"keyword.control" = { fg = "#c586c0" }
+"keyword.operator" = "#c586c0"
+function = "#dcdcaa"
+"function.builtin" = "#dcdcaa"
+"function.method" = "#dcdcaa"
+"function.macro" = { fg = "#dcdcaa", italic = true }
+type = "#4ec9b0"
+"type.builtin" = "#4ec9b0"
+string = "#ce9178"
+"string.escape" = "#d7ba7d"
+comment = { fg = "#6a9955", italic = true }
+"comment.line" = { fg = "#6a9955", italic = true }
+"comment.block.doc" = { fg = "#6a9955", italic = true }
+constant = "#569cd6"
+"constant.builtin" = "#569cd6"
+"constant.numeric" = "#b5cea8"
+variable = "#9cdcfe"
+"variable.parameter" = "#9cdcfe"
+"variable.member" = "#9cdcfe"
+punctuation = "#d4d4d4"
+"punctuation.delimiter" = "#d4d4d4"
+"punctuation.bracket" = "#ffd700"
+operator = "#d4d4d4"
+namespace = "#4ec9b0"
+attribute = "#9cdcfe"
+tag = "#569cd6"
+label = "#c8c8c8"
+constructor = "#4ec9b0"
