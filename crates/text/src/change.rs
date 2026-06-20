@@ -145,16 +145,19 @@ impl ChangeSet {
                     note_bytes_moved(t.len());
                 }
                 Section::Remove(n) => {
-                    if !rope.is_char_boundary_at(cursor) || !rope.is_char_boundary_at(cursor + n) {
+                    let end = cursor
+                        .checked_add(*n)
+                        .ok_or(TextError::NotCharBoundary { offset: usize::MAX })?;
+                    if !rope.is_char_boundary_at(cursor) || !rope.is_char_boundary_at(end) {
                         let bad = if rope.is_char_boundary_at(cursor) {
-                            cursor + n
+                            end
                         } else {
                             cursor
                         };
                         return Err(TextError::NotCharBoundary { offset: bad });
                     }
                     let a = rope.byte_to_char(cursor);
-                    let b = rope.byte_to_char(cursor + n);
+                    let b = rope.byte_to_char(end);
                     rope.remove(a..b);
                     note_bytes_moved(*n);
                 }
@@ -410,6 +413,7 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
         #[test]
         fn incremental_apply_equals_materialized_oracle(
             doc in "[a-zé€😀\r\n]{0,60}", a in 0usize..240, b in 0usize..240, ins in "[a-zé€\r\n]{0,8}"
@@ -423,6 +427,35 @@ mod tests {
             let incremental: String = c.apply(&r0).unwrap().chunks().collect();
             let oracle: String = c.apply_materialized(&r0).chunks().collect();
             prop_assert_eq!(incremental, oracle);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+        #[test]
+        fn incremental_apply_equals_oracle_multi_region(
+            doc in "[a-zé€😀\r\n]{0,60}",
+            edits in proptest::collection::vec((0usize..60, 0usize..60, "[a-zé€\r\n]{0,8}"), 1..=4),
+        ) {
+            let r0 = ropey::Rope::from_str(&doc);
+            let mut current = doc.clone();
+            let mut composed: Option<ChangeSet> = None;
+            for (a, b, ins) in &edits {
+                let len = current.len();
+                let s = snap(&current, (*a).min(*b).min(len));
+                let e = snap(&current, (*a).max(*b).min(len));
+                let c = ChangeSet::replace(len, s..e, ins).unwrap();
+                current = c.apply(&ropey::Rope::from_str(&current)).unwrap().chunks().collect();
+                composed = Some(match composed {
+                    None => c,
+                    Some(prev) => prev.compose(c).unwrap(),
+                });
+            }
+            if let Some(c) = composed {
+                let incremental: String = c.apply(&r0).unwrap().chunks().collect();
+                let oracle: String = c.apply_materialized(&r0).chunks().collect();
+                prop_assert_eq!(incremental, oracle);
+            }
         }
     }
 
