@@ -8,6 +8,7 @@ pub struct Buffer {
     rope: Rope,
     version: u64,
     selection: crate::Selection,
+    history: crate::history::History,
 }
 
 impl Buffer {
@@ -17,6 +18,7 @@ impl Buffer {
             rope: Rope::from_str(text),
             version: 0,
             selection: crate::Selection::cursor(0),
+            history: crate::history::History::default(),
         }
     }
 
@@ -50,8 +52,8 @@ impl Buffer {
         &self.selection
     }
 
-    /// Apply a transaction — the single edit chokepoint. Returns the applied change so external
-    /// anchor/decoration owners can remap. (Undo recording is added in the next task.)
+    /// Apply a transaction — the single edit chokepoint. Records an undo step when
+    /// `tx.add_to_history`. Returns the applied change so external owners can remap.
     pub fn apply(&mut self, tx: crate::Transaction) -> Result<crate::ChangeSet, crate::TextError> {
         let expected = self.rope.len_bytes();
         if tx.changes.old_len() != expected {
@@ -60,13 +62,49 @@ impl Buffer {
                 got: tx.changes.old_len(),
             });
         }
+        let old_rope = self.rope.clone();
+        let selection_before = self.selection.clone();
         self.rope = tx.changes.apply(&self.rope);
-        self.selection = match tx.selection {
-            Some(s) => s,
-            None => self.selection.map(&tx.changes),
+        self.selection = match &tx.selection {
+            Some(s) => s.clone(),
+            None => selection_before.map(&tx.changes),
         };
         self.version += 1;
+        if tx.add_to_history {
+            let inverse = tx.changes.invert(&old_rope);
+            self.history.record(
+                tx.changes.clone(),
+                inverse,
+                selection_before,
+                self.selection.clone(),
+                tx.origin,
+            );
+        }
         Ok(tx.changes)
+    }
+
+    /// Undo the most recent (coalesced) edit step. Returns `true` if something was undone.
+    pub fn undo(&mut self) -> bool {
+        if let Some((inverse, sel)) = self.history.undo() {
+            self.rope = inverse.apply(&self.rope);
+            self.selection = sel;
+            self.version += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Redo the most recently undone edit step. Returns `true` if something was redone.
+    pub fn redo(&mut self) -> bool {
+        if let Some((forward, sel)) = self.history.redo() {
+            self.rope = forward.apply(&self.rope);
+            self.selection = sel;
+            self.version += 1;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -112,5 +150,66 @@ mod tests {
         let mut b = Buffer::new("hello");
         let tx = Transaction::edit(99, 0..0, "x", Origin::Type); // wrong old_len
         assert!(b.apply(tx).is_err());
+    }
+
+    #[test]
+    fn typing_coalesces_into_one_undo_step() {
+        use crate::{Origin, Transaction};
+        let mut b = Buffer::new("");
+        b.apply(Transaction::edit(0, 0..0, "a", Origin::Type))
+            .unwrap();
+        b.apply(Transaction::edit(1, 1..1, "b", Origin::Type))
+            .unwrap();
+        assert_eq!(b.text(), "ab");
+        assert!(b.undo());
+        assert_eq!(b.text(), ""); // both typed chars undone in one step
+        assert!(b.redo());
+        assert_eq!(b.text(), "ab");
+        assert!(b.undo());
+        assert_eq!(b.text(), "");
+        assert!(!b.undo()); // nothing left
+    }
+
+    #[test]
+    fn distinct_origin_splits_undo_steps() {
+        use crate::{Origin, Transaction};
+        let mut b = Buffer::new("");
+        b.apply(Transaction::edit(0, 0..0, "a", Origin::Type))
+            .unwrap();
+        b.apply(Transaction::edit(1, 1..1, "X", Origin::Paste))
+            .unwrap();
+        assert!(b.undo());
+        assert_eq!(b.text(), "a"); // only the paste
+        assert!(b.undo());
+        assert_eq!(b.text(), ""); // then the type
+    }
+
+    #[test]
+    fn undo_restores_selection() {
+        use crate::{Origin, Selection, Transaction};
+        let mut b = Buffer::new("hello");
+        b.set_selection(Selection::cursor(5));
+        b.apply(Transaction::edit(5, 0..0, "X", Origin::Paste))
+            .unwrap(); // insert at 0
+        assert_eq!(b.selection().primary().head, 6); // mapped past the insert
+        b.undo();
+        assert_eq!(b.text(), "hello");
+        assert_eq!(b.selection().primary().head, 5); // restored to before
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn full_undo_restores_original(doc in "[a-z]{0,20}", inserts in proptest::collection::vec(("[a-z]{0,3}", 0usize..25), 0..6)) {
+            use crate::{Origin, Transaction};
+            let mut b = Buffer::new(&doc);
+            for (ins, at) in &inserts {
+                let len = b.len_bytes();
+                let pos = (*at).min(len);
+                // Origin::Command -> each is a distinct (non-coalesced) undo step.
+                b.apply(Transaction::edit(len, pos..pos, ins, Origin::Command)).unwrap();
+            }
+            while b.undo() {}
+            proptest::prop_assert_eq!(b.text(), doc);
+        }
     }
 }

@@ -17,6 +17,8 @@ pub enum TextError {
 mod buffer;
 pub use buffer::Buffer;
 
+mod history;
+
 mod change;
 pub use change::{ChangeSet, Section};
 

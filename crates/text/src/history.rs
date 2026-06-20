@@ -1,0 +1,75 @@
+//! Undo/redo history with origin coalescing (consecutive `Type` edits become one step).
+//! A time-window refinement is deferred; coalescing is purely origin-based for determinism.
+
+use crate::{ChangeSet, Origin, Selection};
+
+/// One (possibly coalesced) history step, symmetric so undo and redo are both O(1) applies.
+struct Entry {
+    inverse: ChangeSet,
+    forward: ChangeSet,
+    selection_before: Selection,
+    selection_after: Selection,
+    origin: Origin,
+}
+
+/// Undo/redo stacks. Consecutive `Type` edits coalesce into one entry.
+#[derive(Default)]
+pub(crate) struct History {
+    undo: Vec<Entry>,
+    redo: Vec<Entry>,
+}
+
+impl History {
+    /// Record a just-applied edit (its forward change, its inverse, and the bracketing selections).
+    pub(crate) fn record(
+        &mut self,
+        forward: ChangeSet,
+        inverse: ChangeSet,
+        selection_before: Selection,
+        selection_after: Selection,
+        origin: Origin,
+    ) {
+        self.redo.clear();
+        let coalesce = matches!(origin, Origin::Type)
+            && self
+                .undo
+                .last()
+                .map(|e| matches!(e.origin, Origin::Type))
+                .unwrap_or(false);
+        if coalesce {
+            if let Some(prev) = self.undo.pop() {
+                self.undo.push(Entry {
+                    inverse: inverse.compose(prev.inverse),
+                    forward: prev.forward.compose(forward),
+                    selection_before: prev.selection_before,
+                    selection_after,
+                    origin,
+                });
+                return;
+            }
+        }
+        self.undo.push(Entry {
+            inverse,
+            forward,
+            selection_before,
+            selection_after,
+            origin,
+        });
+    }
+
+    /// Pop the top undo step, stash it for redo, and return its (inverse change, selection to restore).
+    pub(crate) fn undo(&mut self) -> Option<(ChangeSet, Selection)> {
+        let entry = self.undo.pop()?;
+        let out = (entry.inverse.clone(), entry.selection_before.clone());
+        self.redo.push(entry);
+        Some(out)
+    }
+
+    /// Pop the top redo step, stash it for undo, and return its (forward change, selection to restore).
+    pub(crate) fn redo(&mut self) -> Option<(ChangeSet, Selection)> {
+        let entry = self.redo.pop()?;
+        let out = (entry.forward.clone(), entry.selection_after.clone());
+        self.undo.push(entry);
+        Some(out)
+    }
+}
