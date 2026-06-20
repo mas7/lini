@@ -75,16 +75,16 @@ impl ChangeSet {
         }
         let mut sections = Vec::new();
         if range.start > 0 {
-            sections.push(Section::Keep(range.start));
+            push_section(&mut sections, Section::Keep(range.start));
         }
         if !text.is_empty() {
-            sections.push(Section::Insert(text.to_string()));
+            push_section(&mut sections, Section::Insert(text.to_string()));
         }
         if range.end > range.start {
-            sections.push(Section::Remove(range.end - range.start));
+            push_section(&mut sections, Section::Remove(range.end - range.start));
         }
         if range.end < old_len {
-            sections.push(Section::Keep(old_len - range.end));
+            push_section(&mut sections, Section::Keep(old_len - range.end));
         }
         Ok(Self { sections })
     }
@@ -266,6 +266,37 @@ impl ChangeSet {
         }
         advance_over_removes(&a, &mut ai, &mut a_pos, &mut out);
         Ok(ChangeSet { sections: out })
+    }
+
+    /// Whether these sections satisfy the well-formedness invariant `replace`/`compose` maintain:
+    /// no two consecutive sections of the same kind (they would have been merged), and at most one
+    /// `Insert` per old offset (an `Insert` is never directly followed by another `Insert`). Used
+    /// to assert the algebra's output and to gate any future checked builder.
+    // Only consumed by tests today; allow dead_code in the lib build so `-D warnings` stays green.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_well_formed(&self) -> bool {
+        let mut prev: Option<&Section> = None;
+        for sec in &self.sections {
+            // Empty sections are never well-formed (the constructors drop them).
+            match sec {
+                Section::Keep(0) | Section::Remove(0) => return false,
+                Section::Insert(t) if t.is_empty() => return false,
+                _ => {}
+            }
+            if let Some(p) = prev {
+                let same_kind = matches!(
+                    (p, sec),
+                    (Section::Keep(_), Section::Keep(_))
+                        | (Section::Remove(_), Section::Remove(_))
+                        | (Section::Insert(_), Section::Insert(_))
+                );
+                if same_kind {
+                    return false;
+                }
+            }
+            prev = Some(sec);
+        }
+        true
     }
 
     /// The pre-incremental materializing apply, retained only as the equivalence-proptest oracle.
@@ -632,6 +663,25 @@ mod tests {
                 right_old: 5
             })
         );
+    }
+
+    proptest! {
+        #[test]
+        fn replace_output_is_well_formed(doc in "[a-z]{0,30}", a in 0usize..30, b in 0usize..30, ins in "[a-z]{0,6}") {
+            let len = doc.len();
+            let (s, e) = (a.min(b).min(len), a.max(b).min(len));
+            let c = ChangeSet::replace(len, s..e, &ins).unwrap();
+            prop_assert!(c.is_well_formed(), "replace produced an ill-formed change-set: {:?}", c);
+        }
+    }
+
+    #[test]
+    fn ill_formed_change_set_is_detected() {
+        // Two consecutive Inserts at the same old offset violate "at most one Insert per old offset".
+        let bad = ChangeSet {
+            sections: vec![Section::Insert("a".into()), Section::Insert("b".into())],
+        };
+        assert!(!bad.is_well_formed());
     }
 
     proptest! {

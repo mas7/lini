@@ -59,7 +59,7 @@ pub use rope_ops::TextSlice;
 mod history;
 
 mod change;
-pub use change::{ChangeSet, Section};
+pub use change::ChangeSet;
 
 mod selection;
 pub use selection::{Selection, SelectionRange};

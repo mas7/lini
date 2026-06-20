@@ -9,10 +9,11 @@ selection, undo history, the single unit-conversion site, and grapheme/line moti
 
 `Buffer` (with `apply`, `undo`/`redo`, `snapshot`, the byte/char/utf16/`Point` conversions, and the
 grapheme/line motion primitives: `next_grapheme_boundary`, `prev_grapheme_boundary`,
-`line_start`, `line_end`, `clip_to_grapheme`), `Snapshot`, `ChangeSet`/`Section`, `Transaction`/`Origin`,
+`line_start`, `line_end`, `clip_to_grapheme`), `Snapshot`, `ChangeSet`, `Transaction`/`Origin`,
 `Selection`/`SelectionRange`, `TextSlice`, and `TextError`. Undo/redo `History` is internal (driven via `Buffer`);
 anchoring is offset-based, remapped through `ChangeSet` (no separate `Anchor` type yet). Internals
-(rope wrapping, section encoding) stay private.
+(rope wrapping, section encoding) stay private. The `Section` encoding is crate-private;
+`ChangeSet` exposes only safe constructors (`replace`, `compose`, `invert`, `apply`/`apply_into`, `map_pos`).
 
 `line`/`byte_slice` return a zero-copy `TextSlice<'_>` (`chunks()`/`Display`/`len_bytes`) on both
 `Buffer` and `Snapshot`; `text()` still returns an owned `String`. `ropey::RopeSlice` is not
@@ -38,6 +39,7 @@ The six conversions live on **both** `Buffer` and `Snapshot` (an off-thread snap
 - The six conversions are total — out-of-range inputs clamp to the nearest valid boundary (`point_to_byte` clamps `row` to a real line and `col` to that line's byte length); they never panic.
 - Never split a CRLF pair (ropey guarantees this; pinned by tests) (`crlf_never_split_by_edits` proptest).
 - `ChangeSet::replace` rejects malformed ranges (`start>end` or `end>old_len`); char-boundary validation happens at apply time.
+- `ChangeSet` sections are always well-formed (no empty or adjacent same-kind sections; at most one `Insert` per old offset), maintained by `replace`/`compose` and asserted by `is_well_formed` (crate-private).
 - `compose` errors (`MismatchedChangeSets`) on misaligned change-sets in all builds — never silently drops a section.
 - `invert` slices only the removed runs out of the old rope via `byte_slice` (never materializes the whole document) and errors (`InvertLengthMismatch`) on a length mismatch in all builds — replaces the former debug-only assert.
 - `apply`/`apply_into` mutate incrementally (O(edit), ropey `insert`/`remove` under one byte cursor) and validate every Keep/Remove boundary with `is_char_boundary` (`NotCharBoundary` on a mid-multibyte boundary, in all builds).
