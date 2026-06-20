@@ -122,15 +122,20 @@ mod tests {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
         #[test]
         fn incremental_reparse_equals_full_reparse(
-            insert in "[a-z0-9 (){};=\n]{0,8}", at in 0usize..30
+            insert in "[a-z0-9 (){};=\n]{0,8}", at in 0usize..35, del_len in 0usize..6
         ) {
             let src = "fn main() { let x = 1; let y = 2; }";
             let mut b = Buffer::new(src);
             let before = b.snapshot();
             let full_old = reparse(&before, None, LanguageId::Rust, &|| false).unwrap();
 
-            let at = at.min(b.len_bytes());
-            let tx = Transaction::edit(b.len_bytes(), at..at, &insert, Origin::Type).unwrap();
+            // A real edit of one of three kinds: insert (start==end, insert non-empty), delete
+            // (start<end, insert empty), or replace (start<end, insert non-empty). The src is ASCII,
+            // so every byte offset is a char boundary. Skip only the trivial no-op (proves nothing).
+            let start = at.min(b.len_bytes());
+            let end = (start + del_len).min(b.len_bytes());
+            proptest::prop_assume!(!(start == end && insert.is_empty()));
+            let tx = Transaction::edit(b.len_bytes(), start..end, &insert, Origin::Type).unwrap();
             let change = b.apply(tx).unwrap();
             let after = b.snapshot();
 
