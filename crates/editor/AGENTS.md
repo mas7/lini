@@ -21,6 +21,8 @@ scroll-into-view) and the thin GPUI element/view/input glue. It does NOT own syn
 - The `actions!` set and the Phase-2 keymap are internal; only the view is mounted by the binary.
   `EditorElement` is internal (constructed by the view), mirroring Zed (`id() -> None`, durable
   state in the entity).
+- `lines_shaped()` / `lines_shaped_reset()` are exposed ONLY under `#[cfg(any(test, feature =
+  "perf-probe"))]` — the deterministic virtualization gate's read/reset hooks; not a release surface.
 
 ## Allowed dependencies
 
@@ -45,6 +47,58 @@ scroll-into-view) and the thin GPUI element/view/input glue. It does NOT own syn
 Custom `Element` (`request_layout → prepaint → paint`, write-then-measure). View holds
 `Entity<Document>` + `ScrollState` + `FocusHandle`; `cx.observe(&document, …) → cx.notify()`.
 Keyboard via `actions!` + `on_key_down`; key → `text::Transaction` via `text::motion` + `Selection`.
+
+### Real gpui `Element` API at rev `f99df1a1` (task 5 — recorded for tasks 8/9)
+
+The pinned `Element` trait has TWO required methods the research brief/plan omitted — implement both:
+
+```rust
+fn id(&self) -> Option<gpui::ElementId>;                               // -> None (state in entity)
+fn source_location(&self) -> Option<&'static std::panic::Location<'static>>;  // -> None (no macro site)
+```
+
+All three lifecycle methods carry `inspector_id: Option<&InspectorElementId>` AFTER the
+`id: Option<&GlobalElementId>` param (the plan's NOTE anticipated this — it IS present on this rev):
+
+```rust
+fn request_layout(&mut self, id: Option<&GlobalElementId>, inspector_id: Option<&InspectorElementId>,
+                  window: &mut Window, cx: &mut App) -> (LayoutId, Self::RequestLayoutState);
+fn prepaint(&mut self, id, inspector_id, bounds: Bounds<Pixels>,
+            request: &mut Self::RequestLayoutState, window: &mut Window, cx: &mut App) -> Self::PrepaintState;
+fn paint(&mut self, id, inspector_id, bounds: Bounds<Pixels>, request: &mut Self::RequestLayoutState,
+         prepaint: &mut Self::PrepaintState, window: &mut Window, cx: &mut App);
+```
+
+Layout / shaping / paint (exact arities on this rev):
+
+```rust
+window.request_layout(style: Style, children: impl IntoIterator<Item = LayoutId>, cx: &mut App) -> LayoutId
+window.text_system().shape_line(text: SharedString, font_size: Pixels, runs: &[TextRun],
+                                force_width: Option<Pixels>) -> ShapedLine            // NOT a Result; panics on '\n'
+ShapedLine::paint(origin: Point<Pixels>, line_height: Pixels, align: TextAlign,
+                  align_width: Option<Pixels>, window: &mut Window, cx: &mut App) -> gpui::Result<()>  // = anyhow::Result
+ShapedLine::x_for_index(byte: usize) -> Pixels   // via Deref to LineLayout — tasks 8/9 caret/selection x
+ShapedLine::width() -> Pixels
+```
+
+Deltas / gotchas the implementer must honor:
+
+- An auto-sized `Style::default()` element collapses to **zero** at the layout root — set
+  `Style { size: gpui::Size::full(), .. }` in `request_layout` so `bounds` has real height (else
+  `visible_rows` is empty and nothing shapes). Found via the headless draw test.
+- `Snapshot::line(row)` INCLUDES the row's trailing line break; `shape_line` `debug_assert!`s no
+  newline — strip a trailing `\n`/`\r\n`/`\r` before shaping (`strip_line_break` in `element.rs`).
+- `anyhow` is NOT re-exported at the `gpui` crate root (only `gpui::Result` + hidden
+  `gpui::private::anyhow`); `log_paint_error` takes `&impl std::fmt::Display` so the crate needs no
+  direct `anyhow` dep. `paint`'s `Err` is logged, never `unwrap`ped (a dropped frame line > a crash).
+
+### Headless element-draw harness (the gate test)
+
+`gpui` exposes `VisualTestContext::draw<E: Element>(origin: Point<Pixels>, space: impl
+Into<Size<AvailableSpace>>, f: impl FnOnce(&mut Window, &mut App) -> E) -> (RequestLayoutState,
+PrepaintState)` — it runs the REAL `request_layout → prepaint → paint`. Get a `&mut
+VisualTestContext` from `TestAppContext::add_window_view(|_w,_cx| gpui::Empty)`. So the element is
+driven directly headlessly — no `test_support::draw_once` seam was needed (the plan's fallback).
 
 ## Anti-patterns
 
