@@ -118,10 +118,16 @@ driven directly headlessly — no `test_support::draw_once` seam was needed (the
 - `default_keymap() -> Vec<KeyBinding>` — the hardcoded Phase-2 keymap; called in `main.rs` and
   in tests via `cx.bind_keys(default_keymap())`.
 - Pure translation functions (`insert_text`, `backspace`, `delete_forward`, `move_left`,
-  `move_right`, `line_start`, `line_end`, `doc_start`, `doc_end`) — all take `&Buffer` +
-  `&Selection`, return `Transaction` or `Selection`; fully headless unit-testable.
+  `move_right`, `move_vertical`, `line_start`, `line_end`, `doc_start`, `doc_end`) — all take
+  `&Buffer` + `&Selection`, return `Transaction` or `Selection`; fully headless unit-testable.
+  `move_vertical(buf, sel, delta, extend)` implements true row-by-row motion via
+  `buf.byte_to_point` → adjust row → `buf.point_to_byte` → `buf.clip_to_grapheme`; the target
+  column is clamped to the target line's byte length and then snapped to the nearest grapheme
+  boundary, so the caret never lands mid-grapheme.  Goal-column memory (preserving the widest
+  column across a sequence of moves through short intervening lines) is deferred to a later phase.
 
-`EditorView` wires these via two helper methods:
+`EditorView` wires these via two helper methods, with `MoveUp`/`MoveDown` (↑/↓) and
+`SelectUp`/`SelectDown` (shift+↑/↓) using `move_vertical` for true row-by-row motion:
 
 - `edit_with(build, cx)` — builds and applies a `Transaction` through `Document::apply`; atomic
   (a rejected edit leaves the buffer untouched, no panic).

@@ -122,16 +122,20 @@ impl EditorView {
         self.move_selection(crate::input::move_right, cx);
     }
 
-    /// Move up (to start of previous line for now — Phase 2 approximate).
+    /// Move up one row, preserving the byte-column (clamped + grapheme-snapped).
     fn on_move_up(&mut self, _: &MoveUp, _window: &mut Window, cx: &mut Context<Self>) {
-        // Phase-2 approximation: move to line start (no column memory yet).
-        self.move_selection(crate::input::line_start, cx);
+        self.move_selection(
+            |buf, sel| crate::input::move_vertical(buf, sel, -1, false),
+            cx,
+        );
     }
 
-    /// Move down (to end of current line for now — Phase 2 approximate).
+    /// Move down one row, preserving the byte-column (clamped + grapheme-snapped).
     fn on_move_down(&mut self, _: &MoveDown, _window: &mut Window, cx: &mut Context<Self>) {
-        // Phase-2 approximation: move to line end (no column memory yet).
-        self.move_selection(crate::input::line_end, cx);
+        self.move_selection(
+            |buf, sel| crate::input::move_vertical(buf, sel, 1, false),
+            cx,
+        );
     }
 
     /// Move to start of line.
@@ -188,36 +192,18 @@ impl EditorView {
         );
     }
 
-    /// Select up (extend to line start — Phase-2 approximation).
+    /// Select up one row, extending the selection head while keeping the anchor.
     fn on_select_up(&mut self, _: &SelectUp, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(
-            |buf, sel| {
-                let head = buf.line_start(sel.primary().head);
-                lini_text::Selection::new(
-                    vec![lini_text::SelectionRange {
-                        anchor: sel.primary().anchor,
-                        head,
-                    }],
-                    0,
-                )
-            },
+            |buf, sel| crate::input::move_vertical(buf, sel, -1, true),
             cx,
         );
     }
 
-    /// Select down (extend to line end — Phase-2 approximation).
+    /// Select down one row, extending the selection head while keeping the anchor.
     fn on_select_down(&mut self, _: &SelectDown, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(
-            |buf, sel| {
-                let head = buf.line_end(sel.primary().head);
-                lini_text::Selection::new(
-                    vec![lini_text::SelectionRange {
-                        anchor: sel.primary().anchor,
-                        head,
-                    }],
-                    0,
-                )
-            },
+            |buf, sel| crate::input::move_vertical(buf, sel, 1, true),
             cx,
         );
     }

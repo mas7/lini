@@ -138,6 +138,47 @@ pub fn line_end(buf: &Buffer, sel: &Selection) -> Selection {
     Selection::new(vec![SelectionRange { anchor: head, head }], 0)
 }
 
+/// Move the caret one row up (`delta = -1`) or down (`delta = +1`), preserving the byte-column
+/// offset within the line.  The target column is clamped to the target line's byte length, then
+/// snapped to the nearest grapheme boundary at-or-before that position so the caret never lands
+/// mid-grapheme.  When `extend` is `true` the anchor is kept (shift+arrow selection); when
+/// `false` the result is a collapsed cursor.
+///
+/// **Goal-column memory** (remembering the *widest* column across a sequence of vertical moves
+/// through short intervening lines) is deferred to a later phase; passing through a line that is
+/// shorter than `col` will shorten the column for subsequent moves in the same sequence.
+pub fn move_vertical(buf: &Buffer, sel: &Selection, delta: isize, extend: bool) -> Selection {
+    let head = sel.primary().head;
+    let p = buf.byte_to_point(head);
+    let target_row = if delta < 0 {
+        p.row.saturating_sub(1)
+    } else {
+        p.row + 1 // point_to_byte clamps row to the last real line
+    };
+    let raw = buf.point_to_byte(lini_core::Point {
+        row: target_row,
+        col: p.col,
+    });
+    let new_head = buf.clip_to_grapheme(raw);
+    if extend {
+        Selection::new(
+            vec![SelectionRange {
+                anchor: sel.primary().anchor,
+                head: new_head,
+            }],
+            0,
+        )
+    } else {
+        Selection::new(
+            vec![SelectionRange {
+                anchor: new_head,
+                head: new_head,
+            }],
+            0,
+        )
+    }
+}
+
 /// Move the caret to the very start of the document.
 pub fn doc_start() -> Selection {
     Selection::cursor(0)
@@ -272,5 +313,82 @@ mod tests {
         let b = Buffer::new("hello");
         let next_sel = doc_end(&b);
         assert_eq!(next_sel.primary().head, 5);
+    }
+
+    // ── vertical motion ──────────────────────────────────────────────────────
+
+    #[test]
+    fn move_up_goes_to_the_row_above_same_column() {
+        // "abc\ndef\nghi" — col 2 on row 2 should land at col 2 on row 1.
+        let b = Buffer::new("abc\ndef\nghi");
+        // Row 2 starts at byte 8 ('g'); col 2 = byte 10 ('i').
+        let sel = Selection::cursor(10);
+        let next = move_vertical(&b, &sel, -1, false);
+        // Row 1 starts at byte 4 ('d'); col 2 = byte 6 ('f').
+        assert_eq!(next.primary().head, 6);
+        assert_eq!(next.primary().anchor, 6); // collapsed
+    }
+
+    #[test]
+    fn move_down_goes_to_the_row_below() {
+        let b = Buffer::new("abc\ndef\nghi");
+        // Row 0, col 2 → byte 2 ('c').
+        let sel = Selection::cursor(2);
+        let next = move_vertical(&b, &sel, 1, false);
+        // Row 1 starts at byte 4 ('d'); col 2 = byte 6 ('f').
+        assert_eq!(next.primary().head, 6);
+    }
+
+    #[test]
+    fn move_up_at_top_row_clamps() {
+        // Already on row 0 — moving up should stay on row 0 at the same (clamped) col.
+        let b = Buffer::new("hello\nworld");
+        let sel = Selection::cursor(3); // row 0, col 3 ('l')
+        let next = move_vertical(&b, &sel, -1, false);
+        assert_eq!(next.primary().head, 3); // unchanged
+    }
+
+    #[test]
+    fn move_down_at_last_row_clamps() {
+        // "abc\nde" — row 1 is the last row; moving down should stay on row 1.
+        let b = Buffer::new("abc\nde");
+        // Row 1, col 1 → byte 5 ('e').
+        let sel = Selection::cursor(5);
+        let next = move_vertical(&b, &sel, 1, false);
+        assert_eq!(next.primary().head, 5); // row 1, col 1 again
+    }
+
+    #[test]
+    fn vertical_motion_lands_on_grapheme_boundary() {
+        // Row 0: "a😀b" (a=1 byte, 😀=4 bytes, b=1 byte → 6 bytes total)
+        // Row 1: "abcdef" (all single-byte)
+        // Caret at row 1, col 3 (byte 10 = 'd'); moving up should land at col 3 on row 0.
+        // Col 3 on row 0 = start byte 3 = mid-emoji (byte offset 3 within the emoji).
+        // clip_to_grapheme(3) should snap back to byte 1 (start of 'a' → actually it snaps to
+        // the boundary *at or before* the offset: the emoji starts at byte 1, so boundary 1).
+        let b = Buffer::new("a😀b\nabcdef");
+        // Row 0 bytes:  0='a', 1..4='😀' (4 bytes, boundaries 0,1,5), 5='b' → len=6, row ends at \n byte 6
+        // Row 1 starts at byte 7.
+        // col 3 on row 1 = byte 7+3 = 10 = 'd'
+        let sel = Selection::cursor(10);
+        let next = move_vertical(&b, &sel, -1, false);
+        // col 3 on row 0: point_to_byte({row:0, col:3}) = byte 3 (mid-😀 at byte offset 3 within the line? no:
+        // col is the byte offset within the line, so byte 0+3 = 3 (absolute)).
+        // clip_to_grapheme(3) → mid-😀 → snaps to boundary 1.
+        assert_eq!(next.primary().head, 1);
+        // Verify it IS a grapheme boundary by checking the next move is correct.
+        assert!(next.primary().head <= b.len_bytes());
+    }
+
+    #[test]
+    fn select_up_keeps_anchor_extends_head() {
+        // "hello\nworld" — anchor at byte 9 ('l' in "world"), move head up 1 row with extend.
+        let b = Buffer::new("hello\nworld");
+        // Start with a collapsed cursor at byte 9, then extend up.
+        let sel = Selection::new(vec![SelectionRange { anchor: 9, head: 9 }], 0);
+        let next = move_vertical(&b, &sel, -1, true);
+        // anchor stays at 9; head moves to row 0, col 3 = byte 3 ('l' in "hello").
+        assert_eq!(next.primary().anchor, 9);
+        assert_eq!(next.primary().head, 3);
     }
 }
