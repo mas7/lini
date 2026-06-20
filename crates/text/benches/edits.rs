@@ -4,19 +4,39 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use lini_text::{Buffer, Origin, Transaction};
 
+/// The original "grow from empty" bench (kept for continuity).
 fn bench_inserts(c: &mut Criterion) {
     c.bench_function("insert_1000_chars", |bencher| {
         bencher.iter(|| {
             let mut b = Buffer::new("");
             for _ in 0..1000usize {
                 let len = b.len_bytes();
-                // Ignore the Result: this edit is always valid (no `.unwrap()` — bench is lint-gated).
-                let _ = b.apply(Transaction::edit(len, len..len, "x", Origin::Type));
+                if let Ok(tx) = Transaction::edit(len, len..len, "x", Origin::Type) {
+                    let _ = b.apply(tx);
+                }
             }
             std::hint::black_box(b.len_bytes())
         });
     });
 }
 
-criterion_group!(benches, bench_inserts);
+/// The case the old bench hid (review C1): insert ONE char into a pre-loaded ~1 MB buffer. With the
+/// incremental apply this is O(edit); the criterion wall-time is tracked against the 8.33 ms budget.
+fn bench_apply_into_1mb(c: &mut Criterion) {
+    let mb = "lorem ipsum dolor sit amet\n".repeat(40_000); // ~1.08 MB
+    c.bench_function("apply_into_1mb", |bencher| {
+        let base = Buffer::new(&mb);
+        bencher.iter(|| {
+            let mut b = Buffer::new(&base.text());
+            let len = b.len_bytes();
+            let mid = len / 2;
+            if let Ok(tx) = Transaction::edit(len, mid..mid, "z", Origin::Type) {
+                let _ = b.apply(tx);
+            }
+            std::hint::black_box(b.len_bytes())
+        });
+    });
+}
+
+criterion_group!(benches, bench_inserts, bench_apply_into_1mb);
 criterion_main!(benches);

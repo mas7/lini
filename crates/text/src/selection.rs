@@ -31,11 +31,24 @@ impl SelectionRange {
         self.anchor.max(self.head)
     }
 
+    /// Map this range through a change with CodeMirror-6-style position bias: the lower offset
+    /// uses [`Bias::Left`] (stays before inserted text), the higher uses [`Bias::Right`] (grows
+    /// with it), and a collapsed caret uses [`Bias::Right`] so typing advances the caret (review
+    /// H1: caret used to be left behind by inserted text).
     fn map(&self, c: &ChangeSet) -> Self {
-        // Left bias: an edit exactly at an endpoint keeps the endpoint before inserted text.
-        Self {
-            anchor: c.map_pos(self.anchor, Bias::Left),
-            head: c.map_pos(self.head, Bias::Left),
+        if self.head == self.anchor {
+            let p = c.map_pos(self.head, Bias::Right);
+            Self { anchor: p, head: p }
+        } else if self.head > self.anchor {
+            Self {
+                anchor: c.map_pos(self.anchor, Bias::Left),
+                head: c.map_pos(self.head, Bias::Right),
+            }
+        } else {
+            Self {
+                anchor: c.map_pos(self.anchor, Bias::Right),
+                head: c.map_pos(self.head, Bias::Left),
+            }
         }
     }
 }
@@ -113,9 +126,48 @@ mod tests {
     #[test]
     fn cursor_maps_through_insert() {
         let sel = Selection::cursor(5);
-        let c = ChangeSet::replace(10, 0..0, "abc"); // insert 3 at start
+        let c = ChangeSet::replace(10, 0..0, "abc").unwrap(); // insert 3 at start
         let mapped = sel.map(&c);
         assert_eq!(mapped.primary().head, 8);
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+        #[test]
+        fn caret_follows_typed_text(doc in "[a-z]{0,20}", at in 0usize..20, ins in "[a-z]{1,6}") {
+            let len = doc.len();
+            let pos = at.min(len);
+            let sel = Selection::cursor(pos);
+            let c = ChangeSet::replace(len, pos..pos, &ins).unwrap();
+            let mapped = sel.map(&c);
+            // A collapsed caret advances past the inserted text by exactly its byte length.
+            prop_assert_eq!(mapped.primary().head, pos + ins.len());
+            prop_assert_eq!(mapped.primary().anchor, pos + ins.len());
+        }
+
+        #[test]
+        fn forward_selection_head_grows_with_insert(doc in "[a-z]{2,20}", ins in "[a-z]{1,6}") {
+            let len = doc.len();
+            // Forward selection [1, len): insert AT the head (len) -> head includes the new text.
+            let sel = Selection::new(vec![SelectionRange { anchor: 1, head: len }], 0);
+            let c = ChangeSet::replace(len, len..len, &ins).unwrap();
+            let mapped = sel.map(&c);
+            prop_assert_eq!(mapped.primary().anchor, 1);          // low end stays (Left)
+            prop_assert_eq!(mapped.primary().head, len + ins.len()); // high end grows (Right)
+        }
+    }
+
+    #[test]
+    fn map_pos_left_branch_is_exercised() {
+        // Directly assert the Bias::Left branch selection mapping uses: an insert exactly at an
+        // anchor that is the LOW end keeps the anchor BEFORE the inserted text.
+        let c = ChangeSet::replace(4, 2..2, "XY").unwrap();
+        let sel = Selection::new(vec![SelectionRange { anchor: 2, head: 4 }], 0);
+        let mapped = sel.map(&c);
+        assert_eq!(mapped.primary().anchor, 2); // Left: stays before "XY"
+        assert_eq!(mapped.primary().head, 6); // Right: 4 + 2
     }
 
     #[test]
@@ -143,5 +195,26 @@ mod tests {
         assert_eq!(sel.ranges().len(), 1);
         assert_eq!(sel.ranges()[0].min(), 0);
         assert_eq!(sel.ranges()[0].max(), 6);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+        #[test]
+        fn multi_range_mapping_stays_sorted_and_merged(
+            starts in proptest::collection::vec(0usize..30, 1..5), at in 0usize..30, ins in "[a-z]{0,6}"
+        ) {
+            let ranges: Vec<SelectionRange> = starts.iter().map(|&s| SelectionRange { anchor: s, head: s + 1 }).collect();
+            let sel = Selection::new(ranges, 0);
+            let max_len = 40;
+            let pos = at.min(max_len);
+            let c = ChangeSet::replace(max_len, pos..pos, &ins).unwrap();
+            let mapped = sel.map(&c);
+            // After mapping, ranges remain sorted by start and non-overlapping (Selection::new invariant).
+            let r = mapped.ranges();
+            for w in r.windows(2) {
+                prop_assert!(w[0].min() <= w[1].min(), "not sorted: {:?}", r);
+                prop_assert!(w[0].max() <= w[1].min(), "overlap after map: {:?}", r);
+            }
+        }
     }
 }

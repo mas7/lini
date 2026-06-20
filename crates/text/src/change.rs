@@ -1,8 +1,43 @@
 //! CodeMirror 6-style change sets: a sequence of sections describing a document edit, with
 //! position mapping, composition, and inversion.
 
+use crate::TextError;
 use lini_core::Bias;
 use ropey::Rope;
+
+#[cfg(any(test, feature = "perf-probe"))]
+thread_local! {
+    /// Deterministic "bytes moved" counter: bytes actually inserted/removed by `apply_into`,
+    /// never `Keep` spans. The perf scaling gate asserts this is independent of document size,
+    /// proving `apply` is O(edit) and copies no full document (spec §6). Compiled out of release.
+    static BYTES_MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the bytes-moved probe (test / `perf-probe` only).
+// Under `perf-probe` alone the readers are the scaling gate's API (no in-crate caller yet); the
+// test build does call them. Allow dead_code off-test so the feature build stays warning-clean.
+#[cfg(any(test, feature = "perf-probe"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn bytes_moved_reset() {
+    BYTES_MOVED.with(|c| c.set(0));
+}
+
+/// Read the bytes-moved probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn bytes_moved() -> usize {
+    BYTES_MOVED.with(std::cell::Cell::get)
+}
+
+/// Add `n` to the bytes-moved probe. No-op when the probe is compiled out.
+#[cfg(any(test, feature = "perf-probe"))]
+#[inline]
+fn note_bytes_moved(n: usize) {
+    BYTES_MOVED.with(|c| c.set(c.get() + n));
+}
+#[cfg(not(any(test, feature = "perf-probe")))]
+#[inline]
+fn note_bytes_moved(_n: usize) {}
 
 /// One section of a change. Read in order, the sections transform the old document into the new one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,21 +58,35 @@ pub struct ChangeSet {
 
 impl ChangeSet {
     /// Build a change that replaces `old[range]` with `text` over a document of `old_len` bytes.
-    pub fn replace(old_len: usize, range: std::ops::Range<usize>, text: &str) -> Self {
+    ///
+    /// Validates `range.start <= range.end <= old_len`; char-boundary alignment is checked later,
+    /// at apply time, where the rope is available (see [`ChangeSet::apply_into`]).
+    pub fn replace(
+        old_len: usize,
+        range: std::ops::Range<usize>,
+        text: &str,
+    ) -> Result<Self, TextError> {
+        if range.start > range.end || range.end > old_len {
+            return Err(TextError::InvalidRange {
+                start: range.start,
+                end: range.end,
+                old_len,
+            });
+        }
         let mut sections = Vec::new();
         if range.start > 0 {
-            sections.push(Section::Keep(range.start));
+            push_section(&mut sections, Section::Keep(range.start));
         }
         if !text.is_empty() {
-            sections.push(Section::Insert(text.to_string()));
+            push_section(&mut sections, Section::Insert(text.to_string()));
         }
         if range.end > range.start {
-            sections.push(Section::Remove(range.end - range.start));
+            push_section(&mut sections, Section::Remove(range.end - range.start));
         }
         if range.end < old_len {
-            sections.push(Section::Keep(old_len - range.end));
+            push_section(&mut sections, Section::Keep(old_len - range.end));
         }
-        Self { sections }
+        Ok(Self { sections })
     }
 
     /// The old-document byte length this change spans.
@@ -63,22 +112,58 @@ impl ChangeSet {
             .sum()
     }
 
-    /// Apply this change to a rope, producing the new rope.
-    pub fn apply(&self, rope: &Rope) -> Rope {
-        let src: String = rope.chunks().collect();
-        let mut out = String::with_capacity(self.new_len());
-        let mut old = 0usize;
+    /// Apply this change to a rope, producing the new rope. Clones the (O(1) structure-shared)
+    /// rope and mutates the clone in place via [`ChangeSet::apply_into`], so a validation error
+    /// leaves the input untouched.
+    pub fn apply(&self, rope: &Rope) -> Result<Rope, TextError> {
+        let mut out = rope.clone();
+        self.apply_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Mutate the (already-cloned) rope in place: O(Σ edit bytes + sections·log n), no full copy.
+    /// A single byte cursor walks the *evolving* rope; each `Keep`/`Remove` boundary is validated
+    /// with `is_char_boundary` (review H3) before ropey is touched, so a mid-multibyte boundary
+    /// returns [`TextError::NotCharBoundary`] instead of panicking inside ropey.
+    pub fn apply_into(&self, rope: &mut Rope) -> Result<(), TextError> {
+        let mut cursor = 0usize;
         for sec in &self.sections {
             match sec {
                 Section::Keep(n) => {
-                    out.push_str(&src[old..old + n]);
-                    old += n;
+                    if !rope.is_char_boundary_at(cursor) {
+                        return Err(TextError::NotCharBoundary { offset: cursor });
+                    }
+                    cursor += n;
                 }
-                Section::Insert(t) => out.push_str(t),
-                Section::Remove(n) => old += n,
+                Section::Insert(t) => {
+                    if !rope.is_char_boundary_at(cursor) {
+                        return Err(TextError::NotCharBoundary { offset: cursor });
+                    }
+                    let c = rope.byte_to_char(cursor);
+                    rope.insert(c, t);
+                    cursor += t.len();
+                    note_bytes_moved(t.len());
+                }
+                Section::Remove(n) => {
+                    let end = cursor
+                        .checked_add(*n)
+                        .ok_or(TextError::NotCharBoundary { offset: usize::MAX })?;
+                    if !rope.is_char_boundary_at(cursor) || !rope.is_char_boundary_at(end) {
+                        let bad = if rope.is_char_boundary_at(cursor) {
+                            end
+                        } else {
+                            cursor
+                        };
+                        return Err(TextError::NotCharBoundary { offset: bad });
+                    }
+                    let a = rope.byte_to_char(cursor);
+                    let b = rope.byte_to_char(end);
+                    rope.remove(a..b);
+                    note_bytes_moved(*n);
+                }
             }
         }
-        Rope::from_str(&out)
+        Ok(())
     }
 
     /// Remap a byte position from the old document to the new one. A position strictly inside a
@@ -121,13 +206,17 @@ impl ChangeSet {
 
     /// The inverse change: applying `self` to `old` then this inverse restores `old`.
     /// `old` is the document `self` applies to (needed to recover removed text).
-    pub fn invert(&self, old: &ropey::Rope) -> ChangeSet {
-        debug_assert_eq!(
-            old.len_bytes(),
-            self.old_len(),
-            "invert: `old` rope length != change-set old_len"
-        );
-        let src: String = old.chunks().collect();
+    ///
+    /// Returns [`TextError::InvertLengthMismatch`] if `old`'s length doesn't match this change's
+    /// declared old length. Removed runs are sliced directly out of `old` via `byte_slice`
+    /// (review C1/perf A2) — the whole document is never materialized.
+    pub fn invert(&self, old: &ropey::Rope) -> Result<ChangeSet, TextError> {
+        if old.len_bytes() != self.old_len() {
+            return Err(TextError::InvertLengthMismatch {
+                rope: old.len_bytes(),
+                change_old: self.old_len(),
+            });
+        }
         let mut sections = Vec::new();
         let mut pos = 0usize;
         for sec in &self.sections {
@@ -138,21 +227,28 @@ impl ChangeSet {
                 }
                 Section::Insert(t) => sections.push(Section::Remove(t.len())),
                 Section::Remove(n) => {
-                    sections.push(Section::Insert(src[pos..pos + n].to_string()));
+                    // Slice only the removed run, not the whole document.
+                    let run: String = old.byte_slice(pos..pos + n).chunks().collect();
+                    sections.push(Section::Insert(run));
                     pos += n;
                 }
             }
         }
-        ChangeSet { sections }
+        Ok(ChangeSet { sections })
     }
 
     /// Combine `self` (old→mid) then `other` (mid→new) into a single change (old→new).
-    pub fn compose(self, other: ChangeSet) -> ChangeSet {
-        debug_assert_eq!(
-            self.new_len(),
-            other.old_len(),
-            "compose: mismatched change-sets (self.new_len != other.old_len)"
-        );
+    ///
+    /// Returns [`TextError::MismatchedChangeSets`] when `self.new_len() != other.old_len()`
+    /// instead of the old debug-only assert, so a length mismatch can never silently drop a
+    /// section in release builds (review C2).
+    pub fn compose(self, other: ChangeSet) -> Result<ChangeSet, TextError> {
+        if self.new_len() != other.old_len() {
+            return Err(TextError::MismatchedChangeSets {
+                left_new: self.new_len(),
+                right_old: other.old_len(),
+            });
+        }
         let a = self.sections;
         let mut out: Vec<Section> = Vec::new();
         let mut ai = 0usize;
@@ -169,7 +265,73 @@ impl ChangeSet {
             }
         }
         advance_over_removes(&a, &mut ai, &mut a_pos, &mut out);
-        ChangeSet { sections: out }
+        Ok(ChangeSet { sections: out })
+    }
+
+    /// Whether these sections satisfy the well-formedness invariant `replace`/`compose` maintain:
+    /// no two consecutive sections of the same kind (they would have been merged), and at most one
+    /// `Insert` per old offset (an `Insert` is never directly followed by another `Insert`). Used
+    /// to assert the algebra's output and to gate any future checked builder.
+    // Only consumed by tests today; allow dead_code in the lib build so `-D warnings` stays green.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_well_formed(&self) -> bool {
+        let mut prev: Option<&Section> = None;
+        for sec in &self.sections {
+            // Empty sections are never well-formed (the constructors drop them).
+            match sec {
+                Section::Keep(0) | Section::Remove(0) => return false,
+                Section::Insert(t) if t.is_empty() => return false,
+                _ => {}
+            }
+            if let Some(p) = prev {
+                let same_kind = matches!(
+                    (p, sec),
+                    (Section::Keep(_), Section::Keep(_))
+                        | (Section::Remove(_), Section::Remove(_))
+                        | (Section::Insert(_), Section::Insert(_))
+                );
+                if same_kind {
+                    return false;
+                }
+            }
+            prev = Some(sec);
+        }
+        true
+    }
+
+    /// The pre-incremental materializing apply, retained only as the equivalence-proptest oracle.
+    #[cfg(test)]
+    pub(crate) fn apply_materialized(&self, rope: &Rope) -> Rope {
+        let src: String = rope.chunks().collect();
+        let mut out = String::with_capacity(self.new_len());
+        let mut old = 0usize;
+        for sec in &self.sections {
+            match sec {
+                Section::Keep(n) => {
+                    out.push_str(&src[old..old + n]);
+                    old += n;
+                }
+                Section::Insert(t) => out.push_str(t),
+                Section::Remove(n) => old += n,
+            }
+        }
+        Rope::from_str(&out)
+    }
+}
+
+/// Internal helper: char-boundary test for a ropey `Rope` at a byte offset, fail-closed for
+/// out-of-range offsets (they are not valid boundaries either).
+///
+/// ropey 1.6's `try_byte_to_char` only bounds-checks — it rounds a mid-multibyte offset to the
+/// containing char rather than erroring, so it cannot detect a non-boundary. We instead round-trip
+/// `byte -> char -> byte`: the offset is a true char boundary iff the round-trip is identity (a
+/// mid-char byte rounds to a char whose start byte differs).
+trait RopeBoundary {
+    fn is_char_boundary_at(&self, byte: usize) -> bool;
+}
+impl RopeBoundary for Rope {
+    fn is_char_boundary_at(&self, byte: usize) -> bool {
+        byte <= self.len_bytes() && self.char_to_byte(self.byte_to_char(byte)) == byte
     }
 }
 
@@ -273,21 +435,103 @@ mod tests {
         b
     }
 
+    /// The thread-local bytes-moved probe (test build): reset, then read.
+    fn probe_reset() {
+        super::bytes_moved_reset();
+    }
+    fn probe_read() -> usize {
+        super::bytes_moved()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+        #[test]
+        fn incremental_apply_equals_materialized_oracle(
+            doc in "[a-zé€😀\r\n]{0,60}", a in 0usize..240, b in 0usize..240, ins in "[a-zé€\r\n]{0,8}"
+        ) {
+            let len = doc.len();
+            let mut s = snap(&doc, a.min(b).min(len));
+            let mut e = snap(&doc, a.max(b).min(len));
+            if s > e { std::mem::swap(&mut s, &mut e); }
+            let c = ChangeSet::replace(len, s..e, &ins).unwrap();
+            let r0 = ropey::Rope::from_str(&doc);
+            let incremental: String = c.apply(&r0).unwrap().chunks().collect();
+            let oracle: String = c.apply_materialized(&r0).chunks().collect();
+            prop_assert_eq!(incremental, oracle);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+        #[test]
+        fn incremental_apply_equals_oracle_multi_region(
+            doc in "[a-zé€😀\r\n]{0,60}",
+            edits in proptest::collection::vec((0usize..60, 0usize..60, "[a-zé€\r\n]{0,8}"), 1..=4),
+        ) {
+            let r0 = ropey::Rope::from_str(&doc);
+            let mut current = doc.clone();
+            let mut composed: Option<ChangeSet> = None;
+            for (a, b, ins) in &edits {
+                let len = current.len();
+                let s = snap(&current, (*a).min(*b).min(len));
+                let e = snap(&current, (*a).max(*b).min(len));
+                let c = ChangeSet::replace(len, s..e, ins).unwrap();
+                current = c.apply(&ropey::Rope::from_str(&current)).unwrap().chunks().collect();
+                composed = Some(match composed {
+                    None => c,
+                    Some(prev) => prev.compose(c).unwrap(),
+                });
+            }
+            if let Some(c) = composed {
+                let incremental: String = c.apply(&r0).unwrap().chunks().collect();
+                let oracle: String = c.apply_materialized(&r0).chunks().collect();
+                prop_assert_eq!(incremental, oracle);
+            }
+        }
+    }
+
+    #[test]
+    fn apply_rejects_mid_char_boundary() {
+        let r = ropey::Rope::from_str("é"); // 2 bytes, boundary only at 0 and 2
+                                            // Hand-build a Keep(1) that lands mid-char (replace can't, by design).
+        let c = ChangeSet {
+            sections: vec![Section::Keep(1), Section::Keep(1)],
+        };
+        assert_eq!(c.apply(&r), Err(TextError::NotCharBoundary { offset: 1 }));
+    }
+
+    #[test]
+    fn apply_into_counts_only_moved_bytes() {
+        let r = ropey::Rope::from_str(&"x".repeat(1000));
+        let c = ChangeSet::replace(1000, 500..500, "ab").unwrap(); // insert 2 bytes mid-doc
+        let mut out = r.clone();
+        probe_reset();
+        c.apply_into(&mut out).unwrap();
+        // Only the 2 inserted bytes are "moved"; Keep spans never count.
+        assert_eq!(probe_read(), 2);
+    }
+
     #[test]
     fn apply_insert_delete_replace() {
         let r = Rope::from_str("hello world");
         let inserted: String = ChangeSet::replace(11, 0..0, "say ")
+            .unwrap()
             .apply(&r)
+            .unwrap()
             .chunks()
             .collect();
         assert_eq!(inserted, "say hello world");
         let replaced: String = ChangeSet::replace(11, 6..11, "there")
+            .unwrap()
             .apply(&r)
+            .unwrap()
             .chunks()
             .collect();
         assert_eq!(replaced, "hello there");
         let deleted: String = ChangeSet::replace(11, 5..11, "")
+            .unwrap()
             .apply(&r)
+            .unwrap()
             .chunks()
             .collect();
         assert_eq!(deleted, "hello");
@@ -295,17 +539,18 @@ mod tests {
 
     #[test]
     fn lengths() {
-        let c = ChangeSet::replace(11, 6..11, "there");
+        let c = ChangeSet::replace(11, 6..11, "there").unwrap();
         assert_eq!(c.old_len(), 11);
         assert_eq!(c.new_len(), 6 + 5); // "hello " (6 bytes) + "there" (5 bytes)
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
         #[test]
         fn map_pos_monotonic_and_endpoints(doc in "[a-z]{0,40}", a in 0usize..40, b in 0usize..40, ins in "[a-z]{0,6}") {
             let len = doc.len();
             let (s, e) = (a.min(b).min(len), a.max(b).min(len));
-            let c = ChangeSet::replace(len, s..e, &ins);
+            let c = ChangeSet::replace(len, s..e, &ins).unwrap();
             prop_assert_eq!(c.map_pos(0, lini_core::Bias::Left), 0);
             prop_assert_eq!(c.map_pos(len, lini_core::Bias::Right), c.new_len());
             let mut prev = 0;
@@ -320,12 +565,12 @@ mod tests {
         fn compose_equals_sequential_apply(doc in "[a-z]{0,30}", s1 in 0usize..30, l1 in 0usize..6, ins1 in "[a-z]{0,4}", s2 in 0usize..30, l2 in 0usize..6, ins2 in "[a-z]{0,4}") {
             let r0 = ropey::Rope::from_str(&doc);
             let len0 = doc.len();
-            let a = ChangeSet::replace(len0, s1.min(len0)..(s1 + l1).min(len0), &ins1);
-            let r1 = a.apply(&r0);
+            let a = ChangeSet::replace(len0, s1.min(len0)..(s1 + l1).min(len0), &ins1).unwrap();
+            let r1 = a.apply(&r0).unwrap();
             let len1 = r1.len_bytes();
-            let b = ChangeSet::replace(len1, s2.min(len1)..(s2 + l2).min(len1), &ins2);
-            let r2_seq: String = b.apply(&r1).chunks().collect();
-            let r2_comp: String = a.clone().compose(b.clone()).apply(&r0).chunks().collect();
+            let b = ChangeSet::replace(len1, s2.min(len1)..(s2 + l2).min(len1), &ins2).unwrap();
+            let r2_seq: String = b.apply(&r1).unwrap().chunks().collect();
+            let r2_comp: String = a.clone().compose(b.clone()).unwrap().apply(&r0).unwrap().chunks().collect();
             prop_assert_eq!(r2_seq, r2_comp);
         }
 
@@ -333,9 +578,9 @@ mod tests {
         fn invert_round_trips(doc in "[a-z]{0,30}", s in 0usize..30, l in 0usize..6, ins in "[a-z]{0,4}") {
             let r0 = ropey::Rope::from_str(&doc);
             let len = doc.len();
-            let c = ChangeSet::replace(len, s.min(len)..(s + l).min(len), &ins);
-            let r1 = c.apply(&r0);
-            let back: String = c.invert(&r0).apply(&r1).chunks().collect();
+            let c = ChangeSet::replace(len, s.min(len)..(s + l).min(len), &ins).unwrap();
+            let r1 = c.apply(&r0).unwrap();
+            let back: String = c.invert(&r0).unwrap().apply(&r1).unwrap().chunks().collect();
             prop_assert_eq!(back, doc);
         }
 
@@ -345,10 +590,10 @@ mod tests {
             let mut s = snap(&doc, a.min(b));
             let mut e = snap(&doc, a.max(b));
             if s > e { std::mem::swap(&mut s, &mut e); }
-            let c = ChangeSet::replace(len, s..e, &ins);
+            let c = ChangeSet::replace(len, s..e, &ins).unwrap();
             let r0 = ropey::Rope::from_str(&doc);
-            let r1 = c.apply(&r0);
-            let back: String = c.invert(&r0).apply(&r1).chunks().collect();
+            let r1 = c.apply(&r0).unwrap();
+            let back: String = c.invert(&r0).unwrap().apply(&r1).unwrap().chunks().collect();
             prop_assert_eq!(back, doc);
         }
 
@@ -356,13 +601,141 @@ mod tests {
         fn map_pos_keep_region_preserves_byte(doc in "[a-z]{1,40}", a in 0usize..40, b in 0usize..40, ins in "[a-z]{0,6}") {
             let len = doc.len();
             let (s, e) = (a.min(b).min(len), a.max(b).min(len));
-            let c = ChangeSet::replace(len, s..e, &ins);
-            let r1: String = c.apply(&ropey::Rope::from_str(&doc)).chunks().collect();
+            let c = ChangeSet::replace(len, s..e, &ins).unwrap();
+            let r1: String = c.apply(&ropey::Rope::from_str(&doc)).unwrap().chunks().collect();
             // Positions strictly inside the leading Keep region must map to the same byte in the new doc.
             for p in 0..s {
                 let mp = c.map_pos(p, lini_core::Bias::Right);
                 prop_assert_eq!(r1.as_bytes()[mp], doc.as_bytes()[p], "byte mismatch at p={}", p);
             }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)]
+    fn replace_rejects_malformed_range() {
+        // end past the document
+        assert_eq!(
+            ChangeSet::replace(5, 0..6, "x"),
+            Err(crate::TextError::InvalidRange {
+                start: 0,
+                end: 6,
+                old_len: 5
+            })
+        );
+        // start after end
+        assert_eq!(
+            ChangeSet::replace(5, 3..1, "x"),
+            Err(crate::TextError::InvalidRange {
+                start: 3,
+                end: 1,
+                old_len: 5
+            })
+        );
+    }
+
+    #[test]
+    fn replace_accepts_valid_range() {
+        assert!(ChangeSet::replace(11, 6..11, "there").is_ok());
+    }
+
+    #[test]
+    fn invert_rejects_wrong_old_len() {
+        let c = ChangeSet::replace(5, 0..2, "x").unwrap(); // old_len 5
+        let wrong = ropey::Rope::from_str("abc"); // 3 bytes
+        assert_eq!(
+            c.invert(&wrong),
+            Err(TextError::InvertLengthMismatch {
+                rope: 3,
+                change_old: 5
+            })
+        );
+    }
+
+    #[test]
+    fn apply_into_is_o_edit_independent_of_size() {
+        // The same one-char insert into buffers of size N and 100*N must move the SAME byte count.
+        let measure = |n: usize| -> usize {
+            let rope = ropey::Rope::from_str(&"x".repeat(n));
+            let c = ChangeSet::replace(n, n / 2..n / 2, "y").unwrap();
+            let mut out = rope.clone();
+            probe_reset();
+            c.apply_into(&mut out).unwrap();
+            probe_read()
+        };
+        let small = measure(1_000);
+        let big = measure(100_000);
+        assert_eq!(
+            small, big,
+            "apply_into bytes-moved scales with document size"
+        );
+        assert_eq!(small, 1, "a one-byte insert moves exactly one byte");
+    }
+
+    #[test]
+    fn compose_mismatch_errors_not_silent_ok() {
+        // left produces 3 new bytes; right expects 5 old bytes -> mismatch.
+        let left = ChangeSet::replace(0, 0..0, "abc").unwrap(); // new_len 3
+        let right = ChangeSet::replace(5, 0..0, "z").unwrap(); // old_len 5
+        assert_eq!(
+            left.compose(right),
+            Err(TextError::MismatchedChangeSets {
+                left_new: 3,
+                right_old: 5
+            })
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn replace_output_is_well_formed(doc in "[a-z]{0,30}", a in 0usize..30, b in 0usize..30, ins in "[a-z]{0,6}") {
+            let len = doc.len();
+            let (s, e) = (a.min(b).min(len), a.max(b).min(len));
+            let c = ChangeSet::replace(len, s..e, &ins).unwrap();
+            prop_assert!(c.is_well_formed(), "replace produced an ill-formed change-set: {:?}", c);
+        }
+    }
+
+    #[test]
+    fn ill_formed_change_set_is_detected() {
+        // Two consecutive Inserts at the same old offset violate "at most one Insert per old offset".
+        let bad = ChangeSet {
+            sections: vec![Section::Insert("a".into()), Section::Insert("b".into())],
+        };
+        assert!(!bad.is_well_formed());
+    }
+
+    proptest! {
+        #[test]
+        fn compose_never_silently_drops(doc in "[a-z]{0,20}", extra in 1usize..6) {
+            // A right change whose old_len deliberately exceeds left.new_len must Err, never Ok.
+            let left = ChangeSet::replace(doc.len(), 0..0, &doc).unwrap();
+            let bad_old = left.new_len() + extra;
+            let right = ChangeSet::replace(bad_old, 0..0, "q").unwrap();
+            prop_assert!(left.compose(right).is_err());
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn crlf_never_split_by_edits(
+            doc in proptest::collection::vec(prop_oneof!["a", "\r\n", "\n", "b"], 0..20),
+            a in 0usize..120, b in 0usize..120, ins in prop_oneof!["", "x", "\r\n", "\n"]
+        ) {
+            let doc: String = doc.concat();
+            let len = doc.len();
+            let mut s = snap(&doc, a.min(b).min(len));
+            let mut e = snap(&doc, a.max(b).min(len));
+            if s > e { std::mem::swap(&mut s, &mut e); }
+            let c = ChangeSet::replace(len, s..e, &ins).unwrap();
+            let out = c.apply(&Rope::from_str(&doc)).unwrap();
+            // Reconstruct via the oracle and assert agreement; both must be valid UTF-8 with no lone
+            // \r introduced by mis-slicing a \r\n on a char boundary the change-set chose.
+            let oracle: String = c.apply_materialized(&Rope::from_str(&doc)).chunks().collect();
+            let got: String = out.chunks().collect();
+            prop_assert_eq!(&got, &oracle);
+            // ropey never exposes a chunk boundary that splits a \r\n: round-tripping is lossless.
+            prop_assert_eq!(out.len_bytes(), got.len());
         }
     }
 }

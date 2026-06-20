@@ -4,6 +4,7 @@ mod bench;
 mod commit_lint;
 mod coverage;
 mod new_crate;
+mod perf;
 mod preflight;
 
 use std::process::{Command, ExitCode};
@@ -55,13 +56,14 @@ fn main() -> ExitCode {
             coverage::run(root)
         }
         Some("bench") => bench::run(),
+        Some("perf") => perf::run(),
         Some(other) => {
             eprintln!("xtask: unknown subcommand `{other}`");
             ExitCode::FAILURE
         }
         None => {
             eprintln!(
-                "usage: cargo xtask <preflight|check|new-crate|book|commit-lint|coverage|bench>"
+                "usage: cargo xtask <preflight|check|new-crate|book|commit-lint|coverage|bench|perf>"
             );
             ExitCode::FAILURE
         }

@@ -58,6 +58,40 @@ impl Buffer {
         }
     }
 
+    /// Snap `byte` down to the nearest grapheme-cluster boundary at or before it (clamped to the
+    /// document end). The fifth motion primitive (Phase-1 design §4.3): used to align a fuzzy
+    /// offset (UI click, search hit) onto a grapheme boundary before a caret lands there.
+    pub fn clip_to_grapheme(&self, byte: usize) -> usize {
+        let rope = self.rope();
+        let len = rope.len_bytes();
+        let byte = byte.min(len);
+        if byte == len {
+            return byte;
+        }
+        // Clamp to the nearest char boundary at or before `byte`: `byte_to_char` rounds down to
+        // the index of the containing char, then `char_to_byte` gives its start byte. A UTF-8
+        // continuation byte is never a grapheme boundary and cannot be passed to `byte_slice`.
+        let char_start = rope.char_to_byte(rope.byte_to_char(byte));
+        // `char_start` is now the start of the char that contains (or equals) `byte`. Check
+        // whether it is itself a grapheme boundary. If yes, return it; if not, step back one
+        // grapheme. `is_grapheme_boundary` is safe because `char_start` is a char boundary.
+        if self.is_grapheme_boundary(char_start) {
+            char_start
+        } else {
+            self.prev_grapheme_boundary(char_start)
+        }
+    }
+
+    /// Whether `byte` sits exactly on a grapheme-cluster boundary.
+    /// Precondition: `byte` must be on a char boundary.
+    fn is_grapheme_boundary(&self, byte: usize) -> bool {
+        if byte == 0 {
+            return true;
+        }
+        // `next_grapheme_boundary(prev_boundary) == byte` iff `byte` is a boundary.
+        self.next_grapheme_boundary(self.prev_grapheme_boundary(byte)) == byte
+    }
+
     /// Byte offset of the start of the line containing `byte`.
     pub fn line_start(&self, byte: usize) -> usize {
         let rope = self.rope();
@@ -110,6 +144,29 @@ mod tests {
             }
             prop_assert_eq!(b.prev_grapheme_boundary(0), 0);
         }
+    }
+
+    proptest! {
+        #[test]
+        fn clip_to_grapheme_matches_oracle(doc in "[a-zé€😀\u{0301}\u{200d}]{0,40}", probe in 0usize..200) {
+            let b = Buffer::new(&doc);
+            // Oracle: the largest grapheme-boundary <= probe (clamped to doc len).
+            let p = probe.min(doc.len());
+            let bounds: Vec<usize> = std::iter::once(0)
+                .chain(doc.grapheme_indices(true).map(|(i, g)| i + g.len()))
+                .collect();
+            let oracle = *bounds.iter().rfind(|&&x| x <= p).unwrap_or(&0);
+            prop_assert_eq!(b.clip_to_grapheme(probe), oracle);
+        }
+    }
+
+    #[test]
+    fn clip_to_grapheme_basics() {
+        let b = Buffer::new("a😀b"); // 'a'(1) + 😀(4) + 'b'(1) = 6 bytes; boundaries 0,1,5,6
+        assert_eq!(b.clip_to_grapheme(0), 0);
+        assert_eq!(b.clip_to_grapheme(3), 1); // mid-emoji -> snaps left to 1
+        assert_eq!(b.clip_to_grapheme(5), 5);
+        assert_eq!(b.clip_to_grapheme(99), 6); // clamped to doc end (a boundary)
     }
 
     #[test]

@@ -254,8 +254,65 @@ fn strip_fences(body: &str) -> String {
     out
 }
 
-/// The layer index of each workspace crate (L0 lowest). Internal deps must point to a strictly
-/// lower layer; sideways and upward internal edges are forbidden.
+/// The explicit per-crate internal-dependency allow-list, mirroring the AGENTS.md layering arrows.
+/// An internal dep NOT in the source crate's allowed set is a violation — even if it points to a
+/// lower numeric layer (review H5: the coarse numeric rule let `editor→fs`, `search→text` pass).
+/// AGENTS.md §"The layering law" is the source of truth; this table is reconciled against it.
+const CRATE_DEPS: &[(&str, &[&str])] = &[
+    ("core", &[]),
+    ("text", &["core"]),
+    ("fs", &["core"]),
+    ("config", &["core"]),
+    ("syntax", &["core", "text"]),
+    ("search", &["core", "fs"]),
+    ("commands", &["core", "config"]),
+    ("extension", &["core", "config", "commands"]),
+    ("editor", &["core", "text", "syntax", "commands"]),
+    (
+        "workbench",
+        // AGENTS.md "L5 workbench → core, all services, editor, extension, gpui"
+        // "all services" = fs, config, syntax, search, commands (L1–L2 support crates).
+        &[
+            "core",
+            "text",
+            "fs",
+            "config",
+            "syntax",
+            "search",
+            "commands",
+            "editor",
+            "extension",
+        ],
+    ),
+    (
+        "lini",
+        // AGENTS.md "L6 lini (bin) → workbench, editor, services"
+        // "services" = fs, config, syntax, search, commands (L1–L2 support crates).
+        &[
+            "core",
+            "text",
+            "fs",
+            "config",
+            "syntax",
+            "search",
+            "commands",
+            "workbench",
+            "editor",
+            "extension",
+        ],
+    ),
+];
+
+/// The allowed internal deps for `crate_name`, if it is a known crate.
+fn allowed_deps_of(crate_name: &str) -> Option<&'static [&'static str]> {
+    CRATE_DEPS
+        .iter()
+        .find(|(n, _)| *n == crate_name)
+        .map(|(_, deps)| *deps)
+}
+
+/// The layer index of each workspace crate (L0 lowest). Used as a redundant sanity assertion
+/// against the adjacency allow-list in `CRATE_DEPS`; the two tables must agree.
 const LAYERS: &[(&str, u8)] = &[
     ("core", 0),
     ("text", 1),
@@ -267,6 +324,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("extension", 3),
     ("editor", 4),
     ("workbench", 5),
+    ("lini", 6),
 ];
 
 fn layer_of(crate_name: &str) -> Option<u8> {
@@ -279,6 +337,19 @@ fn layer_of(crate_name: &str) -> Option<u8> {
 /// Assert each crate's internal (`lini-*`) dependencies point to a strictly lower layer, and that
 /// each is named in the crate's charter "Allowed dependencies" section (doc<->Cargo drift).
 fn check_layering(root: &Path, out: &mut Vec<Violation>) {
+    // Load [workspace.dependencies] from the root Cargo.toml so workspace-inherited deps
+    // (e.g. `lini-text = { workspace = true }`) can be resolved to their effective package names.
+    let workspace_deps: Option<toml::Table> = std::fs::read_to_string(root.join("Cargo.toml"))
+        .ok()
+        .and_then(|s| s.parse::<toml::Table>().ok())
+        .and_then(|t| {
+            t.get("workspace")
+                .and_then(|w| w.as_table())
+                .and_then(|w| w.get("dependencies"))
+                .and_then(|d| d.as_table())
+                .cloned()
+        });
+
     let Ok(entries) = std::fs::read_dir(root.join("crates")) else {
         return;
     };
@@ -294,18 +365,10 @@ fn check_layering(root: &Path, out: &mut Vec<Violation>) {
             )));
             continue;
         };
-        // Collect internal (`lini-*`) deps across normal, dev, and build dependency tables.
+        // Collect internal (`lini-*`) deps across all dependency tables (review H6).
         let mut internal_deps: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
-        for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            if let Some(t) = manifest.get(table_name).and_then(|d| d.as_table()) {
-                for k in t.keys() {
-                    if let Some(internal) = k.strip_prefix("lini-") {
-                        internal_deps.insert(internal.to_string());
-                    }
-                }
-            }
-        }
+        collect_internal_deps(&manifest, workspace_deps.as_ref(), &mut internal_deps);
         if internal_deps.is_empty() {
             // No internal deps in any table — the layering law has no edge to check here.
             // NOTE (deliberate limitation): a crate absent from LAYERS but with no internal deps
@@ -314,33 +377,115 @@ fn check_layering(root: &Path, out: &mut Vec<Violation>) {
             // `unknown internal crate` arm fires. Pinned by tests below.
             continue;
         }
-        // This crate has internal deps: it must have a layer entry.
-        let Some(from_layer) = layer_of(&name) else {
+        // The adjacency allow-list is the primary rule.
+        let Some(allowed) = allowed_deps_of(&name) else {
             out.push(Violation(format!(
-                "crate `{name}` has no declared layer (add it to LAYERS)"
+                "crate `{name}` has internal deps but no entry in CRATE_DEPS (add it)"
             )));
             continue;
         };
         let charter = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap_or_default();
         for internal in &internal_deps {
             let internal = internal.as_str();
-            match layer_of(internal) {
-                Some(to_layer) if to_layer < from_layer => {}
-                Some(_) => out.push(Violation(format!(
-                    "layering violation: crate `{name}` (L{from_layer}) depends on `{internal}` (not a strictly lower layer)"
-                ))),
-                None => out.push(Violation(format!(
-                    "crate `{name}` depends on unknown internal crate `{internal}`"
-                ))),
-            }
-            // Drift check. NOTE: the bare-name `contains(internal)` fallback is loose (a charter
-            // mentioning the name in prose satisfies it). This can only MASK drift, never raise a
-            // false alarm, so it is soundness-preserving; tighten once charters consistently use
-            // the `lini-` prefix.
-            if !charter.contains(&format!("lini-{internal}")) && !charter.contains(internal) {
+            if !allowed.contains(&internal) {
                 out.push(Violation(format!(
-                    "crate `{name}` depends on `{internal}` but its charter 'Allowed dependencies' does not mention it"
+                    "layering violation: crate `{name}` depends on `{internal}`, which is not allowed (allowed: {allowed:?})"
                 )));
+            }
+            // Redundant numeric sanity check: a strictly-lower layer must still hold for any
+            // allowed edge. This can only ever AGREE with the allow-list; a disagreement is a bug
+            // in one of the two tables and is surfaced loudly.
+            if let (Some(from), Some(to)) = (layer_of(&name), layer_of(internal)) {
+                if to >= from {
+                    out.push(Violation(format!(
+                        "layering sanity: crate `{name}` (L{from}) -> `{internal}` (L{to}) is not strictly downward (CRATE_DEPS and LAYERS disagree)"
+                    )));
+                }
+            }
+            // Drift check: the charter must name the dep in its canonical `lini-<name>` form.
+            // (review G5: the old bare-substring fallback let an unrelated prose mention pass.)
+            if !charter.contains(&format!("lini-{internal}")) {
+                out.push(Violation(format!(
+                    "crate `{name}` depends on `{internal}` but its charter 'Allowed dependencies' does not mention `lini-{internal}`"
+                )));
+            }
+        }
+    }
+}
+
+/// Collect every internal (`lini-*`) dependency of a manifest by its *package name*, recursing into
+/// `[target.'cfg(..)'.{dependencies,dev-dependencies,build-dependencies}]` as well as the three
+/// top-level tables. Each dep resolves to its package name: `package = "lini-…"` when present, else
+/// the table key (review H6: `[target.*]` tables and renamed deps both evaded the old scan).
+///
+/// `workspace_deps` is the parsed `[workspace.dependencies]` table from the root `Cargo.toml`.
+/// It is used to resolve workspace-inherited renamed deps: when a dep has `workspace = true` and
+/// no local `package` key, the key is looked up in the workspace table to find its effective
+/// package name (which may carry a `lini-` prefix that local scan would otherwise miss).
+fn collect_internal_deps(
+    manifest: &toml::Table,
+    workspace_deps: Option<&toml::Table>,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    /// Scan one `[*dependencies]` table, resolving each entry to its package name.
+    /// `workspace_deps`: the `[workspace.dependencies]` table for resolving `workspace = true` entries.
+    fn scan_table(
+        t: &toml::Table,
+        workspace_deps: Option<&toml::Table>,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        for (key, val) in t {
+            // Resolve the effective package name.  Priority:
+            // 1. Local `package = "…"` → use that directly.
+            // 2. `workspace = true` (no local `package`) → look up the key in [workspace.dependencies]
+            //    and use ITS `package` value (or the key itself if no `package` there either).
+            // 3. Fall back to the table key.
+            //
+            // This ensures `lini-text = { workspace = true }` in a crate manifest is governed
+            // even when the workspace manifest carries the `package` rename; external deps like
+            // `ropey = { workspace = true }` have no `lini-` prefix and remain unflagged.
+            let is_workspace_inherited = val
+                .as_table()
+                .and_then(|d| d.get("workspace"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let local_package = val
+                .as_table()
+                .and_then(|d| d.get("package"))
+                .and_then(|p| p.as_str());
+            let pkg: &str = if let Some(lp) = local_package {
+                // Explicit local `package` always wins.
+                lp
+            } else if is_workspace_inherited {
+                // No local `package`; look in [workspace.dependencies] for this key.
+                workspace_deps
+                    .and_then(|wd| wd.get(key.as_str()))
+                    .and_then(|wv| wv.as_table())
+                    .and_then(|wt| wt.get("package"))
+                    .and_then(|p| p.as_str())
+                    .unwrap_or(key.as_str())
+            } else {
+                key.as_str()
+            };
+            if let Some(internal) = pkg.strip_prefix("lini-") {
+                out.insert(internal.to_string());
+            }
+        }
+    }
+    for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(t) = manifest.get(table_name).and_then(|d| d.as_table()) {
+            scan_table(t, workspace_deps, out);
+        }
+    }
+    // Recurse into [target.'cfg(..)'.{...}] tables.
+    if let Some(target) = manifest.get("target").and_then(|t| t.as_table()) {
+        for cfg in target.values() {
+            if let Some(cfg_t) = cfg.as_table() {
+                for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(t) = cfg_t.get(table_name).and_then(|d| d.as_table()) {
+                        scan_table(t, workspace_deps, out);
+                    }
+                }
             }
         }
     }
@@ -613,9 +758,12 @@ mod tests {
                 .any(|v| v.0.contains("config") && v.0.contains("text")),
             "got {vs:?}"
         );
+        // The legal `text→core` edge must not appear as a violation on its own (the config→text
+        // violation message mentions "core" in the allowed-list printout, so filter to violations
+        // whose subject crate is "text" specifically).
         assert!(
             !vs.iter()
-                .any(|v| v.0.contains("text") && v.0.contains("core")),
+                .any(|v| v.0.contains("crate `text`") && v.0.contains("core")),
             "legal edge flagged: {vs:?}"
         );
     }
@@ -668,7 +816,7 @@ mod tests {
         assert!(
             vs.iter().any(|v| v.0.contains("core")
                 && v.0.contains("text")
-                && v.0.contains("strictly lower")),
+                && v.0.contains("not allowed")),
             "got {vs:?}"
         );
     }
@@ -681,7 +829,7 @@ mod tests {
         let vs = check_layering_only(d.path());
         assert!(
             vs.iter()
-                .any(|v| v.0.contains("mystery") && v.0.contains("no declared layer")),
+                .any(|v| v.0.contains("mystery") && v.0.contains("CRATE_DEPS")),
             "got {vs:?}"
         );
     }
@@ -692,6 +840,189 @@ mod tests {
         crate_with_dep(d.path(), "mystery", &[]); // not in LAYERS, no internal deps -> deferral
         let vs = check_layering_only(d.path());
         assert!(!vs.iter().any(|v| v.0.contains("mystery")), "got {vs:?}");
+    }
+
+    #[test]
+    fn forbidden_per_crate_edge_editor_to_fs_is_flagged() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "fs", &["core"]);
+        // editor is allowed core/text/syntax/commands, NOT fs — even though fs is a lower layer.
+        crate_with_dep(root, "editor", &["core", "fs"]);
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter().any(|v| v.0.contains("editor")
+                && v.0.contains("fs")
+                && v.0.contains("not allowed")),
+            "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn target_specific_internal_dep_is_governed() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "text", &[]); // L1
+                                           // core (L0) hides an upward dep on text under a [target.*] table.
+        let cdir = root.join("crates/core");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(
+            cdir.join("Cargo.toml"),
+            "[package]\nname=\"lini-core\"\nversion=\"0.0.0\"\n\n[target.'cfg(unix)'.dependencies]\nlini-text = { path = \"../text\" }\n",
+        ).unwrap();
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\n"));
+            if *s == "Allowed dependencies" {
+                charter.push_str("- lini-text\n\n");
+            } else {
+                charter.push_str("body\n\n");
+            }
+        }
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("core") && v.0.contains("text")),
+            "target-table evasion missed: {vs:?}"
+        );
+    }
+
+    #[test]
+    fn renamed_internal_dep_is_governed() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "text", &[]); // L1
+                                           // core depends on text but renames the table key to hide the lini- prefix.
+        let cdir = root.join("crates/core");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(
+            cdir.join("Cargo.toml"),
+            "[package]\nname=\"lini-core\"\nversion=\"0.0.0\"\n\n[dependencies]\nrenamed = { package = \"lini-text\", path = \"../text\" }\n",
+        ).unwrap();
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\n"));
+            if *s == "Allowed dependencies" {
+                charter.push_str("- lini-text\n\n");
+            } else {
+                charter.push_str("body\n\n");
+            }
+        }
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("core") && v.0.contains("text")),
+            "rename evasion missed: {vs:?}"
+        );
+    }
+
+    #[test]
+    fn forbidden_per_crate_edge_search_to_text_is_flagged() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "text", &["core"]);
+        // search is allowed core/fs, NOT text.
+        crate_with_dep(root, "search", &["core", "text"]);
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter().any(|v| v.0.contains("search")
+                && v.0.contains("text")
+                && v.0.contains("not allowed")),
+            "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn allowed_per_crate_edge_text_to_core_passes() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "text", &["core"]);
+        let vs = check_layering_only(root);
+        assert!(
+            !vs.iter()
+                .any(|v| v.0.contains("text") && v.0.contains("core")),
+            "got {vs:?}"
+        );
+    }
+
+    /// Build a temp root with a workspace Cargo.toml declaring [workspace.dependencies],
+    /// and a crate whose Cargo.toml uses `{ workspace = true }` to inherit a dep.
+    /// `ws_deps_toml` is the body of the `[workspace.dependencies]` table (key = value lines).
+    /// `crate_cargo_deps_toml` is the body of the `[dependencies]` table in the crate manifest.
+    fn fixture_with_workspace_deps(
+        ws_deps_toml: &str,
+        crate_cargo_deps_toml: &str,
+        crate_name: &str,
+        charter_dep_mention: Option<&str>,
+    ) -> TempDir {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        // Workspace Cargo.toml
+        let ws_toml = format!(
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.dependencies]\n{ws_deps_toml}\n"
+        );
+        std::fs::write(root.join("Cargo.toml"), ws_toml).unwrap();
+        // Crate directory
+        let cdir = root.join("crates").join(crate_name);
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        let crate_toml = format!(
+            "[package]\nname = \"lini-{crate_name}\"\nversion=\"0.0.0\"\n\n[dependencies]\n{crate_cargo_deps_toml}\n"
+        );
+        std::fs::write(cdir.join("Cargo.toml"), crate_toml).unwrap();
+        // Charter
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\n"));
+            if *s == "Allowed dependencies" {
+                if let Some(mention) = charter_dep_mention {
+                    charter.push_str(&format!("- {mention}\n\n"));
+                } else {
+                    charter.push_str("body\n\n");
+                }
+            } else {
+                charter.push_str("body\n\n");
+            }
+        }
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+        d
+    }
+
+    #[test]
+    fn workspace_inherited_renamed_internal_dep_is_governed() {
+        // Workspace manifest: `text = { package = "lini-text", path = "../text" }`
+        // Crate manifest: `text = { workspace = true }` (no local `package` key)
+        // Without Fix 3, scan_table sees key="text", no local package → pkg="text" → no lini- prefix → missed.
+        // With Fix 3, it looks up "text" in [workspace.dependencies], finds package="lini-text" → governs it.
+        let ws_deps = r#"text = { package = "lini-text", path = "../text" }"#;
+        let crate_deps = r#"text = { workspace = true }"#;
+        // core (L0) must NOT depend on text (L1): this is an upward violation.
+        let d = fixture_with_workspace_deps(ws_deps, crate_deps, "core", Some("lini-text"));
+        let vs = check_layering_only(d.path());
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("core") && v.0.contains("text")),
+            "workspace-inherited rename evasion missed: {vs:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_inherited_external_dep_is_not_flagged() {
+        // `ropey = { workspace = true }` — workspace manifest has `ropey = "1.6"` (no `lini-` prefix).
+        // This must NOT be flagged as an internal dep.
+        let ws_deps = r#"ropey = "1.6""#;
+        let crate_deps = r#"ropey = { workspace = true }"#;
+        // Use "core" which has no internal deps here — so the only things to check are the external ones.
+        let d = fixture_with_workspace_deps(ws_deps, crate_deps, "core", None);
+        let vs = check_layering_only(d.path());
+        assert!(
+            !vs.iter().any(|v| v.0.contains("ropey")),
+            "external workspace dep falsely flagged: {vs:?}"
+        );
     }
 
     #[test]
@@ -714,6 +1045,34 @@ mod tests {
         assert!(
             !vs.iter().any(|v| v.0.contains("README")),
             "README falsely flagged: {vs:?}"
+        );
+    }
+
+    #[test]
+    fn bare_substring_does_not_satisfy_drift_check() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        // `text` depends on `core`, but its charter mentions "core" only in unrelated prose
+        // ("the core idea"), never as `lini-core`. The tightened check must still flag drift.
+        let cdir = root.join("crates/text");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(cdir.join("Cargo.toml"), "[package]\nname=\"lini-text\"\nversion=\"0.0.0\"\n\n[dependencies]\nlini-core = { path = \"../core\" }\n").unwrap();
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\n"));
+            if *s == "Allowed dependencies" {
+                charter.push_str("the core idea is purity\n\n"); // bare "core" in prose, NOT lini-core
+            } else {
+                charter.push_str("body\n\n");
+            }
+        }
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("text") && v.0.contains("charter")),
+            "bare-substring drift evasion missed: {vs:?}"
         );
     }
 }

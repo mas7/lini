@@ -7,6 +7,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Compiles in the deterministic "bytes moved" probe used by the perf scaling gate.
+# Off in release; the counter and its reads vanish entirely without it.
+perf-probe = []
+
 [dependencies]
 lini-core = { path = "../core" }
 ropey = { workspace = true }

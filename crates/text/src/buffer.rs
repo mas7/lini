@@ -31,14 +31,49 @@ impl Snapshot {
         self.rope.len_lines()
     }
 
-    /// The text of line `row` (including its trailing line break), as a `String`.
-    pub fn line(&self, row: usize) -> String {
-        self.rope.line(row).chunks().collect()
+    /// The text of line `row` (including its trailing line break), zero-copy.
+    pub fn line(&self, row: usize) -> crate::TextSlice<'_> {
+        crate::rope_ops::line(&self.rope, row)
     }
 
-    /// The text of a byte range. `range` ends must be on char boundaries.
-    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> String {
-        self.rope.byte_slice(range).chunks().collect()
+    /// The text of a byte range, zero-copy. `range` ends must be on char boundaries.
+    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> crate::TextSlice<'_> {
+        crate::rope_ops::byte_slice(&self.rope, range)
+    }
+
+    /// Byte offset → char index (total; clamps). See [`crate::Buffer::byte_to_char`].
+    pub fn byte_to_char(&self, byte: usize) -> usize {
+        crate::rope_ops::byte_to_char(&self.rope, byte)
+    }
+
+    /// Char index → byte offset (total; clamps).
+    pub fn char_to_byte(&self, ch: usize) -> usize {
+        crate::rope_ops::char_to_byte(&self.rope, ch)
+    }
+
+    /// Byte offset → UTF-16 code-unit index (total; clamps).
+    pub fn byte_to_utf16(&self, byte: usize) -> usize {
+        crate::rope_ops::byte_to_utf16(&self.rope, byte)
+    }
+
+    /// UTF-16 code-unit index → byte offset (total; clamps).
+    pub fn utf16_to_byte(&self, cu: usize) -> usize {
+        crate::rope_ops::utf16_to_byte(&self.rope, cu)
+    }
+
+    /// Byte offset → row/col `Point` (total; clamps).
+    pub fn byte_to_point(&self, byte: usize) -> lini_core::Point {
+        crate::rope_ops::byte_to_point(&self.rope, byte)
+    }
+
+    /// `Point` → byte offset (total; clamps).
+    pub fn point_to_byte(&self, p: lini_core::Point) -> usize {
+        crate::rope_ops::point_to_byte(&self.rope, p)
+    }
+
+    /// Number of Unicode-scalar (char) indices.
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
     }
 }
 
@@ -71,39 +106,34 @@ impl Buffer {
         self.rope.len_chars()
     }
 
-    /// Byte offset → char index.
+    /// Byte offset → char index (total; clamps).
     pub fn byte_to_char(&self, byte: usize) -> usize {
-        self.rope.byte_to_char(byte)
+        crate::rope_ops::byte_to_char(&self.rope, byte)
     }
 
-    /// Char index → byte offset.
+    /// Char index → byte offset (total; clamps).
     pub fn char_to_byte(&self, ch: usize) -> usize {
-        self.rope.char_to_byte(ch)
+        crate::rope_ops::char_to_byte(&self.rope, ch)
     }
 
-    /// Byte offset → UTF-16 code-unit index.
+    /// Byte offset → UTF-16 code-unit index (total; clamps).
     pub fn byte_to_utf16(&self, byte: usize) -> usize {
-        self.rope.char_to_utf16_cu(self.rope.byte_to_char(byte))
+        crate::rope_ops::byte_to_utf16(&self.rope, byte)
     }
 
-    /// UTF-16 code-unit index → byte offset.
+    /// UTF-16 code-unit index → byte offset (total; clamps).
     pub fn utf16_to_byte(&self, cu: usize) -> usize {
-        self.rope.char_to_byte(self.rope.utf16_cu_to_char(cu))
+        crate::rope_ops::utf16_to_byte(&self.rope, cu)
     }
 
-    /// Byte offset → row/col `Point` (`col` is the byte offset within the line).
+    /// Byte offset → row/col `Point` (total; clamps).
     pub fn byte_to_point(&self, byte: usize) -> lini_core::Point {
-        let row = self.rope.byte_to_line(byte);
-        let line_start = self.rope.line_to_byte(row);
-        lini_core::Point {
-            row,
-            col: byte - line_start,
-        }
+        crate::rope_ops::byte_to_point(&self.rope, byte)
     }
 
-    /// `Point` → byte offset.
+    /// `Point` → byte offset (total; clamps).
     pub fn point_to_byte(&self, p: lini_core::Point) -> usize {
-        self.rope.line_to_byte(p.row) + p.col
+        crate::rope_ops::point_to_byte(&self.rope, p)
     }
 
     /// Number of lines (a trailing newline yields a final empty line, per ropey semantics).
@@ -116,15 +146,15 @@ impl Buffer {
         self.rope.chunks().collect::<String>()
     }
 
-    /// The text of line `row` (including its trailing line break, per ropey), as a `String`.
-    pub fn line(&self, row: usize) -> String {
-        self.rope.line(row).chunks().collect()
+    /// The text of line `row` (including its trailing line break, per ropey), zero-copy.
+    pub fn line(&self, row: usize) -> crate::TextSlice<'_> {
+        crate::rope_ops::line(&self.rope, row)
     }
 
-    /// The text of a byte range (a windowed read for rendering/search). `range` ends must be on
-    /// char boundaries.
-    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> String {
-        self.rope.byte_slice(range).chunks().collect()
+    /// The text of a byte range (a windowed read for rendering/search), zero-copy. `range` ends
+    /// must be on char boundaries.
+    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> crate::TextSlice<'_> {
+        crate::rope_ops::byte_slice(&self.rope, range)
     }
 
     /// The monotonic edit version.
@@ -157,7 +187,8 @@ impl Buffer {
     }
 
     /// Apply a transaction — the single edit chokepoint. Records an undo step when
-    /// `tx.add_to_history`. Returns the applied change so external owners can remap.
+    /// `tx.add_to_history`. Returns the applied change so external owners can remap. On any
+    /// validation error the buffer is left completely untouched (atomic).
     pub fn apply(&mut self, tx: crate::Transaction) -> Result<crate::ChangeSet, crate::TextError> {
         let expected = self.rope.len_bytes();
         if tx.changes.old_len() != expected {
@@ -166,16 +197,25 @@ impl Buffer {
                 got: tx.changes.old_len(),
             });
         }
-        let old_rope = self.rope.clone();
+        // Apply into a clone first: a NotCharBoundary error here leaves `self` untouched.
+        let mut new_rope = self.rope.clone();
+        tx.changes.apply_into(&mut new_rope)?;
+        // The inverse is also fallible; compute it before committing any state.
+        let inverse = if tx.add_to_history {
+            Some(tx.changes.invert(&self.rope)?)
+        } else {
+            None
+        };
+
+        // All fallible work done — commit.
         let selection_before = self.selection.clone();
-        self.rope = tx.changes.apply(&self.rope);
+        self.rope = new_rope;
         self.selection = match &tx.selection {
             Some(s) => s.clone(),
             None => selection_before.map(&tx.changes),
         };
         self.version += 1;
-        if tx.add_to_history {
-            let inverse = tx.changes.invert(&old_rope);
+        if let Some(inverse) = inverse {
             self.history.record(
                 tx.changes.clone(),
                 inverse,
@@ -187,27 +227,34 @@ impl Buffer {
         Ok(tx.changes)
     }
 
+    /// The single rope-mutation path shared by `apply`, `undo`, and `redo`. Applies a change-set
+    /// in place via `apply_into` (so the chokepoint invariant holds literally) and bumps the
+    /// version. The change-sets stored in history are always well-formed, so this never errors in
+    /// practice; on the impossible error it leaves the rope untouched and reports failure.
+    fn set_rope_via(&mut self, change: &crate::ChangeSet, sel: crate::Selection) -> bool {
+        let mut new_rope = self.rope.clone();
+        if change.apply_into(&mut new_rope).is_err() {
+            return false;
+        }
+        self.rope = new_rope;
+        self.selection = sel;
+        self.version += 1;
+        true
+    }
+
     /// Undo the most recent (coalesced) edit step. Returns `true` if something was undone.
     pub fn undo(&mut self) -> bool {
-        if let Some((inverse, sel)) = self.history.undo() {
-            self.rope = inverse.apply(&self.rope);
-            self.selection = sel;
-            self.version += 1;
-            true
-        } else {
-            false
+        match self.history.undo() {
+            Some((inverse, sel)) => self.set_rope_via(&inverse, sel),
+            None => false,
         }
     }
 
     /// Redo the most recently undone edit step. Returns `true` if something was redone.
     pub fn redo(&mut self) -> bool {
-        if let Some((forward, sel)) = self.history.redo() {
-            self.rope = forward.apply(&self.rope);
-            self.selection = sel;
-            self.version += 1;
-            true
-        } else {
-            false
+        match self.history.redo() {
+            Some((forward, sel)) => self.set_rope_via(&forward, sel),
+            None => false,
         }
     }
 }
@@ -240,7 +287,7 @@ mod tests {
         use crate::{Origin, Selection, Transaction};
         let mut b = Buffer::new("hello world");
         b.set_selection(Selection::cursor(11));
-        let tx = Transaction::edit(b.len_bytes(), 0..0, "say ", Origin::Type); // insert at start
+        let tx = Transaction::edit(b.len_bytes(), 0..0, "say ", Origin::Type).unwrap(); // insert at start
         let applied = b.apply(tx).unwrap();
         assert_eq!(b.text(), "say hello world");
         assert_eq!(b.selection().primary().head, 15); // 11 + 4
@@ -252,7 +299,7 @@ mod tests {
     fn apply_rejects_length_mismatch() {
         use crate::{Origin, Transaction};
         let mut b = Buffer::new("hello");
-        let tx = Transaction::edit(99, 0..0, "x", Origin::Type); // wrong old_len
+        let tx = Transaction::edit(99, 0..0, "x", Origin::Type).unwrap(); // wrong old_len
         assert!(b.apply(tx).is_err());
     }
 
@@ -260,9 +307,9 @@ mod tests {
     fn typing_coalesces_into_one_undo_step() {
         use crate::{Origin, Transaction};
         let mut b = Buffer::new("");
-        b.apply(Transaction::edit(0, 0..0, "a", Origin::Type))
+        b.apply(Transaction::edit(0, 0..0, "a", Origin::Type).unwrap())
             .unwrap();
-        b.apply(Transaction::edit(1, 1..1, "b", Origin::Type))
+        b.apply(Transaction::edit(1, 1..1, "b", Origin::Type).unwrap())
             .unwrap();
         assert_eq!(b.text(), "ab");
         assert!(b.undo());
@@ -278,9 +325,9 @@ mod tests {
     fn distinct_origin_splits_undo_steps() {
         use crate::{Origin, Transaction};
         let mut b = Buffer::new("");
-        b.apply(Transaction::edit(0, 0..0, "a", Origin::Type))
+        b.apply(Transaction::edit(0, 0..0, "a", Origin::Type).unwrap())
             .unwrap();
-        b.apply(Transaction::edit(1, 1..1, "X", Origin::Paste))
+        b.apply(Transaction::edit(1, 1..1, "X", Origin::Paste).unwrap())
             .unwrap();
         assert!(b.undo());
         assert_eq!(b.text(), "a"); // only the paste
@@ -293,7 +340,7 @@ mod tests {
         use crate::{Origin, Selection, Transaction};
         let mut b = Buffer::new("hello");
         b.set_selection(Selection::cursor(5));
-        b.apply(Transaction::edit(5, 0..0, "X", Origin::Paste))
+        b.apply(Transaction::edit(5, 0..0, "X", Origin::Paste).unwrap())
             .unwrap(); // insert at 0
         assert_eq!(b.selection().primary().head, 6); // mapped past the insert
         b.undo();
@@ -308,7 +355,7 @@ mod tests {
         let snap = b.snapshot();
         assert_eq!(snap.len_bytes(), 5);
         assert_eq!(snap.version(), 0);
-        b.apply(Transaction::edit(5, 5..5, " world", Origin::Type))
+        b.apply(Transaction::edit(5, 5..5, " world", Origin::Type).unwrap())
             .unwrap();
         // The snapshot is readable from another thread and unaffected by the later edit.
         let s = std::thread::spawn(move || snap.text()).join().unwrap();
@@ -320,23 +367,50 @@ mod tests {
     #[test]
     fn line_and_byte_slice_reads() {
         let b = Buffer::new("ab\ncd\nef");
-        assert_eq!(b.line(1), "cd\n");
-        assert_eq!(b.byte_slice(3..5), "cd");
+        assert_eq!(b.line(1).to_string(), "cd\n");
+        assert_eq!(b.byte_slice(3..5).to_string(), "cd");
         let snap = b.snapshot();
         assert_eq!(snap.len_lines(), 3);
-        assert_eq!(snap.line(2), "ef");
-        assert_eq!(snap.byte_slice(0..2), "ab");
+        assert_eq!(snap.line(2).to_string(), "ef");
+        assert_eq!(snap.byte_slice(0..2).to_string(), "ab");
     }
 
     #[test]
     fn apply_with_explicit_selection_overrides_mapping() {
         use crate::{Origin, Selection, Transaction};
         let mut b = Buffer::new("hello");
-        let mut tx = Transaction::edit(5, 5..5, "!", Origin::Command);
+        let mut tx = Transaction::edit(5, 5..5, "!", Origin::Command).unwrap();
         tx.selection = Some(Selection::cursor(0)); // explicit selection wins over auto-mapping
         b.apply(tx).unwrap();
         assert_eq!(b.text(), "hello!");
         assert_eq!(b.selection().primary().head, 0);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn conversions_are_total_no_panic(doc in "[a-zé€😀\n]{0,40}", probe in 0usize..200) {
+            let b = Buffer::new(&doc);
+            // None of these may panic for any probe, in-range or far past the end.
+            let _ = b.byte_to_char(probe);
+            let _ = b.char_to_byte(probe);
+            let _ = b.byte_to_utf16(probe);
+            let _ = b.utf16_to_byte(probe);
+            let _ = b.byte_to_point(probe);
+            let p = lini_core::Point { row: probe, col: probe };
+            let off = b.point_to_byte(p);
+            // point_to_byte never points past the document.
+            proptest::prop_assert!(off <= b.len_bytes());
+        }
+    }
+
+    #[test]
+    fn out_of_range_conversions_clamp_to_boundary() {
+        let b = Buffer::new("héllo"); // 6 bytes, 5 chars
+        assert_eq!(b.byte_to_char(999), b.len_chars()); // clamp byte -> len_chars
+        assert_eq!(b.char_to_byte(999), b.len_bytes()); // clamp char -> len_bytes
+                                                        // col past the line clamps to line end (line 0 is the whole doc, 6 bytes).
+        let off = b.point_to_byte(lini_core::Point { row: 0, col: 999 });
+        assert_eq!(off, b.len_bytes());
     }
 
     proptest::proptest! {
@@ -363,10 +437,101 @@ mod tests {
                 let len = b.len_bytes();
                 let pos = (*at).min(len);
                 // Origin::Command -> each is a distinct (non-coalesced) undo step.
-                b.apply(Transaction::edit(len, pos..pos, ins, Origin::Command)).unwrap();
+                b.apply(Transaction::edit(len, pos..pos, ins, Origin::Command).unwrap()).unwrap();
             }
             while b.undo() {}
             proptest::prop_assert_eq!(b.text(), doc);
         }
+    }
+
+    #[test]
+    fn apply_is_atomic_on_validation_error() {
+        use crate::{ChangeSet, Origin, Transaction};
+        let mut b = Buffer::new("é"); // 2 bytes
+        let before = b.text();
+        let before_version = b.version();
+        // Hand-build a mid-char Keep that apply_into rejects; length still matches (2 bytes).
+        let tx = Transaction {
+            changes: ChangeSet::replace(2, 1..1, "x").unwrap(), // start=1 is mid-é -> NotCharBoundary at apply
+            selection: None,
+            origin: Origin::Command,
+            add_to_history: true,
+        };
+        assert!(b.apply(tx).is_err());
+        assert_eq!(b.text(), before); // untouched
+        assert_eq!(b.version(), before_version); // version not bumped
+    }
+
+    #[test]
+    fn undo_redo_route_through_apply_into() {
+        use crate::{Origin, Transaction};
+        // Behavioral pin: undo/redo via the private mutator yield the same results as before.
+        let mut b = Buffer::new("hello");
+        b.apply(Transaction::edit(5, 5..5, " world", Origin::Command).unwrap())
+            .unwrap();
+        assert_eq!(b.text(), "hello world");
+        assert!(b.undo());
+        assert_eq!(b.text(), "hello");
+        assert!(b.redo());
+        assert_eq!(b.text(), "hello world");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn snapshot_conversions_match_buffer(doc in "[a-zé€😀\n]{0,40}", probe in 0usize..120) {
+            let b = Buffer::new(&doc);
+            let s = b.snapshot();
+            proptest::prop_assert_eq!(b.byte_to_char(probe), s.byte_to_char(probe));
+            proptest::prop_assert_eq!(b.char_to_byte(probe), s.char_to_byte(probe));
+            proptest::prop_assert_eq!(b.byte_to_utf16(probe), s.byte_to_utf16(probe));
+            proptest::prop_assert_eq!(b.utf16_to_byte(probe), s.utf16_to_byte(probe));
+            proptest::prop_assert_eq!(b.byte_to_point(probe), s.byte_to_point(probe));
+            let p = lini_core::Point { row: probe, col: probe };
+            proptest::prop_assert_eq!(b.point_to_byte(p), s.point_to_byte(p));
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(1024))]
+        #[test]
+        fn redo_round_trips_multibyte(doc in "[a-zé€😀]{0,20}", inserts in proptest::collection::vec(("[a-zé€]{0,3}", 0usize..200), 0..6)) {
+            use crate::{Origin, Transaction};
+            let mut b = Buffer::new(&doc);
+            let mut snaps = vec![b.text()];
+            for (ins, at) in &inserts {
+                let len = b.len_bytes();
+                // snap `at` to a char boundary in the current buffer text.
+                let txt = b.text();
+                let mut pos = (*at).min(len);
+                while !txt.is_char_boundary(pos) { pos -= 1; }
+                b.apply(Transaction::edit(len, pos..pos, ins, Origin::Command).unwrap()).unwrap();
+                snaps.push(b.text());
+            }
+            // Undo all the way, then redo all the way; each redo restores the recorded snapshot.
+            while b.undo() {}
+            proptest::prop_assert_eq!(b.text(), snaps[0].clone());
+            let mut i = 1;
+            while b.redo() {
+                proptest::prop_assert_eq!(b.text(), snaps[i].clone());
+                i += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn textslice_is_zero_copy_and_displays() {
+        let b = Buffer::new("ab\ncd\nef");
+        let line = b.line(1);
+        assert_eq!(line.to_string(), "cd\n");
+        assert_eq!(line.len_bytes(), 3);
+        let slice = b.byte_slice(3..5);
+        assert_eq!(slice.to_string(), "cd");
+        // chunks() yields borrowed &str without allocating a String.
+        let joined: String = slice.chunks().collect();
+        assert_eq!(joined, "cd");
+        // Same surface on Snapshot.
+        let s = b.snapshot();
+        assert_eq!(s.line(2).to_string(), "ef");
+        assert_eq!(s.byte_slice(0..2).to_string(), "ab");
     }
 }
