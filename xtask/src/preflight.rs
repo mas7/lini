@@ -46,6 +46,10 @@ pub fn check(root: &Path) -> Vec<Violation> {
 
 fn workspace_root() -> PathBuf {
     // xtask lives at <root>/xtask, so the workspace root is its parent.
+    #[allow(
+        clippy::expect_used,
+        reason = "xtask always lives under the workspace root"
+    )]
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask must live under the workspace root")
@@ -63,7 +67,15 @@ fn check_crate_charters(root: &Path, out: &mut Vec<Violation>) {
             continue; // not a crate
         }
         // read_dir entries always have a final path component.
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        #[allow(
+            clippy::expect_used,
+            reason = "read_dir entries always have a final path component"
+        )]
+        let name = path
+            .file_name()
+            .expect("read_dir entries always have a final component")
+            .to_string_lossy()
+            .to_string();
         let charter = path.join("AGENTS.md");
         let Ok(body) = std::fs::read_to_string(&charter) else {
             out.push(Violation(format!(
@@ -144,7 +156,12 @@ fn reconcile_playbooks(root: &Path, listed: &[String], out: &mut Vec<Violation>)
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("md") {
                 // a `*.md` path always has a file stem.
-                let stem = p.file_stem().unwrap().to_string_lossy().to_string();
+                #[allow(clippy::expect_used, reason = "*.md paths always have a file stem")]
+                let stem = p
+                    .file_stem()
+                    .expect("md path has stem")
+                    .to_string_lossy()
+                    .to_string();
                 if !listed.contains(&stem) {
                     out.push(Violation(format!(
                         "playbook `{stem}` exists but is absent from the root index"
@@ -198,6 +215,8 @@ fn heading_title(line: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
     use std::fs;
     use tempfile::TempDir;

@@ -15,14 +15,18 @@ fn main() -> ExitCode {
         Some("new-crate") => match args.get(1) {
             Some(name) => {
                 let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-                let root = root.parent().unwrap();
+                #[allow(
+                    clippy::expect_used,
+                    reason = "xtask always lives under the workspace root"
+                )]
+                let root = root.parent().expect("xtask is under the workspace root");
                 match new_crate::scaffold(root, name) {
                     Ok(()) => {
                         println!("created crate `{name}` (fill in its AGENTS.md before coding)");
                         ExitCode::SUCCESS
                     }
                     Err(e) => {
-                        eprintln!("new-crate: {e}");
+                        eprintln!("new-crate: {e:#}");
                         ExitCode::FAILURE
                     }
                 }
@@ -53,7 +57,14 @@ fn main() -> ExitCode {
 /// Build the mdBook (requires `mdbook` on PATH).
 fn cmd_book() -> ExitCode {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let book = root.parent().unwrap().join("docs/book");
+    #[allow(
+        clippy::expect_used,
+        reason = "xtask always lives under the workspace root"
+    )]
+    let book = root
+        .parent()
+        .expect("xtask is under the workspace root")
+        .join("docs/book");
     match Command::new("mdbook").arg("build").arg(&book).status() {
         Ok(s) if s.success() => ExitCode::SUCCESS,
         _ => {

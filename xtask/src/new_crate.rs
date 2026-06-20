@@ -1,41 +1,42 @@
 //! `cargo xtask new-crate <name>`: scaffold a crate charter-first and register it in the index.
 
+use anyhow::{bail, Context};
 use std::path::Path;
 
 /// Scaffold a new crate under `<root>/crates/<name>`: Cargo.toml, src/lib.rs, AGENTS.md (from the
-/// template), and insert it into the root AGENTS.md "Crate index". Returns an error string on failure.
-pub fn scaffold(root: &Path, name: &str) -> Result<(), String> {
+/// template), and insert it into the root AGENTS.md "Crate index". Returns an error on failure.
+pub fn scaffold(root: &Path, name: &str) -> anyhow::Result<()> {
     let crate_dir = root.join("crates").join(name);
     if crate_dir.exists() {
-        return Err(format!("crate `{name}` already exists"));
+        bail!("crate `{name}` already exists");
     }
-    std::fs::create_dir_all(crate_dir.join("src")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(crate_dir.join("src")).context("create crate src dir")?;
 
     let cargo = format!(
         "[package]\nname = \"lini-{name}\"\nversion = \"0.0.0\"\nedition.workspace = true\nlicense.workspace = true\n\n[lints]\nworkspace = true\n"
     );
-    std::fs::write(crate_dir.join("Cargo.toml"), cargo).map_err(|e| e.to_string())?;
+    std::fs::write(crate_dir.join("Cargo.toml"), cargo).context("write Cargo.toml")?;
     std::fs::write(
         crate_dir.join("src/lib.rs"),
         format!("//! `lini-{name}` — see AGENTS.md for this crate's charter.\n"),
     )
-    .map_err(|e| e.to_string())?;
+    .context("write src/lib.rs")?;
 
     let template = root.join("docs/templates/crate-AGENTS.md");
     let charter = std::fs::read_to_string(&template)
-        .map_err(|_| "missing docs/templates/crate-AGENTS.md".to_string())?
+        .context("missing docs/templates/crate-AGENTS.md")?
         .replace("<name>", name);
-    std::fs::write(crate_dir.join("AGENTS.md"), charter).map_err(|e| e.to_string())?;
+    std::fs::write(crate_dir.join("AGENTS.md"), charter).context("write AGENTS.md")?;
 
     insert_into_index(root, name)
 }
 
 /// Insert `- <name> — crates/<name>/AGENTS.md` under the "Crate index" heading (any level).
-fn insert_into_index(root: &Path, name: &str) -> Result<(), String> {
+fn insert_into_index(root: &Path, name: &str) -> anyhow::Result<()> {
     // Assumes the bullet is not already present (callers guard via `crate_dir.exists()`); this does
     // not dedup, so calling it twice for the same name would append a duplicate bullet.
     let path = root.join("AGENTS.md");
-    let body = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let body = std::fs::read_to_string(&path).context("read root AGENTS.md")?;
     let line = format!("- {name} \u{2014} crates/{name}/AGENTS.md");
     let mut out = String::new();
     let mut inserted = false;
@@ -51,13 +52,15 @@ fn insert_into_index(root: &Path, name: &str) -> Result<(), String> {
         }
     }
     if !inserted {
-        return Err("root AGENTS.md has no `Crate index` heading".into());
+        bail!("root AGENTS.md has no `Crate index` heading");
     }
-    std::fs::write(&path, out).map_err(|e| e.to_string())
+    std::fs::write(&path, out).context("write root AGENTS.md")
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
     use crate::preflight;
     use std::fs;
@@ -110,7 +113,7 @@ mod tests {
         let root = d.path();
         scaffold(root, "demo").unwrap();
         let err = scaffold(root, "demo").unwrap_err();
-        assert!(err.contains("already exists"), "got {err}");
+        assert!(err.to_string().contains("already exists"), "got {err}");
     }
 
     #[test]
@@ -118,6 +121,6 @@ mod tests {
         let d = TempDir::new().unwrap();
         std::fs::write(d.path().join("AGENTS.md"), "# C\n\nno index here\n").unwrap();
         let err = insert_into_index(d.path(), "demo").unwrap_err();
-        assert!(err.contains("Crate index"), "got {err}");
+        assert!(err.to_string().contains("Crate index"), "got {err}");
     }
 }
