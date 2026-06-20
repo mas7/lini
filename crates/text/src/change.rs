@@ -136,13 +136,17 @@ impl ChangeSet {
 
     /// The inverse change: applying `self` to `old` then this inverse restores `old`.
     /// `old` is the document `self` applies to (needed to recover removed text).
-    pub fn invert(&self, old: &ropey::Rope) -> ChangeSet {
-        debug_assert_eq!(
-            old.len_bytes(),
-            self.old_len(),
-            "invert: `old` rope length != change-set old_len"
-        );
-        let src: String = old.chunks().collect();
+    ///
+    /// Returns [`TextError::InvertLengthMismatch`] if `old`'s length doesn't match this change's
+    /// declared old length. Removed runs are sliced directly out of `old` via `byte_slice`
+    /// (review C1/perf A2) — the whole document is never materialized.
+    pub fn invert(&self, old: &ropey::Rope) -> Result<ChangeSet, TextError> {
+        if old.len_bytes() != self.old_len() {
+            return Err(TextError::InvertLengthMismatch {
+                rope: old.len_bytes(),
+                change_old: self.old_len(),
+            });
+        }
         let mut sections = Vec::new();
         let mut pos = 0usize;
         for sec in &self.sections {
@@ -153,12 +157,14 @@ impl ChangeSet {
                 }
                 Section::Insert(t) => sections.push(Section::Remove(t.len())),
                 Section::Remove(n) => {
-                    sections.push(Section::Insert(src[pos..pos + n].to_string()));
+                    // Slice only the removed run, not the whole document.
+                    let run: String = old.byte_slice(pos..pos + n).chunks().collect();
+                    sections.push(Section::Insert(run));
                     pos += n;
                 }
             }
         }
-        ChangeSet { sections }
+        Ok(ChangeSet { sections })
     }
 
     /// Combine `self` (old→mid) then `other` (mid→new) into a single change (old→new).
@@ -358,7 +364,7 @@ mod tests {
             let len = doc.len();
             let c = ChangeSet::replace(len, s.min(len)..(s + l).min(len), &ins).unwrap();
             let r1 = c.apply(&r0);
-            let back: String = c.invert(&r0).apply(&r1).chunks().collect();
+            let back: String = c.invert(&r0).unwrap().apply(&r1).chunks().collect();
             prop_assert_eq!(back, doc);
         }
 
@@ -371,7 +377,7 @@ mod tests {
             let c = ChangeSet::replace(len, s..e, &ins).unwrap();
             let r0 = ropey::Rope::from_str(&doc);
             let r1 = c.apply(&r0);
-            let back: String = c.invert(&r0).apply(&r1).chunks().collect();
+            let back: String = c.invert(&r0).unwrap().apply(&r1).chunks().collect();
             prop_assert_eq!(back, doc);
         }
 
@@ -415,6 +421,19 @@ mod tests {
     #[test]
     fn replace_accepts_valid_range() {
         assert!(ChangeSet::replace(11, 6..11, "there").is_ok());
+    }
+
+    #[test]
+    fn invert_rejects_wrong_old_len() {
+        let c = ChangeSet::replace(5, 0..2, "x").unwrap(); // old_len 5
+        let wrong = ropey::Rope::from_str("abc"); // 3 bytes
+        assert_eq!(
+            c.invert(&wrong),
+            Err(TextError::InvertLengthMismatch {
+                rope: 3,
+                change_old: 5
+            })
+        );
     }
 
     #[test]

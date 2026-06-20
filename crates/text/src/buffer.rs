@@ -175,7 +175,7 @@ impl Buffer {
         };
         self.version += 1;
         if tx.add_to_history {
-            let inverse = tx.changes.invert(&old_rope);
+            let inverse = tx.changes.invert(&old_rope)?;
             self.history.record(
                 tx.changes.clone(),
                 inverse,
