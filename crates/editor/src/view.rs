@@ -13,13 +13,16 @@ use crate::input::{
     MoveLeft, MoveRight, MoveUp, PageDown, PageUp, Redo, SelectDown, SelectLeft, SelectRight,
     SelectUp, Undo, WordLeft, WordRight,
 };
+use crate::syntax_state::EditorSyntax;
 use gpui::{
     div, prelude::*, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Render,
     ScrollWheelEvent, Window,
 };
+use lini_config::Theme;
 #[cfg(feature = "dev-hud")]
 use lini_core::latency::{DurationNanos, LatencyHistogram};
-use lini_text::Transaction;
+use lini_syntax::LanguageId;
+use lini_text::{ChangeSet, Snapshot, Transaction};
 
 /// Ephemeral scroll state: the vertical offset in fractional lines (whole = top row).
 #[derive(Debug, Clone, Copy, Default)]
@@ -39,6 +42,9 @@ pub struct EditorView {
     /// Rows currently visible in the viewport; written by `EditorElement::prepaint` each frame.
     /// Initialized to 1.0 so page-up/down have a safe fallback before the first frame.
     viewport_rows: Rc<Cell<f32>>,
+    /// The per-buffer syntax state: compiled query, highlight map, token cache, and generation
+    /// counter. `None` for plain-text mode (unknown language or failed query compile).
+    syntax: Option<EditorSyntax>,
     /// Frame-time histogram (pure, no clock) fed by the render callback. Used by the dev-hud
     /// overlay (`dev-hud` feature) to display p50/p99 latency. The clock read lives here (shell),
     /// keeping `core::latency` pure per spec D5.
@@ -50,25 +56,121 @@ pub struct EditorView {
 }
 
 impl EditorView {
-    /// Build a view over `document`, minting a focus handle and observing the document so edits
-    /// re-render. `cx.observe(&document, …)` is detached: it lives for the view's lifetime.
-    pub fn new(document: Entity<Document>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Build a plain-text view over `document` (no syntax highlighting). Delegates to
+    /// `with_language(document, None, …)` — behavior-identical to the previous implementation.
+    pub fn new(document: Entity<Document>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_language(
+            document,
+            None,
+            lini_config::default_dark_theme(),
+            window,
+            cx,
+        )
+    }
+
+    /// Build a view over `document` with optional syntax highlighting for `language` under `theme`.
+    /// When `language` is `None` or the query fails to compile, the view falls back to plain text.
+    /// An initial parse is triggered immediately so a freshly-opened file highlights before any edit.
+    pub fn with_language(
+        document: Entity<Document>,
+        language: Option<LanguageId>,
+        theme: Theme,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&document, |_this, _doc, cx| cx.notify())
             .detach();
-        Self {
+        let syntax = language.and_then(|l| match EditorSyntax::new(l, &theme) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("lini: syntax disabled: {e}");
+                None
+            }
+        });
+        let mut this = Self {
             document,
             scroll: ScrollState::default(),
             focus: cx.focus_handle(),
             viewport_rows: Rc::new(Cell::new(1.0)),
+            syntax,
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
             #[cfg(feature = "dev-hud")]
             last_frame_start: None,
+        };
+        // Trigger an initial parse so the file highlights before any keystroke.
+        if this.syntax.is_some() {
+            // on_edit with empty edits just bumps the generation; old_tree is None → full parse.
+            if let Some(s) = this.syntax.as_mut() {
+                s.on_edit(&[]);
+            }
+            let snap = this.document.read(cx).snapshot();
+            this.spawn_reparse(snap, cx);
         }
+        this
+    }
+
+    /// The visible byte range derived from scroll + viewport rows, for re-highlighting.
+    fn current_viewport_bytes(&self, snap: &Snapshot) -> std::ops::Range<usize> {
+        let line_height = crate::element::line_height_px();
+        let rows_in_view = self.viewport_rows.get().max(1.0);
+        let vp = crate::projection::Viewport {
+            scroll_top_lines: self.scroll.top_lines,
+            height: rows_in_view * line_height,
+            line_height,
+            width: 0.0,
+        };
+        let vr = crate::projection::visible_rows(&vp, snap.len_lines());
+        let start = snap.point_to_byte(lini_core::Point {
+            row: vr.start,
+            col: 0,
+        });
+        let end = snap.point_to_byte(lini_core::Point {
+            row: vr.end,
+            col: 0,
+        });
+        start..end.max(start)
+    }
+
+    /// Interpolation already done by the caller via `syntax.on_edit`; this spawns an off-thread
+    /// reparse over `after` and installs it on the main thread IF still current (spec §10).
+    fn spawn_reparse(&mut self, after: Snapshot, cx: &mut Context<Self>) {
+        let Some(syntax) = self.syntax.as_ref() else {
+            return;
+        };
+        let started = syntax.current_generation();
+        let lang = syntax.language();
+        let old_tree = syntax.tree_for_reparse();
+        let gen_handle = syntax.generation_handle();
+        let task = cx.spawn(async move |this, cx| {
+            let snapshot = after;
+            let parsed = cx
+                .background_executor()
+                .spawn(async move {
+                    let tree = lini_syntax::reparse(&snapshot, old_tree.as_ref(), lang, &|| {
+                        gen_handle.load(std::sync::atomic::Ordering::SeqCst) != started
+                    });
+                    (tree, snapshot)
+                })
+                .await;
+            let (tree, snapshot) = parsed;
+            if let Some(tree) = tree {
+                let _ = this.update(cx, |view, cx| {
+                    let viewport = view.current_viewport_bytes(&snapshot);
+                    if let Some(syntax) = view.syntax.as_mut() {
+                        if syntax.install_if_current(tree, started, &snapshot, viewport) {
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        });
+        task.detach();
     }
 
     /// Apply a transaction built from the current document state. Errors are logged; a rejected
-    /// edit leaves the buffer completely untouched (atomic, no panic).
+    /// edit leaves the buffer completely untouched (atomic, no panic). On success, triggers an
+    /// off-thread incremental reparse if syntax is active.
     fn edit_with(
         &mut self,
         build: impl FnOnce(
@@ -77,19 +179,34 @@ impl EditorView {
         ) -> Result<Transaction, lini_text::TextError>,
         cx: &mut Context<Self>,
     ) {
+        // Carry the applied change + snapshots out of the document.update closure.
+        let mut applied: Option<(ChangeSet, Snapshot, Snapshot)> = None;
         self.document.update(cx, |doc, cx| {
+            let before = doc.snapshot();
             let buf = doc.buffer_ref();
             let sel = buf.selection().clone();
             match build(buf, &sel) {
-                Ok(tx) => {
-                    if let Err(e) = doc.apply(tx) {
-                        eprintln!("lini: edit rejected: {e}");
+                Ok(tx) => match doc.apply(tx) {
+                    Ok(change) => {
+                        let after = doc.snapshot();
+                        applied = Some((change, before, after));
                     }
-                }
+                    Err(e) => eprintln!("lini: edit rejected: {e}"),
+                },
                 Err(e) => eprintln!("lini: failed to build transaction: {e}"),
             }
             cx.notify();
         });
+        // Wire in the syntax path outside document.update (needs &mut Context<Self>).
+        if let Some((change, before, after)) = applied {
+            if self.syntax.is_some() {
+                let edits = lini_syntax::input_edit_from_change(&change, &before, &after);
+                if let Some(s) = self.syntax.as_mut() {
+                    s.on_edit(&edits);
+                }
+                self.spawn_reparse(after, cx);
+            }
+        }
         self.ensure_caret_visible(cx);
     }
 
@@ -740,5 +857,40 @@ mod tests {
             "must clamp at max_scroll, got {clamped}"
         );
         assert!(clamped >= 0.0, "must not go negative, got {clamped}");
+    }
+
+    #[gpui::test]
+    fn editing_triggers_reparse_and_updates_token_cache(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("fn main() {}"));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked(); // initial parse lands
+                                // The freshly-opened file is highlighted before any edit.
+        let highlighted_on_open = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| !s.runs(0).is_empty())
+                .unwrap_or(false)
+        });
+        assert!(highlighted_on_open, "file should highlight on open");
+        // Type inside the body; the edit path spawns a reparse.
+        vcx.simulate_keystrokes("a");
+        vcx.run_until_parked();
+        let has_runs = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| !s.runs(0).is_empty())
+                .unwrap_or(false)
+        });
+        assert!(has_runs, "an edit should keep a non-empty token cache");
     }
 }

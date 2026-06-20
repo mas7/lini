@@ -10,6 +10,9 @@ workspace = true
 [dependencies]
 lini-core = { path = "../core" }
 lini-text = { path = "../text" }
+lini-syntax = { path = "../syntax" }
+lini-config = { path = "../config" }
+tree-sitter = { workspace = true }
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
 

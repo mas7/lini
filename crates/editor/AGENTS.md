@@ -42,11 +42,15 @@ Currently used:
 - `lini-core` (L0 — `Point`, latency value types)
 - `lini-text` (L1 — `Buffer`, `Snapshot`, `Transaction`, `ChangeSet`, `Selection`, `motion`,
   `TextSlice`, `TextError`)
+- `lini-syntax` (L2 — `Syntax`, `reparse`, `highlight`, `HighlightMap`, `TokenCache`, `TokenRun`,
+  `LanguageId`, `SyntaxError`, `input_edit_from_change`; the editor renders themed, syntax-highlighted
+  text — D6)
+- `lini-config` (L1 — `Theme`, `default_dark_theme`; the editor renders themed, syntax-highlighted
+  text — D6)
 - `gpui`, `gpui_platform` (the GPU framework; pinned at the workspace rev)
 - dev: `proptest`, `criterion`
 
 Permitted but not yet added:
-- `lini-syntax` (L2 — arrives Phase 3)
 - `lini-commands` (L3 — arrives Phase 5)
 
 ## Invariants

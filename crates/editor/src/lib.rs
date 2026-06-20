@@ -8,6 +8,9 @@ pub mod projection;
 mod document;
 pub use document::Document;
 
+mod syntax_state;
+pub use syntax_state::EditorSyntax;
+
 // `EditorElement` is the custom GPUI `Element`; constructed by `EditorView::render`.
 mod element;
 #[cfg(any(test, feature = "perf-probe"))]
