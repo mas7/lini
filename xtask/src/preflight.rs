@@ -40,12 +40,17 @@ pub fn check(root: &Path) -> Vec<Violation> {
     let mut v = Vec::new();
     check_crate_charters(root, &mut v);
     check_root_index(root, &mut v);
+    check_layering(root, &mut v);
     v.sort();
     v
 }
 
 fn workspace_root() -> PathBuf {
     // xtask lives at <root>/xtask, so the workspace root is its parent.
+    #[allow(
+        clippy::expect_used,
+        reason = "xtask always lives under the workspace root"
+    )]
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask must live under the workspace root")
@@ -63,7 +68,15 @@ fn check_crate_charters(root: &Path, out: &mut Vec<Violation>) {
             continue; // not a crate
         }
         // read_dir entries always have a final path component.
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        #[allow(
+            clippy::expect_used,
+            reason = "read_dir entries always have a final path component"
+        )]
+        let name = path
+            .file_name()
+            .expect("read_dir entries always have a final component")
+            .to_string_lossy()
+            .to_string();
         let charter = path.join("AGENTS.md");
         let Ok(body) = std::fs::read_to_string(&charter) else {
             out.push(Violation(format!(
@@ -71,8 +84,14 @@ fn check_crate_charters(root: &Path, out: &mut Vec<Violation>) {
             )));
             continue;
         };
+        if body.contains("Copy this file to") {
+            out.push(Violation(format!(
+                "crate `{name}` charter is still the unfilled template (remove the 'Copy this file to' banner)"
+            )));
+        }
+        let titles = charter_titles(&body);
         for section in REQUIRED_CHARTER_SECTIONS {
-            if !body.contains(&format!("## {section}")) {
+            if !titles.contains(*section) {
                 out.push(Violation(format!(
                     "crate `{name}` charter is missing required section: ## {section}"
                 )));
@@ -104,6 +123,7 @@ fn check_root_index(root: &Path, out: &mut Vec<Violation>) {
 
 /// Index lists a crate ⇒ its charter must exist; a crate on disk ⇒ it must be in the index.
 fn reconcile_crates(root: &Path, listed: &[String], out: &mut Vec<Violation>) {
+    report_duplicates("crate", listed, out);
     for c in listed {
         if !root.join("crates").join(c).join("AGENTS.md").is_file() {
             out.push(Violation(format!(
@@ -128,6 +148,7 @@ fn reconcile_crates(root: &Path, listed: &[String], out: &mut Vec<Violation>) {
 
 /// Index lists a playbook ⇒ the file must exist; a *.md on disk ⇒ it must be in the index.
 fn reconcile_playbooks(root: &Path, listed: &[String], out: &mut Vec<Violation>) {
+    report_duplicates("playbook", listed, out);
     for p in listed {
         if !root
             .join("docs/workflows")
@@ -139,17 +160,31 @@ fn reconcile_playbooks(root: &Path, listed: &[String], out: &mut Vec<Violation>)
             )));
         }
     }
+    const PLAYBOOK_ALLOWLIST: &[&str] = &["README", "readme"];
     if let Ok(entries) = std::fs::read_dir(root.join("docs/workflows")) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("md") {
-                // a `*.md` path always has a file stem.
-                let stem = p.file_stem().unwrap().to_string_lossy().to_string();
-                if !listed.contains(&stem) {
-                    out.push(Violation(format!(
-                        "playbook `{stem}` exists but is absent from the root index"
-                    )));
-                }
+            let is_md = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("md"))
+                .unwrap_or(false);
+            if !is_md {
+                continue;
+            }
+            #[allow(clippy::expect_used, reason = "*.md paths always have a file stem")]
+            let stem = p
+                .file_stem()
+                .expect("md path has stem")
+                .to_string_lossy()
+                .to_string();
+            if PLAYBOOK_ALLOWLIST.contains(&stem.as_str()) {
+                continue;
+            }
+            if !listed.contains(&stem) {
+                out.push(Violation(format!(
+                    "playbook `{stem}` exists but is absent from the root index"
+                )));
             }
         }
     }
@@ -161,6 +196,7 @@ fn reconcile_playbooks(root: &Path, listed: &[String], out: &mut Vec<Violation>)
 /// flags a missing section loudly instead of silently treating it as "zero entries".
 /// Each bullet's name is its first token, split on whitespace or em-dash (`- foo — desc` → `foo`).
 fn index_entries(body: &str, title: &str) -> Option<Vec<String>> {
+    let body = strip_fences(body);
     let mut entries = Vec::new();
     let mut in_section = false;
     let mut found = false;
@@ -196,8 +232,157 @@ fn heading_title(line: &str) -> Option<&str> {
     line[hashes..].strip_prefix(' ').map(str::trim)
 }
 
+/// Returns the markdown body with fenced code regions blanked out, so heading/bullet parsing
+/// never sees content inside ``` or ~~~ fences.
+/// An unterminated fence blanks the rest of the document (fail-closed: a missing index/section
+/// then surfaces a loud violation rather than silently passing).
+fn strip_fences(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut in_fence = false;
+    for line in body.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            out.push('\n');
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The layer index of each workspace crate (L0 lowest). Internal deps must point to a strictly
+/// lower layer; sideways and upward internal edges are forbidden.
+const LAYERS: &[(&str, u8)] = &[
+    ("core", 0),
+    ("text", 1),
+    ("fs", 1),
+    ("config", 1),
+    ("syntax", 2),
+    ("search", 2),
+    ("commands", 2),
+    ("extension", 3),
+    ("editor", 4),
+    ("workbench", 5),
+];
+
+fn layer_of(crate_name: &str) -> Option<u8> {
+    LAYERS
+        .iter()
+        .find(|(n, _)| *n == crate_name)
+        .map(|(_, l)| *l)
+}
+
+/// Assert each crate's internal (`lini-*`) dependencies point to a strictly lower layer, and that
+/// each is named in the crate's charter "Allowed dependencies" section (doc<->Cargo drift).
+fn check_layering(root: &Path, out: &mut Vec<Violation>) {
+    let Ok(entries) = std::fs::read_dir(root.join("crates")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) else {
+            continue; // not a crate
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(manifest) = text.parse::<toml::Table>() else {
+            out.push(Violation(format!(
+                "crate `{name}` Cargo.toml is not valid TOML"
+            )));
+            continue;
+        };
+        // Collect internal (`lini-*`) deps across normal, dev, and build dependency tables.
+        let mut internal_deps: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(t) = manifest.get(table_name).and_then(|d| d.as_table()) {
+                for k in t.keys() {
+                    if let Some(internal) = k.strip_prefix("lini-") {
+                        internal_deps.insert(internal.to_string());
+                    }
+                }
+            }
+        }
+        if internal_deps.is_empty() {
+            // No internal deps in any table — the layering law has no edge to check here.
+            // NOTE (deliberate limitation): a crate absent from LAYERS but with no internal deps
+            // is NOT flagged for missing layer membership. This is benign — such a crate
+            // participates in no layering edge, and the moment any crate depends on it the
+            // `unknown internal crate` arm fires. Pinned by tests below.
+            continue;
+        }
+        // This crate has internal deps: it must have a layer entry.
+        let Some(from_layer) = layer_of(&name) else {
+            out.push(Violation(format!(
+                "crate `{name}` has no declared layer (add it to LAYERS)"
+            )));
+            continue;
+        };
+        let charter = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap_or_default();
+        for internal in &internal_deps {
+            let internal = internal.as_str();
+            match layer_of(internal) {
+                Some(to_layer) if to_layer < from_layer => {}
+                Some(_) => out.push(Violation(format!(
+                    "layering violation: crate `{name}` (L{from_layer}) depends on `{internal}` (not a strictly lower layer)"
+                ))),
+                None => out.push(Violation(format!(
+                    "crate `{name}` depends on unknown internal crate `{internal}`"
+                ))),
+            }
+            // Drift check. NOTE: the bare-name `contains(internal)` fallback is loose (a charter
+            // mentioning the name in prose satisfies it). This can only MASK drift, never raise a
+            // false alarm, so it is soundness-preserving; tighten once charters consistently use
+            // the `lini-` prefix.
+            if !charter.contains(&format!("lini-{internal}")) && !charter.contains(internal) {
+                out.push(Violation(format!(
+                    "crate `{name}` depends on `{internal}` but its charter 'Allowed dependencies' does not mention it"
+                )));
+            }
+        }
+    }
+}
+
+/// Test/helper entry point: run only the layering check.
+#[cfg(test)]
+pub(crate) fn check_layering_only(root: &Path) -> Vec<Violation> {
+    let mut v = Vec::new();
+    check_layering(root, &mut v);
+    v
+}
+
+/// The set of real ATX heading titles in a (fence-stripped) charter body.
+fn charter_titles(body: &str) -> std::collections::BTreeSet<String> {
+    let stripped = strip_fences(body);
+    stripped
+        .lines()
+        .filter_map(|l| heading_title(l.trim_start()).map(str::to_string))
+        .collect()
+}
+
+/// Report any value that appears more than once in `listed`.
+fn report_duplicates(kind: &str, listed: &[String], out: &mut Vec<Violation>) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut dup = std::collections::BTreeSet::new();
+    for x in listed {
+        if !seen.insert(x) {
+            dup.insert(x.clone());
+        }
+    }
+    for x in dup {
+        out.push(Violation(format!(
+            "root index lists {kind} `{x}` more than once (duplicate)"
+        )));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
     use std::fs;
     use tempfile::TempDir;
@@ -317,6 +502,218 @@ mod tests {
         assert!(
             vs.iter().any(|v| v.0.contains("Workflow playbooks")),
             "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn substring_heading_does_not_satisfy_section() {
+        let mut body = String::from("## Purposefully wrong\n\nx\n");
+        for s in [
+            "Public API contract",
+            "Allowed dependencies",
+            "Invariants",
+            "Patterns",
+            "Anti-patterns",
+            "How to extend",
+            "Tests",
+        ] {
+            body.push_str(&format!("## {s}\n\nx\n"));
+        }
+        let d = fixture(&[("foo", Some(&body))], &["foo"], &[]);
+        let vs = check(d.path());
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("foo") && v.0.contains("Purpose")),
+            "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn unfilled_template_charter_is_rejected() {
+        let mut body = String::from("# `lini-foo` — Charter\n\n> Copy this file to `crates/<name>/AGENTS.md` and fill every section.\n\n");
+        for s in REQUIRED_CHARTER_SECTIONS {
+            body.push_str(&format!("## {s}\n\n\n"));
+        }
+        let d = fixture(&[("foo", Some(&body))], &["foo"], &[]);
+        let vs = check(d.path());
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("foo") && v.0.contains("template")),
+            "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn fenced_index_heading_is_ignored() {
+        let d = TempDir::new().unwrap();
+        std::fs::write(
+            d.path().join("AGENTS.md"),
+            "# C\n\n```\n## Crate index\n- ghost — crates/ghost/AGENTS.md\n```\n\n## Index\n\n### Crate index\n\n### Workflow playbooks\n",
+        ).unwrap();
+        let vs = check(d.path());
+        assert!(
+            !vs.iter().any(|v| v.0.contains("ghost")),
+            "fenced heading leaked: {vs:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_index_entry_is_flagged() {
+        let d = TempDir::new().unwrap();
+        std::fs::write(
+            d.path().join("AGENTS.md"),
+            "# C\n\n## Index\n\n### Crate index\n\n### Workflow playbooks\n- add-a-crate — docs/workflows/add-a-crate.md\n- add-a-crate — docs/workflows/add-a-crate.md\n",
+        ).unwrap();
+        std::fs::create_dir_all(d.path().join("docs/workflows")).unwrap();
+        std::fs::write(d.path().join("docs/workflows/add-a-crate.md"), "x").unwrap();
+        let vs = check(d.path());
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("duplicate") && v.0.contains("add-a-crate")),
+            "got {vs:?}"
+        );
+    }
+
+    fn crate_with_dep(root: &std::path::Path, name: &str, deps: &[&str]) {
+        let cdir = root.join("crates").join(name);
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        let mut cargo =
+            format!("[package]\nname = \"lini-{name}\"\nversion=\"0.0.0\"\n\n[dependencies]\n");
+        for d in deps {
+            cargo.push_str(&format!("lini-{d} = {{ path = \"../{d}\" }}\n"));
+        }
+        std::fs::write(cdir.join("Cargo.toml"), cargo).unwrap();
+        // Charter with all required sections; the deps ARE named under "Allowed dependencies"
+        // so the doc<->Cargo drift check is satisfied and only LAYERING is under test.
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\n"));
+            if *s == "Allowed dependencies" {
+                for d in deps {
+                    charter.push_str(&format!("- lini-{d}\n"));
+                }
+                charter.push('\n');
+            } else {
+                charter.push_str("body\n\n");
+            }
+        }
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+    }
+
+    #[test]
+    fn forbidden_sideways_layer_edge_is_flagged() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "config", &["text"]); // L1 -> L1 is forbidden
+        crate_with_dep(root, "text", &["core"]); // L1 -> L0 is allowed
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("config") && v.0.contains("text")),
+            "got {vs:?}"
+        );
+        assert!(
+            !vs.iter()
+                .any(|v| v.0.contains("text") && v.0.contains("core")),
+            "legal edge flagged: {vs:?}"
+        );
+    }
+
+    #[test]
+    fn dep_missing_from_charter_is_flagged() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        // text depends on core in Cargo.toml but its charter omits it:
+        let cdir = root.join("crates/text");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(cdir.join("Cargo.toml"), "[package]\nname=\"lini-text\"\nversion=\"0.0.0\"\n\n[dependencies]\nlini-core = { path = \"../core\" }\n").unwrap();
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\nbody\n\n"));
+        } // no mention of core
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("text") && v.0.contains("charter")),
+            "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn dev_dependency_upward_edge_is_flagged() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "text", &[]); // L1
+                                           // core (L0) DEV-depends on text (L1): an upward edge, even in dev-deps, is forbidden.
+        let cdir = root.join("crates/core");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(
+            cdir.join("Cargo.toml"),
+            "[package]\nname=\"lini-core\"\nversion=\"0.0.0\"\n\n[dev-dependencies]\nlini-text = { path = \"../text\" }\n",
+        ).unwrap();
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\n"));
+            if *s == "Allowed dependencies" {
+                charter.push_str("- lini-text\n\n");
+            } else {
+                charter.push_str("body\n\n");
+            }
+        }
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter().any(|v| v.0.contains("core")
+                && v.0.contains("text")
+                && v.0.contains("strictly lower")),
+            "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn unregistered_crate_with_internal_dep_is_flagged() {
+        let d = TempDir::new().unwrap();
+        crate_with_dep(d.path(), "core", &[]);
+        crate_with_dep(d.path(), "mystery", &["core"]); // not in LAYERS, has an internal dep
+        let vs = check_layering_only(d.path());
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("mystery") && v.0.contains("no declared layer")),
+            "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn leaf_crate_absent_from_layers_without_internal_deps_is_not_flagged() {
+        let d = TempDir::new().unwrap();
+        crate_with_dep(d.path(), "mystery", &[]); // not in LAYERS, no internal deps -> deferral
+        let vs = check_layering_only(d.path());
+        assert!(!vs.iter().any(|v| v.0.contains("mystery")), "got {vs:?}");
+    }
+
+    #[test]
+    fn uppercase_md_orphan_is_flagged_and_readme_is_ignored() {
+        let d = TempDir::new().unwrap();
+        std::fs::write(
+            d.path().join("AGENTS.md"),
+            "# C\n\n## Index\n\n### Crate index\n\n### Workflow playbooks\n",
+        )
+        .unwrap();
+        let w = d.path().join("docs/workflows");
+        std::fs::create_dir_all(&w).unwrap();
+        std::fs::write(w.join("ghost.MD"), "x").unwrap();
+        std::fs::write(w.join("README.md"), "x").unwrap();
+        let vs = check(d.path());
+        assert!(
+            vs.iter().any(|v| v.0.contains("ghost")),
+            "uppercase orphan missed: {vs:?}"
+        );
+        assert!(
+            !vs.iter().any(|v| v.0.contains("README")),
+            "README falsely flagged: {vs:?}"
         );
     }
 }

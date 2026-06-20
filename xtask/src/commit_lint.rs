@@ -62,6 +62,8 @@ pub fn run(range: &str) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     #[test]
@@ -91,5 +93,32 @@ mod tests {
         ] {
             assert!(!is_conventional(s), "should reject: {s}");
         }
+    }
+
+    #[test]
+    fn types_match_constitution() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let agents = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
+        let line = agents
+            .lines()
+            .find(|l| l.trim_start().starts_with("Types:"))
+            .expect("AGENTS.md has a `Types:` line");
+        // Extract the backtick-quoted tokens (odd split indices).
+        let mut documented: Vec<String> = line
+            .split('`')
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 1)
+            .map(|(_, t)| t.to_string())
+            .collect();
+        documented.sort();
+        let mut declared: Vec<String> = TYPES.iter().map(|s| s.to_string()).collect();
+        declared.sort();
+        assert_eq!(
+            documented, declared,
+            "AGENTS.md `Types:` list must equal commit_lint::TYPES"
+        );
     }
 }

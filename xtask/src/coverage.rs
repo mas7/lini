@@ -1,0 +1,36 @@
+//! `cargo xtask coverage`: run cargo-llvm-cov over the pure crates, failing under 90% line coverage.
+//! Pure crates that do not exist yet are skipped, so this passes vacuously until Phase 1.
+
+use std::process::{Command, ExitCode};
+
+/// Library crates the coverage gate applies to (must stay GPU-free / headless).
+const PURE_CRATES: &[&str] = &["core", "text", "syntax", "search", "config", "commands"];
+
+/// Run the coverage gate. Returns SUCCESS if all present pure crates meet 90% (or none exist yet).
+pub fn run(root: &std::path::Path) -> ExitCode {
+    let present: Vec<&str> = PURE_CRATES
+        .iter()
+        .copied()
+        .filter(|c| root.join("crates").join(c).join("Cargo.toml").is_file())
+        .collect();
+    if present.is_empty() {
+        println!("coverage: no pure crates yet — skipping (gate activates in Phase 1)");
+        return ExitCode::SUCCESS;
+    }
+    let mut args: Vec<String> = vec!["llvm-cov".into(), "--fail-under-lines".into(), "90".into()];
+    for c in &present {
+        args.push("-p".into());
+        args.push(format!("lini-{c}"));
+    }
+    match Command::new("cargo").args(&args).status() {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        Ok(_) => {
+            eprintln!("coverage: below 90% on pure crates");
+            ExitCode::FAILURE
+        }
+        Err(_) => {
+            eprintln!("coverage: cargo-llvm-cov not installed (`cargo install cargo-llvm-cov`)");
+            ExitCode::FAILURE
+        }
+    }
+}

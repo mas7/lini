@@ -335,6 +335,10 @@ produces on-pattern work or **halts**.
   crates), `cargo public-api` drift, `xtask preflight`, `docs-reviewed:` stale-doc gate, perf-budget
   bench, mdBook build, conventional-commits check.
 
+*(Phase 0.5 subset now enforced: the layering dependency-graph guard, no-`unwrap`/`expect` and
+`missing_docs` workspace lints, `commit-lint`, and the ≥90% coverage gate (vacuous until Phase 1
+crates land). Dependency public-API drift and the `docs-reviewed:` trailer remain Phase 1+.)*
+
 ### 8.4 Documentation update policy & create-first rule
 
 **Governance docs are a precondition and a co-deliverable, never an afterthought.**
@@ -358,6 +362,10 @@ produces on-pattern work or **halts**.
   update is always a conscious choice. Each playbook's closing checklist makes "update the relevant
   `.md`" a literal step. Optional `PostToolUse` hook queues an `AGENTS.md` review reminder after a
   crate's source is edited.
+
+  *(Phase 0.5 note: `preflight` dep-drift and the `docs-reviewed:` stale-doc gate remain Phase 1+;
+  the layering dependency-graph guard, workspace lints, `commit-lint`, and coverage gate land in
+  Phase 0.5.)*
 - **D) The cascade (parent ⟵ child).** Changes propagate upward: a crate change affecting the DAG or
   a global rule updates the root `AGENTS.md` index/DAG; a WIT change updates the contract doc +
   version. Preflight's index check guarantees the root index lists exactly the crates and playbooks
@@ -403,6 +411,11 @@ automating create-first), `xtask new-language`/`new-theme` (from playbooks), `xt
 `fmt --check` · `clippy -D warnings` · `cargo test` · coverage ≥90% (pure crates) · `cargo
 public-api` drift · `xtask preflight` · `docs-reviewed:` stale-doc gate · perf-budget bench ·
 mdBook build · conventional-commits check.
+
+*(Phase 0.5 subset active: `fmt --check`, `clippy -D warnings` (incl. no-`unwrap`/`expect`,
+`missing_docs`), `cargo test`, `xtask preflight` (with layering guard), coverage gate (vacuous),
+`commit-lint`, and mdBook build. `cargo public-api` drift, `docs-reviewed:` gate, and perf-budget
+bench remain Phase 1+.)*
 
 ## 10. Build phases / roadmap
 

@@ -22,7 +22,7 @@ Dependencies flow strictly downward; an upward import must not compile.
 L0 core
 L1 text · fs · config            -> core
 L2 syntax -> core,text   search -> core,fs   commands -> core,config
-L3 extension                     -> core, config, commands
+L3 extension                     -> core, config, commands (+ narrow service traits)
 L4 editor                        -> core, text, syntax, commands, gpui
 L5 workbench                     -> core, all services, editor, extension, gpui
 L6 lini (bin)                    -> workbench, editor, services
@@ -52,8 +52,8 @@ Only `editor`, `workbench`, and the binary may depend on GPUI. `text`, `syntax`,
 
 ## Commits
 
-Conventional Commits, scope = crate name (e.g. `feat(text): add ChangeSet inversion`). Types:
-`feat`, `fix`, `docs`, `refactor`, `test`, `perf`, `chore`, `ci`.
+Conventional Commits, scope = crate name (e.g. `feat(text): add ChangeSet inversion`).
+Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `perf`, `ci`, `build`, `revert`.
 
 ## Documentation update policy (create-first + docs-follow-code)
 
@@ -63,7 +63,10 @@ Conventional Commits, scope = crate name (e.g. `feat(text): add ChangeSet invers
 - **Docs follow code in the same change:** a child change that alters what a doc describes updates
   that doc in the same commit (public API → charter "Public API contract"; deps → "Allowed
   dependencies"; new invariant/pattern → the matching section; cross-cutting law → this file).
-- Enforced by `cargo xtask preflight` and CI (see `docs/workflows/` and `.github/workflows/ci.yml`).
+- Enforced now by `cargo xtask preflight` (charter existence + required sections + the layering
+  dependency-graph guard + index reconciliation), the workspace lints (no-`unwrap`/`expect`,
+  `missing_docs`), `commit-lint`, and the `>=90%` coverage gate (vacuous until Phase 1 crates land).
+  Dependency public-API drift and the `docs-reviewed:` trailer remain deferred to Phase 1+.
 
 ## Index
 

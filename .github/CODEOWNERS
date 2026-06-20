@@ -1,0 +1,6 @@
+# Governance-critical paths require maintainer review.
+/AGENTS.md                  @mas7
+/.claude/hooks/             @mas7
+/.github/workflows/         @mas7
+/docs/superpowers/specs/    @mas7
+/xtask/                     @mas7

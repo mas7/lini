@@ -19,7 +19,7 @@ STOP and surface it. Consistency outranks progress.
 
 ## Commands
 
-- `cargo xtask check` — fmt + clippy + test + governance preflight (mirrors CI).
+- `cargo xtask check` — the fast local pre-push check (fmt + clippy + test + preflight); CI additionally runs build, commit-lint, coverage, and book.
 - `cargo xtask preflight` — governance checks only.
 - `cargo xtask new-crate <name>` — scaffold a crate charter-first.
 - `cargo xtask book` — build the architecture book.
