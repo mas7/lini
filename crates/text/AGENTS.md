@@ -7,9 +7,11 @@ selection, undo history, the single unit-conversion site, and grapheme/line moti
 
 ## Public API contract
 
-`Buffer`, `Snapshot`, `ChangeSet`/`Section`, `Transaction`/`Origin`, `Anchor`, `SelectionRange`/
-`Selection`, `History`, `TextError`, the byte/char/utf16/Point conversions, and the grapheme/line
-motion primitives. Internals (rope wrapping, section encoding) stay private.
+`Buffer` (with `apply`, `undo`/`redo`, `snapshot`, the byte/char/utf16/`Point` conversions, and the
+grapheme/line motion primitives), `Snapshot`, `ChangeSet`/`Section`, `Transaction`/`Origin`,
+`Selection`/`SelectionRange`, and `TextError`. Undo/redo `History` is internal (driven via `Buffer`);
+anchoring is offset-based, remapped through `ChangeSet` (no separate `Anchor` type yet). Internals
+(rope wrapping, section encoding) stay private.
 
 ## Allowed dependencies
 

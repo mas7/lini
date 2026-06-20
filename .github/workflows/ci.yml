@@ -33,10 +33,10 @@ jobs:
         run: cargo test --workspace
       - name: Governance preflight
         run: cargo xtask preflight
-      # Vacuous (skips) until Phase 1 adds pure crates; the `cargo install cargo-llvm-cov` step
-      # is added then so we don't compile the tool for a no-op in Phase 0.5.
       - name: Coverage
-        run: cargo xtask coverage
+        run: |
+          cargo install cargo-llvm-cov --locked
+          cargo xtask coverage
       - name: Commit lint
         if: github.event_name == 'pull_request'
         env:
