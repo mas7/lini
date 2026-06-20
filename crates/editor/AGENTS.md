@@ -148,8 +148,13 @@ Deltas / gotchas the implementer must honor:
    ```
 2. `install_if_current(tree, gen, cx)` discards the result if a newer generation has been started
    (supersession check); otherwise writes the tree into `EditorSyntax` and calls `cx.notify()`.
-3. `degrade()` clears the tree and token cache — called on undo/redo or when `should_highlight`
-   returns `false` (file too large or pathological line).
+3. `invalidate()` (clear the tree + bump the generation, so the next parse is a full reparse) runs on
+   undo/redo, which produce no `ChangeSet` to interpolate the old tree with. `degrade()` (clear the
+   tree AND the token cache → renders plain) runs only when `should_highlight` returns `false` (file
+   too large or a pathological line), at the spawn chokepoint.
+4. Scrolling re-highlights the newly-visible region from the EXISTING tree (`rehighlight` at the
+   `apply_scroll_delta` chokepoint — O(visible), no background parse), so scrolling keeps colors
+   instead of falling back to plain until the next edit.
 
 **Multi-run prepaint shaping:** `prepaint` shapes each visible row by producing one `gpui::TextRun`
 per `TokenRun` (styled with `theme.style(run.style).color`). The INT-1 fast path: a row whose

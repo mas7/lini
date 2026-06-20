@@ -284,6 +284,16 @@ impl EditorView {
             line_count,
             rows_in_view,
         );
+        // Re-highlight the newly-visible region from the EXISTING tree (O(visible), no background
+        // parse) so scrolling keeps syntax colors instead of falling back to plain until the next
+        // edit. No-ops when there is no tree yet (initial parse in flight) or in degraded mode.
+        if self.syntax.is_some() {
+            let snap = self.document.read(cx).snapshot();
+            let viewport = self.current_viewport_bytes(&snap);
+            if let Some(s) = self.syntax.as_mut() {
+                s.rehighlight(&snap, viewport);
+            }
+        }
         cx.notify();
     }
 
@@ -1022,6 +1032,56 @@ mod tests {
         assert_eq!(
             total as usize, reverted_len,
             "undo must re-highlight to the reverted text length"
+        );
+    }
+
+    #[gpui::test]
+    fn scrolling_rehighlights_the_newly_visible_region(cx: &mut gpui::TestAppContext) {
+        // The initial parse highlights the top viewport; scrolling down must re-highlight the newly
+        // visible region from the EXISTING tree (no edit / no reparse), not fall back to plain. The
+        // document is far longer than any headless viewport so the scroll unambiguously moves.
+        let src: String = (0..500)
+            .map(|i| format!("fn f{i}() {{ let x = {i}; }}\n"))
+            .collect();
+        let doc = cx.new(|_cx| Document::from_str(&src));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked(); // initial parse covers the top of the document
+                                // Row 200 is far below the install-time viewport, so it is NOT yet highlighted.
+        let before_empty = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| s.runs(200).is_empty())
+                .unwrap_or(true)
+        });
+        assert!(
+            before_empty,
+            "row 200 should be unhighlighted before scrolling to it"
+        );
+        // Scroll down so row 200 enters the viewport; this must re-highlight it.
+        view.update(vcx, |v, cx| v.apply_scroll_delta(200.0, 500, cx));
+        vcx.run_until_parked();
+        let styled = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| {
+                    s.runs(200)
+                        .iter()
+                        .any(|r| r.style != lini_core::StyleId::DEFAULT)
+                })
+                .unwrap_or(false)
+        });
+        assert!(
+            styled,
+            "scrolling must re-highlight the newly-visible region"
         );
     }
 }

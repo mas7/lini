@@ -13,9 +13,9 @@ NO scheduling (the editor spawns the reparse), NO gpui, NO theme/color knowledge
 
 ## Public API contract
 
-- `LanguageId` — an enum of the 11 bundled languages: `Rust, TypeScript, Tsx, JavaScript, Python,
-  Go, C, Json, Markdown, Php, Html, Css`; and `language_for_path(path: &Path) -> Option<LanguageId>`
-  (extension → language).
+- `LanguageId` — an enum of the 12 grammar variants from 11 bundled crates (TypeScript and TSX share
+  `tree-sitter-typescript`): `Rust, TypeScript, Tsx, JavaScript, Python, Go, C, Json, Markdown, Php,
+  Html, Css`; and `language_for_path(path: &Path) -> Option<LanguageId>` (extension → language).
 - `grammar(LanguageId) -> (tree_sitter::Language, &'static str)` — the language + its highlights
   query source (the const-naming adapter).
 - `Syntax { tree, language, parsed_version }` (the per-buffer state) with `new()`, `tree()`,
