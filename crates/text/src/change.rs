@@ -84,6 +84,9 @@ impl ChangeSet {
     /// Remap a byte position from the old document to the new one. A position strictly inside a
     /// removed run collapses to the deletion point; at an insertion boundary, `bias` decides
     /// whether it lands before (`Left`) or after (`Right`) the inserted text.
+    /// Assumes well-formed sections (at most one `Insert` per old offset, and an `Insert` precedes
+    /// a co-located `Remove`), as produced by `replace`/`compose`; hand-built change-sets that
+    /// violate this can yield surprising bias results.
     pub fn map_pos(&self, pos: usize, bias: Bias) -> usize {
         let mut old = 0usize;
         let mut new = 0usize;
@@ -119,6 +122,11 @@ impl ChangeSet {
     /// The inverse change: applying `self` to `old` then this inverse restores `old`.
     /// `old` is the document `self` applies to (needed to recover removed text).
     pub fn invert(&self, old: &ropey::Rope) -> ChangeSet {
+        debug_assert_eq!(
+            old.len_bytes(),
+            self.old_len(),
+            "invert: `old` rope length != change-set old_len"
+        );
         let src: String = old.chunks().collect();
         let mut sections = Vec::new();
         let mut pos = 0usize;
@@ -140,6 +148,11 @@ impl ChangeSet {
 
     /// Combine `self` (old→mid) then `other` (mid→new) into a single change (old→new).
     pub fn compose(self, other: ChangeSet) -> ChangeSet {
+        debug_assert_eq!(
+            self.new_len(),
+            other.old_len(),
+            "compose: mismatched change-sets (self.new_len != other.old_len)"
+        );
         let a = self.sections;
         let mut out: Vec<Section> = Vec::new();
         let mut ai = 0usize;
@@ -251,6 +264,15 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// Snap a byte offset down to the nearest char boundary within `doc`.
+    fn snap(doc: &str, b: usize) -> usize {
+        let mut b = b.min(doc.len());
+        while !doc.is_char_boundary(b) {
+            b -= 1;
+        }
+        b
+    }
+
     #[test]
     fn apply_insert_delete_replace() {
         let r = Rope::from_str("hello world");
@@ -315,6 +337,32 @@ mod tests {
             let r1 = c.apply(&r0);
             let back: String = c.invert(&r0).apply(&r1).chunks().collect();
             prop_assert_eq!(back, doc);
+        }
+
+        #[test]
+        fn multibyte_invert_round_trips(doc in "[a-zé€😀]{0,30}", a in 0usize..160, b in 0usize..160, ins in "[a-zé€]{0,5}") {
+            let len = doc.len();
+            let mut s = snap(&doc, a.min(b));
+            let mut e = snap(&doc, a.max(b));
+            if s > e { std::mem::swap(&mut s, &mut e); }
+            let c = ChangeSet::replace(len, s..e, &ins);
+            let r0 = ropey::Rope::from_str(&doc);
+            let r1 = c.apply(&r0);
+            let back: String = c.invert(&r0).apply(&r1).chunks().collect();
+            prop_assert_eq!(back, doc);
+        }
+
+        #[test]
+        fn map_pos_keep_region_preserves_byte(doc in "[a-z]{1,40}", a in 0usize..40, b in 0usize..40, ins in "[a-z]{0,6}") {
+            let len = doc.len();
+            let (s, e) = (a.min(b).min(len), a.max(b).min(len));
+            let c = ChangeSet::replace(len, s..e, &ins);
+            let r1: String = c.apply(&ropey::Rope::from_str(&doc)).chunks().collect();
+            // Positions strictly inside the leading Keep region must map to the same byte in the new doc.
+            for p in 0..s {
+                let mp = c.map_pos(p, lini_core::Bias::Right);
+                prop_assert_eq!(r1.as_bytes()[mp], doc.as_bytes()[p], "byte mismatch at p={}", p);
+            }
         }
     }
 }
