@@ -1,6 +1,7 @@
 //! CodeMirror 6-style change sets: a sequence of sections describing a document edit, with
 //! position mapping, composition, and inversion.
 
+use crate::TextError;
 use lini_core::Bias;
 use ropey::Rope;
 
@@ -23,7 +24,21 @@ pub struct ChangeSet {
 
 impl ChangeSet {
     /// Build a change that replaces `old[range]` with `text` over a document of `old_len` bytes.
-    pub fn replace(old_len: usize, range: std::ops::Range<usize>, text: &str) -> Self {
+    ///
+    /// Validates `range.start <= range.end <= old_len`; char-boundary alignment is checked later,
+    /// at apply time, where the rope is available (see [`ChangeSet::apply_into`]).
+    pub fn replace(
+        old_len: usize,
+        range: std::ops::Range<usize>,
+        text: &str,
+    ) -> Result<Self, TextError> {
+        if range.start > range.end || range.end > old_len {
+            return Err(TextError::InvalidRange {
+                start: range.start,
+                end: range.end,
+                old_len,
+            });
+        }
         let mut sections = Vec::new();
         if range.start > 0 {
             sections.push(Section::Keep(range.start));
@@ -37,7 +52,7 @@ impl ChangeSet {
         if range.end < old_len {
             sections.push(Section::Keep(old_len - range.end));
         }
-        Self { sections }
+        Ok(Self { sections })
     }
 
     /// The old-document byte length this change spans.
@@ -277,16 +292,19 @@ mod tests {
     fn apply_insert_delete_replace() {
         let r = Rope::from_str("hello world");
         let inserted: String = ChangeSet::replace(11, 0..0, "say ")
+            .unwrap()
             .apply(&r)
             .chunks()
             .collect();
         assert_eq!(inserted, "say hello world");
         let replaced: String = ChangeSet::replace(11, 6..11, "there")
+            .unwrap()
             .apply(&r)
             .chunks()
             .collect();
         assert_eq!(replaced, "hello there");
         let deleted: String = ChangeSet::replace(11, 5..11, "")
+            .unwrap()
             .apply(&r)
             .chunks()
             .collect();
@@ -295,7 +313,7 @@ mod tests {
 
     #[test]
     fn lengths() {
-        let c = ChangeSet::replace(11, 6..11, "there");
+        let c = ChangeSet::replace(11, 6..11, "there").unwrap();
         assert_eq!(c.old_len(), 11);
         assert_eq!(c.new_len(), 6 + 5); // "hello " (6 bytes) + "there" (5 bytes)
     }
@@ -305,7 +323,7 @@ mod tests {
         fn map_pos_monotonic_and_endpoints(doc in "[a-z]{0,40}", a in 0usize..40, b in 0usize..40, ins in "[a-z]{0,6}") {
             let len = doc.len();
             let (s, e) = (a.min(b).min(len), a.max(b).min(len));
-            let c = ChangeSet::replace(len, s..e, &ins);
+            let c = ChangeSet::replace(len, s..e, &ins).unwrap();
             prop_assert_eq!(c.map_pos(0, lini_core::Bias::Left), 0);
             prop_assert_eq!(c.map_pos(len, lini_core::Bias::Right), c.new_len());
             let mut prev = 0;
@@ -320,10 +338,10 @@ mod tests {
         fn compose_equals_sequential_apply(doc in "[a-z]{0,30}", s1 in 0usize..30, l1 in 0usize..6, ins1 in "[a-z]{0,4}", s2 in 0usize..30, l2 in 0usize..6, ins2 in "[a-z]{0,4}") {
             let r0 = ropey::Rope::from_str(&doc);
             let len0 = doc.len();
-            let a = ChangeSet::replace(len0, s1.min(len0)..(s1 + l1).min(len0), &ins1);
+            let a = ChangeSet::replace(len0, s1.min(len0)..(s1 + l1).min(len0), &ins1).unwrap();
             let r1 = a.apply(&r0);
             let len1 = r1.len_bytes();
-            let b = ChangeSet::replace(len1, s2.min(len1)..(s2 + l2).min(len1), &ins2);
+            let b = ChangeSet::replace(len1, s2.min(len1)..(s2 + l2).min(len1), &ins2).unwrap();
             let r2_seq: String = b.apply(&r1).chunks().collect();
             let r2_comp: String = a.clone().compose(b.clone()).apply(&r0).chunks().collect();
             prop_assert_eq!(r2_seq, r2_comp);
@@ -333,7 +351,7 @@ mod tests {
         fn invert_round_trips(doc in "[a-z]{0,30}", s in 0usize..30, l in 0usize..6, ins in "[a-z]{0,4}") {
             let r0 = ropey::Rope::from_str(&doc);
             let len = doc.len();
-            let c = ChangeSet::replace(len, s.min(len)..(s + l).min(len), &ins);
+            let c = ChangeSet::replace(len, s.min(len)..(s + l).min(len), &ins).unwrap();
             let r1 = c.apply(&r0);
             let back: String = c.invert(&r0).apply(&r1).chunks().collect();
             prop_assert_eq!(back, doc);
@@ -345,7 +363,7 @@ mod tests {
             let mut s = snap(&doc, a.min(b));
             let mut e = snap(&doc, a.max(b));
             if s > e { std::mem::swap(&mut s, &mut e); }
-            let c = ChangeSet::replace(len, s..e, &ins);
+            let c = ChangeSet::replace(len, s..e, &ins).unwrap();
             let r0 = ropey::Rope::from_str(&doc);
             let r1 = c.apply(&r0);
             let back: String = c.invert(&r0).apply(&r1).chunks().collect();
@@ -356,7 +374,7 @@ mod tests {
         fn map_pos_keep_region_preserves_byte(doc in "[a-z]{1,40}", a in 0usize..40, b in 0usize..40, ins in "[a-z]{0,6}") {
             let len = doc.len();
             let (s, e) = (a.min(b).min(len), a.max(b).min(len));
-            let c = ChangeSet::replace(len, s..e, &ins);
+            let c = ChangeSet::replace(len, s..e, &ins).unwrap();
             let r1: String = c.apply(&ropey::Rope::from_str(&doc)).chunks().collect();
             // Positions strictly inside the leading Keep region must map to the same byte in the new doc.
             for p in 0..s {
@@ -364,5 +382,33 @@ mod tests {
                 prop_assert_eq!(r1.as_bytes()[mp], doc.as_bytes()[p], "byte mismatch at p={}", p);
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)]
+    fn replace_rejects_malformed_range() {
+        // end past the document
+        assert_eq!(
+            ChangeSet::replace(5, 0..6, "x"),
+            Err(crate::TextError::InvalidRange {
+                start: 0,
+                end: 6,
+                old_len: 5
+            })
+        );
+        // start after end
+        assert_eq!(
+            ChangeSet::replace(5, 3..1, "x"),
+            Err(crate::TextError::InvalidRange {
+                start: 3,
+                end: 1,
+                old_len: 5
+            })
+        );
+    }
+
+    #[test]
+    fn replace_accepts_valid_range() {
+        assert!(ChangeSet::replace(11, 6..11, "there").is_ok());
     }
 }

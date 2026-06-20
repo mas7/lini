@@ -240,7 +240,7 @@ mod tests {
         use crate::{Origin, Selection, Transaction};
         let mut b = Buffer::new("hello world");
         b.set_selection(Selection::cursor(11));
-        let tx = Transaction::edit(b.len_bytes(), 0..0, "say ", Origin::Type); // insert at start
+        let tx = Transaction::edit(b.len_bytes(), 0..0, "say ", Origin::Type).unwrap(); // insert at start
         let applied = b.apply(tx).unwrap();
         assert_eq!(b.text(), "say hello world");
         assert_eq!(b.selection().primary().head, 15); // 11 + 4
@@ -252,7 +252,7 @@ mod tests {
     fn apply_rejects_length_mismatch() {
         use crate::{Origin, Transaction};
         let mut b = Buffer::new("hello");
-        let tx = Transaction::edit(99, 0..0, "x", Origin::Type); // wrong old_len
+        let tx = Transaction::edit(99, 0..0, "x", Origin::Type).unwrap(); // wrong old_len
         assert!(b.apply(tx).is_err());
     }
 
@@ -260,9 +260,9 @@ mod tests {
     fn typing_coalesces_into_one_undo_step() {
         use crate::{Origin, Transaction};
         let mut b = Buffer::new("");
-        b.apply(Transaction::edit(0, 0..0, "a", Origin::Type))
+        b.apply(Transaction::edit(0, 0..0, "a", Origin::Type).unwrap())
             .unwrap();
-        b.apply(Transaction::edit(1, 1..1, "b", Origin::Type))
+        b.apply(Transaction::edit(1, 1..1, "b", Origin::Type).unwrap())
             .unwrap();
         assert_eq!(b.text(), "ab");
         assert!(b.undo());
@@ -278,9 +278,9 @@ mod tests {
     fn distinct_origin_splits_undo_steps() {
         use crate::{Origin, Transaction};
         let mut b = Buffer::new("");
-        b.apply(Transaction::edit(0, 0..0, "a", Origin::Type))
+        b.apply(Transaction::edit(0, 0..0, "a", Origin::Type).unwrap())
             .unwrap();
-        b.apply(Transaction::edit(1, 1..1, "X", Origin::Paste))
+        b.apply(Transaction::edit(1, 1..1, "X", Origin::Paste).unwrap())
             .unwrap();
         assert!(b.undo());
         assert_eq!(b.text(), "a"); // only the paste
@@ -293,7 +293,7 @@ mod tests {
         use crate::{Origin, Selection, Transaction};
         let mut b = Buffer::new("hello");
         b.set_selection(Selection::cursor(5));
-        b.apply(Transaction::edit(5, 0..0, "X", Origin::Paste))
+        b.apply(Transaction::edit(5, 0..0, "X", Origin::Paste).unwrap())
             .unwrap(); // insert at 0
         assert_eq!(b.selection().primary().head, 6); // mapped past the insert
         b.undo();
@@ -308,7 +308,7 @@ mod tests {
         let snap = b.snapshot();
         assert_eq!(snap.len_bytes(), 5);
         assert_eq!(snap.version(), 0);
-        b.apply(Transaction::edit(5, 5..5, " world", Origin::Type))
+        b.apply(Transaction::edit(5, 5..5, " world", Origin::Type).unwrap())
             .unwrap();
         // The snapshot is readable from another thread and unaffected by the later edit.
         let s = std::thread::spawn(move || snap.text()).join().unwrap();
@@ -332,7 +332,7 @@ mod tests {
     fn apply_with_explicit_selection_overrides_mapping() {
         use crate::{Origin, Selection, Transaction};
         let mut b = Buffer::new("hello");
-        let mut tx = Transaction::edit(5, 5..5, "!", Origin::Command);
+        let mut tx = Transaction::edit(5, 5..5, "!", Origin::Command).unwrap();
         tx.selection = Some(Selection::cursor(0)); // explicit selection wins over auto-mapping
         b.apply(tx).unwrap();
         assert_eq!(b.text(), "hello!");
@@ -363,7 +363,7 @@ mod tests {
                 let len = b.len_bytes();
                 let pos = (*at).min(len);
                 // Origin::Command -> each is a distinct (non-coalesced) undo step.
-                b.apply(Transaction::edit(len, pos..pos, ins, Origin::Command)).unwrap();
+                b.apply(Transaction::edit(len, pos..pos, ins, Origin::Command).unwrap()).unwrap();
             }
             while b.undo() {}
             proptest::prop_assert_eq!(b.text(), doc);

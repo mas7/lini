@@ -34,12 +34,20 @@ pub struct Transaction {
 
 impl Transaction {
     /// A user edit that replaces `range` with `text` over a document of `old_len` bytes.
-    pub fn edit(old_len: usize, range: std::ops::Range<usize>, text: &str, origin: Origin) -> Self {
-        Self {
-            changes: ChangeSet::replace(old_len, range, text),
+    ///
+    /// Returns [`crate::TextError::InvalidRange`] if `range` is malformed; callers that build a range
+    /// from a live buffer's byte length never hit this, but the type keeps the boundary honest.
+    pub fn edit(
+        old_len: usize,
+        range: std::ops::Range<usize>,
+        text: &str,
+        origin: Origin,
+    ) -> Result<Self, crate::TextError> {
+        Ok(Self {
+            changes: ChangeSet::replace(old_len, range, text)?,
             selection: None,
             origin,
             add_to_history: true,
-        }
+        })
     }
 }

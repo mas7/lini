@@ -113,7 +113,7 @@ mod tests {
     #[test]
     fn cursor_maps_through_insert() {
         let sel = Selection::cursor(5);
-        let c = ChangeSet::replace(10, 0..0, "abc"); // insert 3 at start
+        let c = ChangeSet::replace(10, 0..0, "abc").unwrap(); // insert 3 at start
         let mapped = sel.map(&c);
         assert_eq!(mapped.primary().head, 8);
     }
