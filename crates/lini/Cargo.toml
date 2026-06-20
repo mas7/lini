@@ -16,3 +16,6 @@ gpui = { workspace = true }
 gpui_platform = { workspace = true }
 anyhow = { workspace = true }
 lini-editor = { path = "../editor" }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
