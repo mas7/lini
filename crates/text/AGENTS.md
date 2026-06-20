@@ -34,6 +34,7 @@ anchoring is offset-based, remapped through `ChangeSet` (no separate `Anchor` ty
 - `compose` errors (`MismatchedChangeSets`) on misaligned change-sets in all builds — never silently drops a section.
 - `invert` slices only the removed runs out of the old rope via `byte_slice` (never materializes the whole document) and errors (`InvertLengthMismatch`) on a length mismatch in all builds — replaces the former debug-only assert.
 - `apply`/`apply_into` mutate incrementally (O(edit), ropey `insert`/`remove` under one byte cursor) and validate every Keep/Remove boundary with `is_char_boundary` (`NotCharBoundary` on a mid-multibyte boundary, in all builds).
+- Selection mapping is position-biased: the lower offset uses `Bias::Left`, the higher uses `Bias::Right`, a collapsed caret uses `Bias::Right` (typing advances the caret).
 
 ## Patterns
 
