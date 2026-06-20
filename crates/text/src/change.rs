@@ -545,6 +545,7 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
         #[test]
         fn map_pos_monotonic_and_endpoints(doc in "[a-z]{0,40}", a in 0usize..40, b in 0usize..40, ins in "[a-z]{0,6}") {
             let len = doc.len();

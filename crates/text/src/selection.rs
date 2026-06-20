@@ -134,6 +134,7 @@ mod tests {
     use proptest::prelude::*;
 
     proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
         #[test]
         fn caret_follows_typed_text(doc in "[a-z]{0,20}", at in 0usize..20, ins in "[a-z]{1,6}") {
             let len = doc.len();
@@ -194,5 +195,26 @@ mod tests {
         assert_eq!(sel.ranges().len(), 1);
         assert_eq!(sel.ranges()[0].min(), 0);
         assert_eq!(sel.ranges()[0].max(), 6);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+        #[test]
+        fn multi_range_mapping_stays_sorted_and_merged(
+            starts in proptest::collection::vec(0usize..30, 1..5), at in 0usize..30, ins in "[a-z]{0,6}"
+        ) {
+            let ranges: Vec<SelectionRange> = starts.iter().map(|&s| SelectionRange { anchor: s, head: s + 1 }).collect();
+            let sel = Selection::new(ranges, 0);
+            let max_len = 40;
+            let pos = at.min(max_len);
+            let c = ChangeSet::replace(max_len, pos..pos, &ins).unwrap();
+            let mapped = sel.map(&c);
+            // After mapping, ranges remain sorted by start and non-overlapping (Selection::new invariant).
+            let r = mapped.ranges();
+            for w in r.windows(2) {
+                prop_assert!(w[0].min() <= w[1].min(), "not sorted: {:?}", r);
+                prop_assert!(w[0].max() <= w[1].min(), "overlap after map: {:?}", r);
+            }
+        }
     }
 }

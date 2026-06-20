@@ -491,6 +491,33 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(1024))]
+        #[test]
+        fn redo_round_trips_multibyte(doc in "[a-zé€😀]{0,20}", inserts in proptest::collection::vec(("[a-zé€]{0,3}", 0usize..200), 0..6)) {
+            use crate::{Origin, Transaction};
+            let mut b = Buffer::new(&doc);
+            let mut snaps = vec![b.text()];
+            for (ins, at) in &inserts {
+                let len = b.len_bytes();
+                // snap `at` to a char boundary in the current buffer text.
+                let txt = b.text();
+                let mut pos = (*at).min(len);
+                while !txt.is_char_boundary(pos) { pos -= 1; }
+                b.apply(Transaction::edit(len, pos..pos, ins, Origin::Command).unwrap()).unwrap();
+                snaps.push(b.text());
+            }
+            // Undo all the way, then redo all the way; each redo restores the recorded snapshot.
+            while b.undo() {}
+            proptest::prop_assert_eq!(b.text(), snaps[0].clone());
+            let mut i = 1;
+            while b.redo() {
+                proptest::prop_assert_eq!(b.text(), snaps[i].clone());
+                i += 1;
+            }
+        }
+    }
+
     #[test]
     fn textslice_is_zero_copy_and_displays() {
         let b = Buffer::new("ab\ncd\nef");
