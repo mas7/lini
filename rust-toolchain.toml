@@ -1,3 +1,6 @@
 [toolchain]
-channel = "1.93.0"
+# Bumped 1.93 -> 1.96 by Phase 2 task 1: the pinned gpui rev (f99df1a, zed main) uses
+# `std::hint::cold_path` (stabilized in Rust 1.95) and itself pins Rust 1.95; 1.96 is the current
+# stable that satisfies it. CI installs from this file, so no workflow change is needed.
+channel = "1.96.0"
 components = ["rustfmt", "clippy", "llvm-tools-preview"]
