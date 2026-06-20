@@ -254,8 +254,46 @@ fn strip_fences(body: &str) -> String {
     out
 }
 
-/// The layer index of each workspace crate (L0 lowest). Internal deps must point to a strictly
-/// lower layer; sideways and upward internal edges are forbidden.
+/// The explicit per-crate internal-dependency allow-list, mirroring the AGENTS.md layering arrows.
+/// An internal dep NOT in the source crate's allowed set is a violation — even if it points to a
+/// lower numeric layer (review H5: the coarse numeric rule let `editor→fs`, `search→text` pass).
+/// AGENTS.md §"The layering law" is the source of truth; this table is reconciled against it.
+const CRATE_DEPS: &[(&str, &[&str])] = &[
+    ("core", &[]),
+    ("text", &["core"]),
+    ("fs", &["core"]),
+    ("config", &["core"]),
+    ("syntax", &["core", "text"]),
+    ("search", &["core", "fs"]),
+    ("commands", &["core", "config"]),
+    ("extension", &["core", "config", "commands"]),
+    ("editor", &["core", "text", "syntax", "commands"]),
+    (
+        "workbench",
+        &[
+            "core",
+            "text",
+            "fs",
+            "config",
+            "search",
+            "commands",
+            "editor",
+            "extension",
+        ],
+    ),
+    ("lini", &["workbench", "editor", "config"]),
+];
+
+/// The allowed internal deps for `crate_name`, if it is a known crate.
+fn allowed_deps_of(crate_name: &str) -> Option<&'static [&'static str]> {
+    CRATE_DEPS
+        .iter()
+        .find(|(n, _)| *n == crate_name)
+        .map(|(_, deps)| *deps)
+}
+
+/// The layer index of each workspace crate (L0 lowest). Used as a redundant sanity assertion
+/// against the adjacency allow-list in `CRATE_DEPS`; the two tables must agree.
 const LAYERS: &[(&str, u8)] = &[
     ("core", 0),
     ("text", 1),
@@ -267,6 +305,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("extension", 3),
     ("editor", 4),
     ("workbench", 5),
+    ("lini", 6),
 ];
 
 fn layer_of(crate_name: &str) -> Option<u8> {
@@ -314,24 +353,30 @@ fn check_layering(root: &Path, out: &mut Vec<Violation>) {
             // `unknown internal crate` arm fires. Pinned by tests below.
             continue;
         }
-        // This crate has internal deps: it must have a layer entry.
-        let Some(from_layer) = layer_of(&name) else {
+        // The adjacency allow-list is the primary rule.
+        let Some(allowed) = allowed_deps_of(&name) else {
             out.push(Violation(format!(
-                "crate `{name}` has no declared layer (add it to LAYERS)"
+                "crate `{name}` has internal deps but no entry in CRATE_DEPS (add it)"
             )));
             continue;
         };
         let charter = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap_or_default();
         for internal in &internal_deps {
             let internal = internal.as_str();
-            match layer_of(internal) {
-                Some(to_layer) if to_layer < from_layer => {}
-                Some(_) => out.push(Violation(format!(
-                    "layering violation: crate `{name}` (L{from_layer}) depends on `{internal}` (not a strictly lower layer)"
-                ))),
-                None => out.push(Violation(format!(
-                    "crate `{name}` depends on unknown internal crate `{internal}`"
-                ))),
+            if !allowed.contains(&internal) {
+                out.push(Violation(format!(
+                    "layering violation: crate `{name}` depends on `{internal}`, which is not allowed (allowed: {allowed:?})"
+                )));
+            }
+            // Redundant numeric sanity check: a strictly-lower layer must still hold for any
+            // allowed edge. This can only ever AGREE with the allow-list; a disagreement is a bug
+            // in one of the two tables and is surfaced loudly.
+            if let (Some(from), Some(to)) = (layer_of(&name), layer_of(internal)) {
+                if to >= from {
+                    out.push(Violation(format!(
+                        "layering sanity: crate `{name}` (L{from}) -> `{internal}` (L{to}) is not strictly downward (CRATE_DEPS and LAYERS disagree)"
+                    )));
+                }
             }
             // Drift check. NOTE: the bare-name `contains(internal)` fallback is loose (a charter
             // mentioning the name in prose satisfies it). This can only MASK drift, never raise a
@@ -613,9 +658,12 @@ mod tests {
                 .any(|v| v.0.contains("config") && v.0.contains("text")),
             "got {vs:?}"
         );
+        // The legal `text→core` edge must not appear as a violation on its own (the config→text
+        // violation message mentions "core" in the allowed-list printout, so filter to violations
+        // whose subject crate is "text" specifically).
         assert!(
             !vs.iter()
-                .any(|v| v.0.contains("text") && v.0.contains("core")),
+                .any(|v| v.0.contains("crate `text`") && v.0.contains("core")),
             "legal edge flagged: {vs:?}"
         );
     }
@@ -668,7 +716,7 @@ mod tests {
         assert!(
             vs.iter().any(|v| v.0.contains("core")
                 && v.0.contains("text")
-                && v.0.contains("strictly lower")),
+                && v.0.contains("not allowed")),
             "got {vs:?}"
         );
     }
@@ -681,7 +729,7 @@ mod tests {
         let vs = check_layering_only(d.path());
         assert!(
             vs.iter()
-                .any(|v| v.0.contains("mystery") && v.0.contains("no declared layer")),
+                .any(|v| v.0.contains("mystery") && v.0.contains("CRATE_DEPS")),
             "got {vs:?}"
         );
     }
@@ -692,6 +740,54 @@ mod tests {
         crate_with_dep(d.path(), "mystery", &[]); // not in LAYERS, no internal deps -> deferral
         let vs = check_layering_only(d.path());
         assert!(!vs.iter().any(|v| v.0.contains("mystery")), "got {vs:?}");
+    }
+
+    #[test]
+    fn forbidden_per_crate_edge_editor_to_fs_is_flagged() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "fs", &["core"]);
+        // editor is allowed core/text/syntax/commands, NOT fs — even though fs is a lower layer.
+        crate_with_dep(root, "editor", &["core", "fs"]);
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter().any(|v| v.0.contains("editor")
+                && v.0.contains("fs")
+                && v.0.contains("not allowed")),
+            "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn forbidden_per_crate_edge_search_to_text_is_flagged() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "text", &["core"]);
+        // search is allowed core/fs, NOT text.
+        crate_with_dep(root, "search", &["core", "text"]);
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter().any(|v| v.0.contains("search")
+                && v.0.contains("text")
+                && v.0.contains("not allowed")),
+            "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn allowed_per_crate_edge_text_to_core_passes() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "text", &["core"]);
+        let vs = check_layering_only(root);
+        assert!(
+            !vs.iter()
+                .any(|v| v.0.contains("text") && v.0.contains("core")),
+            "got {vs:?}"
+        );
     }
 
     #[test]
