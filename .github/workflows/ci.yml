@@ -14,6 +14,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
         run: rustup show
       - name: Cache cargo
@@ -28,6 +30,9 @@ jobs:
         run: cargo test --workspace
       - name: Governance preflight
         run: cargo xtask preflight
+      - name: Commit lint
+        if: github.event_name == 'pull_request'
+        run: cargo xtask commit-lint "origin/${{ github.base_ref }}..HEAD"
       - name: Book
         run: |
           brew install mdbook

@@ -1,5 +1,6 @@
 //! Lini workspace dev task-runner. Run via `cargo xtask <subcommand>`.
 
+mod commit_lint;
 mod new_crate;
 mod preflight;
 
@@ -31,12 +32,19 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("commit-lint") => match args.get(1) {
+            Some(range) => commit_lint::run(range),
+            None => {
+                eprintln!("usage: cargo xtask commit-lint <range>");
+                ExitCode::FAILURE
+            }
+        },
         Some(other) => {
             eprintln!("xtask: unknown subcommand `{other}`");
             ExitCode::FAILURE
         }
         None => {
-            eprintln!("usage: cargo xtask <preflight|check|new-crate|book>");
+            eprintln!("usage: cargo xtask <preflight|check|new-crate|book|commit-lint>");
             ExitCode::FAILURE
         }
     }
