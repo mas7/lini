@@ -41,6 +41,11 @@ scroll-into-view) and the thin GPUI element/view/input glue. It does NOT own syn
   pixels, no gpui import); the element converts `f32` ↔ `gpui::Pixels` at the boundary.
 - All edits flow through `Document::apply` → `Buffer::apply`; the view never mutates the rope.
 - Per-line/per-range reads use the zero-copy `Snapshot::line`/`byte_slice` (`TextSlice`).
+- Building requires full Xcode (Metal shader compilers) or the `gpui_platform/runtime_shaders`
+  feature (`--features lini-editor/runtime_shaders` at the binary), which compiles shaders at
+  runtime and removes the Xcode/Metal-Toolchain build-time requirement.
+- gpui is pinned at rev `f99df1a155673598965d35b73528557cedcfe6f2` (validated for build + launch);
+  bump only as a reviewed refactor referencing Zed's migration notes.
 
 ## Patterns
 

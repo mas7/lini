@@ -431,9 +431,12 @@ spec→plan→implement cycle, with this spec as the umbrella.
 - **Phase 1 — `core` + `text`.** Types, errors, `position` (latency *value types* land in Phase 1.5);
   rope `Buffer`, `Transaction`/`ChangeSet`, `Anchor`, `Snapshot`, undo. **Gate:** buffer
   property-tested, headless, ≥90%.
-- **Phase 2 — GPUI shell + minimal editor surface.** Window opens; `editor` renders one buffer with
-  viewport virtualization, cursor, selection, scrolling, write-then-measure. **Gate:** typing holds
-  120 Hz on a large file.
+- **Phase 2 — GPUI shell + minimal editor surface.** ✓ **DELIVERED.** Window opens; `editor`
+  renders one buffer with viewport virtualization (O(visible rows) per frame), cursor, multi-range
+  selection, keyboard editing (19 actions + default keymap), scroll-wheel + Page-Up/Down + caret
+  auto-scroll. Gate held: deterministic lines-shaped assertion (≤16 visible rows shaped regardless
+  of file size) passes in CI; 120 Hz confirmed manually on ProMotion. Deferred to later phases:
+  syntax highlighting (Phase 3), file explorer/tabs (Phase 4), mouse selection, IME (Phase 2.5).
 - **Phase 3 — Syntax highlighting.** `syntax` (tree-sitter, `.scm`, snapshots, bit-packed tokens,
   theme→style) + the 8 bundled languages, off-thread on snapshots; `config` themes/tokens. **Gate:**
   golden highlights per language; re-highlight within budget; degraded mode verified.

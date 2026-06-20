@@ -22,14 +22,37 @@ jobs:
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
         run: rustup show
       - name: Cache cargo
+        # rust-cache keys on Cargo.lock + Cargo.toml; the gpui git-dep is part of the lock, so the
+        # heavy gpui dep tree is cached after the first (slow) run.
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - name: Install Metal Toolchain
+        # Xcode 26+ ships the Metal shader compiler as a separately-downloadable component.
+        # Without it, gpui's shader build fails with "missing Metal Toolchain" even with full Xcode.
+        # This step is idempotent: a no-op if the component is already present.
+        # Alternative escape hatch: build with --features lini-editor/runtime_shaders (compiles
+        # shaders at runtime; no Metal Toolchain required at build time) — but that changes build
+        # semantics and is not what we ship, so we prefer installing the component here.
+        # ASSUMPTION TO VALIDATE ON FIRST PUSH: xcodebuild -downloadComponent requires Xcode 26+;
+        # if macos-latest still ships Xcode 15/16, the component flag may not exist and this step
+        # should be a no-op or removed. Monitor the first CI run and adjust if needed.
+        run: sudo xcodebuild -downloadComponent MetalToolchain || true
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build
+        # --workspace now includes lini-editor (L4) and lini (L6), both of which pull in gpui.
+        # The gpui build is heavy on a cold runner; rust-cache (above) amortises it after run 1.
+        # macos-latest ships full Xcode (including Metal for shader compilation) — no runtime_shaders
+        # needed for the standard build. If a future runner drops Xcode, add:
+        #   --features lini-editor/runtime_shaders
+        # to this step and the Test step to compile Metal shaders at runtime instead.
         run: cargo build --workspace
       - name: Test
+        # gpui::test annotated smokes run headlessly via gpui_platform's headless test context
+        # (no display required). The deterministic projection/gate tests (prepaint_shapes_only_visible_rows)
+        # also run headlessly. Wall-clock 120 Hz criterion benches are NOT run in CI — they are
+        # informational (flaky on shared runners) and validated manually on ProMotion hardware.
         run: cargo test --workspace
       - name: Governance preflight
         run: cargo xtask preflight
