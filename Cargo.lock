@@ -2927,6 +2927,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lini-editor"
+version = "0.0.0"
+dependencies = [
+ "criterion",
+ "gpui",
+ "gpui_platform",
+ "lini-core",
+ "lini-text",
+ "proptest",
+]
+
+[[package]]
 name = "lini-text"
 version = "0.0.0"
 dependencies = [

@@ -1049,6 +1049,53 @@ mod tests {
     }
 
     #[test]
+    fn editor_may_depend_on_core_and_text() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "text", &["core"]);
+        crate_with_dep(root, "editor", &["core", "text"]); // the Phase-2 editor edge set
+        let vs = check_layering_only(root);
+        assert!(
+            !vs.iter()
+                .any(|v| v.0.contains("editor") && v.0.contains("not allowed")),
+            "editor->core,text should be allowed, got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn editor_may_not_depend_on_fs() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "fs", &["core"]);
+        crate_with_dep(root, "editor", &["core", "fs"]); // fs is NOT in editor's allowed set
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter().any(|v| v.0.contains("editor")
+                && v.0.contains("fs")
+                && v.0.contains("not allowed")),
+            "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn lini_may_depend_on_editor() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "text", &["core"]);
+        crate_with_dep(root, "editor", &["core", "text"]);
+        crate_with_dep(root, "lini", &["editor"]); // the Phase-2 binary edge
+        let vs = check_layering_only(root);
+        assert!(
+            !vs.iter()
+                .any(|v| v.0.contains("lini") && v.0.contains("not allowed")),
+            "lini->editor should be allowed, got {vs:?}"
+        );
+    }
+
+    #[test]
     fn bare_substring_does_not_satisfy_drift_check() {
         let d = TempDir::new().unwrap();
         let root = d.path();
