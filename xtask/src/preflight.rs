@@ -40,6 +40,7 @@ pub fn check(root: &Path) -> Vec<Violation> {
     let mut v = Vec::new();
     check_crate_charters(root, &mut v);
     check_root_index(root, &mut v);
+    check_layering(root, &mut v);
     v.sort();
     v
 }
@@ -251,6 +252,92 @@ fn strip_fences(body: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// The layer index of each workspace crate (L0 lowest). Internal deps must point to a strictly
+/// lower layer; sideways and upward internal edges are forbidden.
+const LAYERS: &[(&str, u8)] = &[
+    ("core", 0),
+    ("text", 1),
+    ("fs", 1),
+    ("config", 1),
+    ("syntax", 2),
+    ("search", 2),
+    ("commands", 2),
+    ("extension", 3),
+    ("editor", 4),
+    ("workbench", 5),
+];
+
+fn layer_of(crate_name: &str) -> Option<u8> {
+    LAYERS
+        .iter()
+        .find(|(n, _)| *n == crate_name)
+        .map(|(_, l)| *l)
+}
+
+/// Assert each crate's internal (`lini-*`) dependencies point to a strictly lower layer, and that
+/// each is named in the crate's charter "Allowed dependencies" section (doc<->Cargo drift).
+fn check_layering(root: &Path, out: &mut Vec<Violation>) {
+    let Ok(entries) = std::fs::read_dir(root.join("crates")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) else {
+            continue; // not a crate
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(manifest) = text.parse::<toml::Table>() else {
+            out.push(Violation(format!(
+                "crate `{name}` Cargo.toml is not valid TOML"
+            )));
+            continue;
+        };
+        let Some(deps_table) = manifest.get("dependencies").and_then(|d| d.as_table()) else {
+            continue; // no [dependencies] section — nothing to check
+        };
+        // Collect internal (`lini-*`) dep short-names.
+        let internal_deps: Vec<&str> = deps_table
+            .keys()
+            .filter_map(|k| k.strip_prefix("lini-"))
+            .collect();
+        if internal_deps.is_empty() {
+            continue; // no internal deps — layering law does not apply
+        }
+        // This crate has internal deps: it must have a layer entry.
+        let Some(from_layer) = layer_of(&name) else {
+            out.push(Violation(format!(
+                "crate `{name}` has no declared layer (add it to LAYERS)"
+            )));
+            continue;
+        };
+        let charter = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap_or_default();
+        for internal in internal_deps {
+            match layer_of(internal) {
+                Some(to_layer) if to_layer < from_layer => {}
+                Some(_) => out.push(Violation(format!(
+                    "layering violation: crate `{name}` (L{from_layer}) depends on `{internal}` (not a strictly lower layer)"
+                ))),
+                None => out.push(Violation(format!(
+                    "crate `{name}` depends on unknown internal crate `{internal}`"
+                ))),
+            }
+            if !charter.contains(&format!("lini-{internal}")) && !charter.contains(internal) {
+                out.push(Violation(format!(
+                    "crate `{name}` depends on `{internal}` but its charter 'Allowed dependencies' does not mention it"
+                )));
+            }
+        }
+    }
+}
+
+/// Test/helper entry point: run only the layering check.
+#[cfg(test)]
+pub(crate) fn check_layering_only(root: &Path) -> Vec<Violation> {
+    let mut v = Vec::new();
+    check_layering(root, &mut v);
+    v
 }
 
 /// The set of real ATX heading titles in a (fence-stripped) charter body.
@@ -469,6 +556,74 @@ mod tests {
         assert!(
             vs.iter()
                 .any(|v| v.0.contains("duplicate") && v.0.contains("add-a-crate")),
+            "got {vs:?}"
+        );
+    }
+
+    fn crate_with_dep(root: &std::path::Path, name: &str, deps: &[&str]) {
+        let cdir = root.join("crates").join(name);
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        let mut cargo =
+            format!("[package]\nname = \"lini-{name}\"\nversion=\"0.0.0\"\n\n[dependencies]\n");
+        for d in deps {
+            cargo.push_str(&format!("lini-{d} = {{ path = \"../{d}\" }}\n"));
+        }
+        std::fs::write(cdir.join("Cargo.toml"), cargo).unwrap();
+        // Charter with all required sections; the deps ARE named under "Allowed dependencies"
+        // so the doc<->Cargo drift check is satisfied and only LAYERING is under test.
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\n"));
+            if *s == "Allowed dependencies" {
+                for d in deps {
+                    charter.push_str(&format!("- lini-{d}\n"));
+                }
+                charter.push('\n');
+            } else {
+                charter.push_str("body\n\n");
+            }
+        }
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+    }
+
+    #[test]
+    fn forbidden_sideways_layer_edge_is_flagged() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "config", &["text"]); // L1 -> L1 is forbidden
+        crate_with_dep(root, "text", &["core"]); // L1 -> L0 is allowed
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("config") && v.0.contains("text")),
+            "got {vs:?}"
+        );
+        assert!(
+            !vs.iter()
+                .any(|v| v.0.contains("text") && v.0.contains("core")),
+            "legal edge flagged: {vs:?}"
+        );
+    }
+
+    #[test]
+    fn dep_missing_from_charter_is_flagged() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        // text depends on core in Cargo.toml but its charter omits it:
+        let cdir = root.join("crates/text");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(cdir.join("Cargo.toml"), "[package]\nname=\"lini-text\"\nversion=\"0.0.0\"\n\n[dependencies]\nlini-core = { path = \"../core\" }\n").unwrap();
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\nbody\n\n"));
+        } // no mention of core
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("text") && v.0.contains("charter")),
             "got {vs:?}"
         );
     }
