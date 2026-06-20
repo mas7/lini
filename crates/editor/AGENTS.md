@@ -6,9 +6,12 @@ The GPU editor surface (L4): a custom GPUI `Element` that renders one `text::Buf
 `Document`) with strict viewport virtualization, cursor + multi-range selection, keyboard editing
 through the single `Buffer::apply` chokepoint, and keyboard + scroll-wheel scrolling. It owns the
 pure `projection` layout math (visible range, byte↔logical position, selection-per-row clipping,
-scroll-into-view) and the thin GPUI element/view/input glue. It does NOT own syntax highlighting
-(Phase 3), files/explorer/tabs (Phase 4), commands/keymap data (Phase 5), mouse selection, or IME
-(Phase 2.5).
+scroll-into-view) and the thin GPUI element/view/input glue. It also owns the syntax **scheduling +
+shaping seam** (Phase 3, shipped): `EditorSyntax` lives here (the engine is in `lini-syntax`);
+the view interpolates the tree on edit, spawns `reparse` off-thread via the gpui background executor,
+and shapes each visible row into multi-run `gpui::TextRun`s colored via `theme.style(run.style)`.
+It does NOT own files/explorer/tabs (Phase 4), commands/keymap data (Phase 5), mouse selection, or
+IME (Phase 2.5).
 
 ## Public API contract
 
@@ -126,6 +129,33 @@ Deltas / gotchas the implementer must honor:
 - `anyhow` is NOT re-exported at the `gpui` crate root (only `gpui::Result` + hidden
   `gpui::private::anyhow`); `log_paint_error` takes `&impl std::fmt::Display` so the crate needs no
   direct `anyhow` dep. `paint`'s `Err` is logged, never `unwrap`ped (a dropped frame line > a crash).
+
+### Syntax scheduling + shaping seam (Phase 3 — shipped)
+
+`EditorSyntax` is the editor-side holder: a `Syntax` (per-buffer tree-sitter state from
+`lini-syntax`) + a compiled `Arc<Query>` + a `HighlightMap` built from the `config::Theme` +
+`Option<Rc<TokenCache>>` (last successful highlight result) + a generation `AtomicUsize`.
+
+**Off-thread parse lifecycle:**
+
+1. On edit: the view calls `Syntax::edit(&InputEdit)` to interpolate the tree, bumps the generation,
+   then spawns a reparse:
+   ```rust
+   cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+       let tree = cx.background_executor().spawn(fut).await;
+       this.update(cx, |view, cx| view.install_if_current(tree, gen, cx))
+   })
+   ```
+2. `install_if_current(tree, gen, cx)` discards the result if a newer generation has been started
+   (supersession check); otherwise writes the tree into `EditorSyntax` and calls `cx.notify()`.
+3. `degrade()` clears the tree and token cache — called on undo/redo or when `should_highlight`
+   returns `false` (file too large or pathological line).
+
+**Multi-run prepaint shaping:** `prepaint` shapes each visible row by producing one `gpui::TextRun`
+per `TokenRun` (styled with `theme.style(run.style).color`). The INT-1 fast path: a row whose
+entire visible span falls in one token run uses a `Cow::Borrowed` string slice rather than a
+heap-allocated `String`. When no tree is available, `prepaint` falls back to one uniform foreground
+run — rendering never blocks on the parser.
 
 ### Headless element-draw harness (the gate test)
 

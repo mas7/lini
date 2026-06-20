@@ -7,31 +7,47 @@ per-buffer incremental tree-sitter parsing on `Snapshot`s; the off-thread, `Send
 highlight; the per-line token cache; the `HighlightMap` builder. It is **theme-agnostic** — it maps
 grammar captures to `lini_core::StyleId` via an injected resolver, never importing `config`. It owns
 NO scheduling (the editor spawns the reparse), NO gpui, NO theme/color knowledge, NO injections
-(single-layer; injections deferred — spec D7).
+(single-layer; injections deferred — spec D7). `EditorSyntax` (the editor-side holder that wires a
+`Syntax` + compiled `Arc<Query>` + `HighlightMap` + `TokenCache` cache + generation counter) lives in
+`lini-editor`, NOT here.
 
 ## Public API contract
 
-- `LanguageId` (an enum of the bundled languages) and `language_for_path(path: &Path) ->
-  Option<LanguageId>` (extension → language).
+- `LanguageId` — an enum of the 11 bundled languages: `Rust, TypeScript, Tsx, JavaScript, Python,
+  Go, C, Json, Markdown, Php, Html, Css`; and `language_for_path(path: &Path) -> Option<LanguageId>`
+  (extension → language).
 - `grammar(LanguageId) -> (tree_sitter::Language, &'static str)` — the language + its highlights
   query source (the const-naming adapter).
-- `Syntax { tree, language, parsed_version }` (the per-buffer state) with `tree()`, `language()`,
-  `edit(&InputEdit)`, `set_tree(Tree, version)`.
-- `input_edit_from_change(change, before, after) -> Vec<tree_sitter::InputEdit>`.
-- `reparse(text: &Snapshot, old: Option<&Tree>, lang, cancelled: &dyn Fn() -> bool) -> Option<Tree>`
-  — the pure, `Send` function the editor spawns off-thread.
+- `Syntax { tree, language, parsed_version }` (the per-buffer state) with `new()`, `tree()`,
+  `language()`, `edit(&InputEdit)`, `set_tree(Tree, version)`, `clear_tree()`, `parsed_version()`.
+- `input_edit_from_change(change: &ChangeSet, before: &Snapshot, after: &Snapshot) ->
+  Vec<tree_sitter::InputEdit>`.
+- `reparse(text: &Snapshot, old: Option<&Tree>, lang: LanguageId, cancelled: &dyn Fn() -> bool) ->
+  Option<Tree>` — the pure, `Send` function the editor spawns off-thread (chunk-fed via
+  `Snapshot::chunk_at_byte`; cancellable via progress callback returning `ControlFlow::Break`).
 - `HighlightMap(Arc<[StyleId]>)` with `build(capture_names, resolve)` + `get`.
-- `highlight(tree, text, viewport, &HighlightMap) -> TokenCache`; `TokenCache` (per visible row:
-  `Vec<TokenRun>`), `TokenRun { style: StyleId, len: u32 }`.
-- Degraded-mode thresholds (`should_highlight(snapshot) -> bool`).
+- `highlight(tree: &Tree, text: &Snapshot, viewport: Range<usize>, query: &Query,
+  map: &HighlightMap) -> TokenCache` — raw `QueryCursor`, viewport-bounded to 16 KB + match-limit
+  64; `TokenCache` (per visible row: `Vec<TokenRun>`), `TokenRun { style: StyleId, len: u32 }`.
+- `should_highlight(snapshot: &Snapshot) -> bool` — degraded-mode guard: returns `false` for files
+  >4 MiB or with any line >32 KiB; checked before spawning a reparse.
 - `SyntaxError` (thiserror) for grammar load / query compile failures.
 
 ## Allowed dependencies
 
 - `lini-core` (L0 — `StyleId`, `Point`)
 - `lini-text` (L1 — `Snapshot`, `ChangeSet`, `chunk_at_byte`, `byte_to_point`)
-- `tree-sitter` (0.26, ABI 15) + the bundled grammar crates (one locked unit — never floated)
+- `tree-sitter` (0.26, ABI 13–15) + the 11 bundled grammar crates (one locked unit — never floated):
+  `tree-sitter-rust`, `tree-sitter-typescript` (covers Tsx), `tree-sitter-javascript`,
+  `tree-sitter-python`, `tree-sitter-go`, `tree-sitter-c`, `tree-sitter-json`, `tree-sitter-md`,
+  `tree-sitter-php`, `tree-sitter-html`, `tree-sitter-css`
+- `thiserror` (error derives)
 - dev: `proptest`
+
+A cold build compiles all 11 C grammars via their build scripts (cached after run 1 via the cargo
+registry + `target/` cache). An ABI mismatch between `tree-sitter` core and a grammar crate surfaces
+as a `set_language` failure and is caught by the golden integration tests
+(`language::tests::*_grammar_loads_without_abi_panic`).
 
 ## Invariants
 

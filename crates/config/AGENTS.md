@@ -17,9 +17,12 @@ user/layered settings, multiple themes, live reload, keymaps, or any UI (all Pha
   (the editor builds the HighlightMap, passing `Theme::resolve` as the resolver).
 - `ThemeBuilder::new(default_style) -> ThemeBuilder` — accumulates de-duplicated styles;
   `intern(ResolvedStyle) -> StyleId`, `scope(&str, StyleId)`, `build() -> Theme`.
+- `Theme` additionally exposes `style_count() -> usize` (the number of distinct resolved styles).
 - `default_dark_theme() -> Theme` — the bundled dark theme embedded as `themes/dark.toml`; covers
   the canonical Helix-baseline scope set (spec §7). Parsed via `toml::Table`; parse error on the
   embedded constant is a documented-invariant `expect` (pinned by a unit test, never a runtime input).
+- `parse_theme(src: &str) -> Result<Theme, ThemeError>` — parses an arbitrary TOML theme string;
+  used in tests and (future) user-supplied themes.
 - `ThemeError` (thiserror) for TOML parse / malformed color failures.
 
 ## Allowed dependencies
