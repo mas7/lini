@@ -81,3 +81,42 @@ fn blocks_multiedit_targeting_charterless_crate() {
 fn allows_malformed_stdin() {
     assert_eq!(run_hook("not json"), 0);
 }
+
+#[test]
+fn allows_authoring_charter_absolute_path() {
+    // Unambiguous exemption test: absolute path to the charter (not allowed via any bare-relative quirk).
+    let p = repo_root().join("crates/ghost/AGENTS.md");
+    assert_eq!(
+        run_hook(&format!(
+            r#"{{"tool_input":{{"file_path":"{}"}}}}"#,
+            p.display()
+        )),
+        0
+    );
+}
+
+#[test]
+fn allows_sibling_prefix_cratesx() {
+    // `cratesX/...` must NOT be confused with `crates/...`.
+    assert_eq!(
+        run_hook(r#"{"tool_input":{"file_path":"cratesX/ghost/src/lib.rs"}}"#),
+        0
+    );
+}
+
+#[test]
+fn blocks_dotdot_traversal_into_charterless_crate() {
+    // normpath collapses `..` before the prefix check, so this resolves to crates/ghost/... and blocks.
+    assert_eq!(
+        run_hook(r#"{"tool_input":{"file_path":"crates/withcharter/../ghost/src/x.rs"}}"#),
+        2
+    );
+}
+
+#[test]
+fn blocks_notebook_edit_targeting_charterless_crate() {
+    assert_eq!(
+        run_hook(r#"{"tool_input":{"notebook_path":"crates/ghost/nb.ipynb"}}"#),
+        2
+    );
+}

@@ -8,6 +8,7 @@ import json, os, sys
 root = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
 try:
     d = json.load(sys.stdin)
+# Fail-open on unparseable input: Claude Code always sends valid JSON, and a governance hook must not brick the session on a parse hiccup; a non-JSON payload is not a crate edit anyway.
 except Exception:
     sys.exit(0)
 ti = d.get("tool_input", {}) or {}
@@ -19,6 +20,7 @@ if isinstance(ti.get("notebook_path"), str):
 for e in ti.get("edits", []) or []:
     if isinstance(e, dict) and isinstance(e.get("file_path"), str):
         paths.append(e["file_path"])
+# Only paths inside this workspace crates/ are governed; absolute paths to other trees are not ours. normpath collapses ".." BEFORE this check, so a charter-bearing crate name cannot be used as cover to reach a charterless one.
 crates = os.path.join(root, "crates") + os.sep
 for p in paths:
     ap = p if os.path.isabs(p) else os.path.normpath(os.path.join(root, p))
