@@ -294,16 +294,25 @@ fn check_layering(root: &Path, out: &mut Vec<Violation>) {
             )));
             continue;
         };
-        let Some(deps_table) = manifest.get("dependencies").and_then(|d| d.as_table()) else {
-            continue; // no [dependencies] section — nothing to check
-        };
-        // Collect internal (`lini-*`) dep short-names.
-        let internal_deps: Vec<&str> = deps_table
-            .keys()
-            .filter_map(|k| k.strip_prefix("lini-"))
-            .collect();
+        // Collect internal (`lini-*`) deps across normal, dev, and build dependency tables.
+        let mut internal_deps: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(t) = manifest.get(table_name).and_then(|d| d.as_table()) {
+                for k in t.keys() {
+                    if let Some(internal) = k.strip_prefix("lini-") {
+                        internal_deps.insert(internal.to_string());
+                    }
+                }
+            }
+        }
         if internal_deps.is_empty() {
-            continue; // no internal deps — layering law does not apply
+            // No internal deps in any table — the layering law has no edge to check here.
+            // NOTE (deliberate limitation): a crate absent from LAYERS but with no internal deps
+            // is NOT flagged for missing layer membership. This is benign — such a crate
+            // participates in no layering edge, and the moment any crate depends on it the
+            // `unknown internal crate` arm fires. Pinned by tests below.
+            continue;
         }
         // This crate has internal deps: it must have a layer entry.
         let Some(from_layer) = layer_of(&name) else {
@@ -313,7 +322,8 @@ fn check_layering(root: &Path, out: &mut Vec<Violation>) {
             continue;
         };
         let charter = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap_or_default();
-        for internal in internal_deps {
+        for internal in &internal_deps {
+            let internal = internal.as_str();
             match layer_of(internal) {
                 Some(to_layer) if to_layer < from_layer => {}
                 Some(_) => out.push(Violation(format!(
@@ -323,6 +333,10 @@ fn check_layering(root: &Path, out: &mut Vec<Violation>) {
                     "crate `{name}` depends on unknown internal crate `{internal}`"
                 ))),
             }
+            // Drift check. NOTE: the bare-name `contains(internal)` fallback is loose (a charter
+            // mentioning the name in prose satisfies it). This can only MASK drift, never raise a
+            // false alarm, so it is soundness-preserving; tighten once charters consistently use
+            // the `lini-` prefix.
             if !charter.contains(&format!("lini-{internal}")) && !charter.contains(internal) {
                 out.push(Violation(format!(
                     "crate `{name}` depends on `{internal}` but its charter 'Allowed dependencies' does not mention it"
@@ -626,6 +640,58 @@ mod tests {
                 .any(|v| v.0.contains("text") && v.0.contains("charter")),
             "got {vs:?}"
         );
+    }
+
+    #[test]
+    fn dev_dependency_upward_edge_is_flagged() {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "text", &[]); // L1
+                                           // core (L0) DEV-depends on text (L1): an upward edge, even in dev-deps, is forbidden.
+        let cdir = root.join("crates/core");
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        std::fs::write(
+            cdir.join("Cargo.toml"),
+            "[package]\nname=\"lini-core\"\nversion=\"0.0.0\"\n\n[dev-dependencies]\nlini-text = { path = \"../text\" }\n",
+        ).unwrap();
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\n"));
+            if *s == "Allowed dependencies" {
+                charter.push_str("- lini-text\n\n");
+            } else {
+                charter.push_str("body\n\n");
+            }
+        }
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+        let vs = check_layering_only(root);
+        assert!(
+            vs.iter().any(|v| v.0.contains("core")
+                && v.0.contains("text")
+                && v.0.contains("strictly lower")),
+            "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn unregistered_crate_with_internal_dep_is_flagged() {
+        let d = TempDir::new().unwrap();
+        crate_with_dep(d.path(), "core", &[]);
+        crate_with_dep(d.path(), "mystery", &["core"]); // not in LAYERS, has an internal dep
+        let vs = check_layering_only(d.path());
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("mystery") && v.0.contains("no declared layer")),
+            "got {vs:?}"
+        );
+    }
+
+    #[test]
+    fn leaf_crate_absent_from_layers_without_internal_deps_is_not_flagged() {
+        let d = TempDir::new().unwrap();
+        crate_with_dep(d.path(), "mystery", &[]); // not in LAYERS, no internal deps -> deferral
+        let vs = check_layering_only(d.path());
+        assert!(!vs.iter().any(|v| v.0.contains("mystery")), "got {vs:?}");
     }
 
     #[test]
