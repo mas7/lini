@@ -3,7 +3,8 @@
 Lini is a native, GPU-rendered, open-source IDE written in Rust — built as a reference masterpiece
 for performance, structure, and extensibility.
 
-> **Status:** Phase 0 (foundation + governance scaffold). v1 builds a fast editor, file explorer,
+> **Status:** Phases 0, 0.5, 1 shipped (governance scaffold + `core`/`text` editor core); Phase 1.5
+> (core & governance hardening) in progress. v1 builds a fast editor, file explorer,
 > and search with Tree-sitter highlighting, a command palette, a customizable keymap, themes/
 > settings, and tabs/splits — macOS first. See the
 > [design spec](docs/superpowers/specs/2026-06-20-lini-core-ide-design.md).

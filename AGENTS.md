@@ -31,6 +31,8 @@ L6 lini (bin)                    -> workbench, editor, services
 Only `editor`, `workbench`, and the binary may depend on GPUI. `text`, `syntax`, `search`,
 `config` are GPU-free and headless-testable.
 
+*(Anchoring is offset-based, remapped through `ChangeSet`; a distinct `Anchor` type is deferred.)*
+
 ## Code rules
 
 - **No magic values.** Behavioral literals are named `const`s (in the crate or `core`); visual/
@@ -65,7 +67,7 @@ Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `perf`, `ci`
   dependencies"; new invariant/pattern → the matching section; cross-cutting law → this file).
 - Enforced now by `cargo xtask preflight` (charter existence + required sections + the layering
   dependency-graph guard + index reconciliation), the workspace lints (no-`unwrap`/`expect`,
-  `missing_docs`), `commit-lint`, and the `>=90%` coverage gate (vacuous until Phase 1 crates land).
+  `missing_docs`), `commit-lint`, and the `>=90%` coverage gate (active: `core` and `text` are covered).
   Dependency public-API drift and the `docs-reviewed:` trailer remain deferred to Phase 1+.
 
 ## Index
@@ -76,7 +78,7 @@ Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `perf`, `ci`
 
 - core — crates/core/AGENTS.md
 
-<!-- preflight keeps this list in exact sync with crates/*. No crates exist yet (Phase 0). -->
+<!-- preflight keeps this list in exact sync with crates/*. -->
 
 ### Workflow playbooks
 
