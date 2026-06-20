@@ -5,9 +5,9 @@
 //! module accepts GPUI directly (the seam is core/projection, not a wrapper — spec D5); it converts
 //! `f32` logical pixels ↔ `gpui::Pixels` at the boundary.
 //!
-//! Plain text only at Phase 2: one uniform `TextRun`, no syntax (Phase 3), no cursor/selection
-//! (tasks 8/9 — they extend `paint` using `projection::caret_cell`/`selection_spans_for_row` and the
-//! shaped line's `x_for_index`).
+//! Plain text only at Phase 2: one uniform `TextRun`, no syntax (Phase 3). The caret quad is painted
+//! in task 8 (this module) at `row_top` × the shaped line's byte-column→x; selection highlights
+//! arrive in task 9 via `projection::selection_spans_for_row` and the shaped line's `x_for_index`.
 
 use crate::document::Document;
 use crate::projection::{self, Viewport};
@@ -59,6 +59,24 @@ const FOREGROUND: Hsla = Hsla {
     l: 0.85,
     a: 1.0,
 };
+/// Caret width in logical pixels (task 8, spec §9).
+const CARET_WIDTH_PX: f32 = 2.0;
+/// Caret color — a blue accent, uniform for Phase 2 (no theme yet).
+const CARET_COLOR: Hsla = Hsla {
+    h: 0.58,
+    s: 0.6,
+    l: 0.6,
+    a: 1.0,
+};
+
+/// Where the primary caret sits this frame: its index into `shaped` (relative to `visible.start`)
+/// and its byte column within that row. `None` when the caret is outside the visible window.
+pub struct CaretLayout {
+    /// Index into `shaped` (= caret row − `visible.start`).
+    shaped_index: usize,
+    /// Byte offset within the row's line text (passed to `x_for_index`).
+    col: usize,
+}
 
 /// Per-frame layout produced by `prepaint`: the shaped visible lines + the viewport used.
 pub struct EditorPrepaint {
@@ -68,6 +86,8 @@ pub struct EditorPrepaint {
     viewport: Viewport,
     /// The visible row window these `shaped` lines correspond to.
     visible: projection::VisibleRows,
+    /// Caret layout for the primary selection head, or `None` if scrolled out of view.
+    caret: Option<CaretLayout>,
 }
 
 /// The custom editor element. Holds an entity handle to read the `Document` during layout/paint;
@@ -181,10 +201,26 @@ impl Element for EditorElement {
             shaped.push(shaped_line);
             note_line_shaped();
         }
+        // Compute the caret position for the primary selection head (task 8, spec §9).
+        // `caret_cell` maps the byte offset → (row, col); we suppress rendering when the row
+        // is scrolled out of the visible window to avoid index-out-of-bounds on `shaped`.
+        let sel = self.document.read(cx).selection();
+        let head = sel.primary().head;
+        let cell = projection::caret_cell(&snap, head);
+        let caret = if cell.row >= visible.start && cell.row < visible.end {
+            Some(CaretLayout {
+                shaped_index: cell.row - visible.start,
+                col: cell.col,
+            })
+        } else {
+            None
+        };
+
         EditorPrepaint {
             shaped,
             viewport,
             visible,
+            caret,
         }
     }
 
@@ -209,7 +245,25 @@ impl Element for EditorElement {
                 log_paint_error(&e);
             }
         }
-        // Caret + selection quads are added in tasks 8 and 9.
+        // Draw the primary caret quad (task 8, spec §9). The pixel position comes from:
+        //   x = shaped_line.x_for_index(col)  — byte-column → x via ShapedLine→Deref→LineLayout
+        //   y = projection::row_top(viewport, row)  — logical-pixel row top
+        // An off-screen caret has `prepaint.caret == None`; we draw nothing (no panic).
+        if let Some(c) = &prepaint.caret {
+            if let Some(line) = prepaint.shaped.get(c.shaped_index) {
+                let row = prepaint.visible.start + c.shaped_index;
+                let y = projection::row_top(&prepaint.viewport, row);
+                // x_for_index returns Pixels (via ShapedLine's Deref to Arc<LineLayout>).
+                let x = line.x_for_index(c.col);
+                let origin = bounds.origin + gpui::point(x, Pixels::from(y));
+                let caret_bounds = gpui::Bounds {
+                    origin,
+                    size: gpui::size(Pixels::from(CARET_WIDTH_PX), line_height),
+                };
+                window.paint_quad(gpui::fill(caret_bounds, CARET_COLOR));
+            }
+        }
+        // Selection highlight quads arrive in task 9.
     }
 }
 
@@ -323,5 +377,28 @@ mod tests {
             n * 100
         );
         assert!(huge >= 1, "a non-empty doc shapes at least one line");
+    }
+
+    // GPU-free gate (task 8): the caret suppression logic is a pure range check — asserts that a
+    // caret on row 50 is correctly identified as outside a viewport showing rows [0, 10).
+    // The pixel x/y is not headlessly assertable (no GPU readback); this validates the decision.
+    #[test]
+    fn caret_hidden_when_outside_visible_window() {
+        // 100 lines, viewport shows rows [0, 10); a caret on row 50 must be off-screen.
+        let vp = Viewport {
+            scroll_top_lines: 0.0,
+            height: 200.0,
+            line_height: 20.0,
+            width: 800.0,
+        };
+        let vr = crate::projection::visible_rows(&vp, 100);
+        let caret_row = 50usize;
+        // The caret suppression check from prepaint: None when row is outside [start, end).
+        let visible = caret_row >= vr.start && caret_row < vr.end;
+        assert!(
+            !visible,
+            "row 50 must be hidden in [{}, {})",
+            vr.start, vr.end
+        );
     }
 }

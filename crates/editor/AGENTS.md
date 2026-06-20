@@ -47,6 +47,10 @@ scroll-into-view) and the thin GPUI element/view/input glue. It does NOT own syn
 Custom `Element` (`request_layout → prepaint → paint`, write-then-measure). View holds
 `Entity<Document>` + `ScrollState` + `FocusHandle`; `cx.observe(&document, …) → cx.notify()`.
 Keyboard via `actions!` + `on_key_down`; key → `text::Transaction` via `text::motion` + `Selection`.
+The caret quad is painted at `row_top` × the shaped line's byte-column→x; the caret cell
+comes from `projection::caret_cell` (maps selection head byte → `Point { row, col }`), and the
+pixel x comes from `shaped_line.x_for_index(col)` (via `ShapedLine`'s `Deref` to `Arc<LineLayout>`).
+The caret is suppressed (no draw, no panic) when the caret row is outside `[visible.start, visible.end)`.
 
 ### Real gpui `Element` API at rev `f99df1a1` (task 5 — recorded for tasks 8/9)
 
