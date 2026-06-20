@@ -32,6 +32,8 @@ pub fn scaffold(root: &Path, name: &str) -> Result<(), String> {
 
 /// Insert `- <name> — crates/<name>/AGENTS.md` under the "Crate index" heading (any level).
 fn insert_into_index(root: &Path, name: &str) -> Result<(), String> {
+    // Assumes the bullet is not already present (callers guard via `crate_dir.exists()`); this does
+    // not dedup, so calling it twice for the same name would append a duplicate bullet.
     let path = root.join("AGENTS.md");
     let body = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let line = format!("- {name} \u{2014} crates/{name}/AGENTS.md");
@@ -100,5 +102,22 @@ mod tests {
         assert!(root.join("crates/demo/AGENTS.md").is_file());
         // Charter has all required sections, and the crate is now indexed → preflight clean.
         assert_eq!(preflight::check(root), vec![]);
+    }
+
+    #[test]
+    fn scaffold_twice_errors() {
+        let d = skeleton();
+        let root = d.path();
+        scaffold(root, "demo").unwrap();
+        let err = scaffold(root, "demo").unwrap_err();
+        assert!(err.contains("already exists"), "got {err}");
+    }
+
+    #[test]
+    fn insert_into_index_without_heading_errors() {
+        let d = TempDir::new().unwrap();
+        std::fs::write(d.path().join("AGENTS.md"), "# C\n\nno index here\n").unwrap();
+        let err = insert_into_index(d.path(), "demo").unwrap_err();
+        assert!(err.contains("Crate index"), "got {err}");
     }
 }
