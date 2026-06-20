@@ -262,36 +262,12 @@ impl EditorView {
 
     /// Select left one grapheme (extend selection).
     fn on_select_left(&mut self, _: &SelectLeft, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(
-            |buf, sel| {
-                let head = buf.prev_grapheme_boundary(sel.primary().head);
-                lini_text::Selection::new(
-                    vec![lini_text::SelectionRange {
-                        anchor: sel.primary().anchor,
-                        head,
-                    }],
-                    0,
-                )
-            },
-            cx,
-        );
+        self.move_selection(crate::input::select_left, cx);
     }
 
     /// Select right one grapheme (extend selection).
     fn on_select_right(&mut self, _: &SelectRight, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(
-            |buf, sel| {
-                let head = buf.next_grapheme_boundary(sel.primary().head);
-                lini_text::Selection::new(
-                    vec![lini_text::SelectionRange {
-                        anchor: sel.primary().anchor,
-                        head,
-                    }],
-                    0,
-                )
-            },
-            cx,
-        );
+        self.move_selection(crate::input::select_right, cx);
     }
 
     /// Select up one row, extending the selection head while keeping the anchor.
