@@ -11,9 +11,11 @@ for performance, structure, and extensibility.
 ## Develop
 
 ```bash
-cargo xtask check   # fmt + clippy + test + governance preflight (the CI mirror)
+cargo xtask check   # fast local pre-push check: fmt + clippy + test + preflight
 cargo xtask book    # build the architecture book (requires mdbook)
 ```
+
+CI additionally runs build, commit-lint, coverage, and the book.
 
 ## Contributing
 
