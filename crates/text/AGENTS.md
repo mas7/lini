@@ -13,6 +13,8 @@ grapheme/line motion primitives), `Snapshot`, `ChangeSet`/`Section`, `Transactio
 anchoring is offset-based, remapped through `ChangeSet` (no separate `Anchor` type yet). Internals
 (rope wrapping, section encoding) stay private.
 
+The six conversions live on **both** `Buffer` and `Snapshot` (an off-thread snapshot can read *and* convert).
+
 `TextError` carries `LengthMismatch`, `MismatchedChangeSets`, `InvertLengthMismatch`, `NotCharBoundary`, and `InvalidRange` (the change-set algebra and edit chokepoint fail loud and recoverable).
 
 `ChangeSet::replace` is fallible (`-> Result<_, TextError>`); it returns `InvalidRange` when the range is malformed. `Transaction::edit` propagates this as `-> Result<_, TextError>`. `ChangeSet::compose` is fallible (`-> Result<_, TextError>`); it returns `MismatchedChangeSets` when `self.new_len() != other.old_len()`. `ChangeSet::invert` is fallible (`-> Result<_, TextError>`); it returns `InvertLengthMismatch` when `old`'s byte length doesn't match the change's declared old length. `ChangeSet::apply` is `-> Result<Rope, TextError>` (clones the rope and delegates to `apply_into`); `ChangeSet::apply_into(&mut Rope) -> Result<(), TextError>` mutates the rope in place. Both return `NotCharBoundary` when a Keep/Remove boundary falls mid-multibyte.
@@ -27,7 +29,7 @@ anchoring is offset-based, remapped through `ChangeSet` (no separate `Anchor` ty
 
 - All buffer mutation goes through `Buffer::apply(Transaction)` (the single edit chokepoint).
 - `Buffer::apply` is atomic — it applies into a rope clone and computes the inverse before committing, so a validation error leaves the buffer (rope, selection, version, history) untouched.
-- All unit conversions live in `buffer.rs` (the single conversion site); units never leak elsewhere.
+- All unit conversions live in one private module (`rope_ops`) over `&Rope`; `Buffer` and `Snapshot` both delegate — exactly one implementation. Units never leak elsewhere.
 - The six conversions are total — out-of-range inputs clamp to the nearest valid boundary (`point_to_byte` clamps `row` to a real line and `col` to that line's byte length); they never panic.
 - Never split a CRLF pair (ropey guarantees this; pinned by tests).
 - `ChangeSet::replace` rejects malformed ranges (`start>end` or `end>old_len`); char-boundary validation happens at apply time.
@@ -45,7 +47,7 @@ coalesced change-sets. Cheap `Snapshot` clones for off-thread reads.
 
 - Do NOT mutate the rope outside `apply`.
 - Do NOT materialize the whole rope to apply an edit — mutate the clone in place.
-- Do NOT add unit-conversion logic outside the single conversion site.
+- Do NOT add unit-conversion logic outside `rope_ops` (the single conversion site).
 - Do NOT depend on GPUI or any higher layer.
 
 ## How to extend

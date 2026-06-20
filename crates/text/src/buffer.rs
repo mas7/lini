@@ -40,6 +40,41 @@ impl Snapshot {
     pub fn byte_slice(&self, range: std::ops::Range<usize>) -> String {
         self.rope.byte_slice(range).chunks().collect()
     }
+
+    /// Byte offset → char index (total; clamps). See [`crate::Buffer::byte_to_char`].
+    pub fn byte_to_char(&self, byte: usize) -> usize {
+        crate::rope_ops::byte_to_char(&self.rope, byte)
+    }
+
+    /// Char index → byte offset (total; clamps).
+    pub fn char_to_byte(&self, ch: usize) -> usize {
+        crate::rope_ops::char_to_byte(&self.rope, ch)
+    }
+
+    /// Byte offset → UTF-16 code-unit index (total; clamps).
+    pub fn byte_to_utf16(&self, byte: usize) -> usize {
+        crate::rope_ops::byte_to_utf16(&self.rope, byte)
+    }
+
+    /// UTF-16 code-unit index → byte offset (total; clamps).
+    pub fn utf16_to_byte(&self, cu: usize) -> usize {
+        crate::rope_ops::utf16_to_byte(&self.rope, cu)
+    }
+
+    /// Byte offset → row/col `Point` (total; clamps).
+    pub fn byte_to_point(&self, byte: usize) -> lini_core::Point {
+        crate::rope_ops::byte_to_point(&self.rope, byte)
+    }
+
+    /// `Point` → byte offset (total; clamps).
+    pub fn point_to_byte(&self, p: lini_core::Point) -> usize {
+        crate::rope_ops::point_to_byte(&self.rope, p)
+    }
+
+    /// Number of Unicode-scalar (char) indices.
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
 }
 
 /// An editable text buffer backed by a rope.
@@ -71,50 +106,34 @@ impl Buffer {
         self.rope.len_chars()
     }
 
-    /// Byte offset → char index. Clamps `byte` to `[0, len_bytes]` (total; never panics).
+    /// Byte offset → char index (total; clamps).
     pub fn byte_to_char(&self, byte: usize) -> usize {
-        let byte = byte.min(self.rope.len_bytes());
-        self.rope.byte_to_char(byte)
+        crate::rope_ops::byte_to_char(&self.rope, byte)
     }
 
-    /// Char index → byte offset. Clamps `ch` to `[0, len_chars]` (total; never panics).
+    /// Char index → byte offset (total; clamps).
     pub fn char_to_byte(&self, ch: usize) -> usize {
-        let ch = ch.min(self.rope.len_chars());
-        self.rope.char_to_byte(ch)
+        crate::rope_ops::char_to_byte(&self.rope, ch)
     }
 
-    /// Byte offset → UTF-16 code-unit index. Clamps `byte` to `[0, len_bytes]`.
+    /// Byte offset → UTF-16 code-unit index (total; clamps).
     pub fn byte_to_utf16(&self, byte: usize) -> usize {
-        let byte = byte.min(self.rope.len_bytes());
-        self.rope.char_to_utf16_cu(self.rope.byte_to_char(byte))
+        crate::rope_ops::byte_to_utf16(&self.rope, byte)
     }
 
-    /// UTF-16 code-unit index → byte offset. Clamps `cu` to `[0, len_utf16]`.
+    /// UTF-16 code-unit index → byte offset (total; clamps).
     pub fn utf16_to_byte(&self, cu: usize) -> usize {
-        let cu = cu.min(self.rope.len_utf16_cu());
-        self.rope.char_to_byte(self.rope.utf16_cu_to_char(cu))
+        crate::rope_ops::utf16_to_byte(&self.rope, cu)
     }
 
-    /// Byte offset → row/col `Point` (`col` is the byte offset within the line). Clamps `byte`.
+    /// Byte offset → row/col `Point` (total; clamps).
     pub fn byte_to_point(&self, byte: usize) -> lini_core::Point {
-        let byte = byte.min(self.rope.len_bytes());
-        let row = self.rope.byte_to_line(byte);
-        let line_start = self.rope.line_to_byte(row);
-        lini_core::Point {
-            row,
-            col: byte - line_start,
-        }
+        crate::rope_ops::byte_to_point(&self.rope, byte)
     }
 
-    /// `Point` → byte offset. Clamps `row` to a real line and `col` to that line's byte length,
-    /// so the result is always a valid in-document byte offset (review H2; a fuzzy UI/IME point
-    /// snaps to a boundary rather than overrunning the line).
+    /// `Point` → byte offset (total; clamps).
     pub fn point_to_byte(&self, p: lini_core::Point) -> usize {
-        let last_line = self.rope.len_lines().saturating_sub(1);
-        let row = p.row.min(last_line);
-        let line_start = self.rope.line_to_byte(row);
-        let line_len = self.rope.line(row).len_bytes();
-        line_start + p.col.min(line_len)
+        crate::rope_ops::point_to_byte(&self.rope, p)
     }
 
     /// Number of lines (a trailing newline yields a final empty line, per ropey semantics).
@@ -440,5 +459,20 @@ mod tests {
         assert!(b.apply(tx).is_err());
         assert_eq!(b.text(), before); // untouched
         assert_eq!(b.version(), before_version); // version not bumped
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn snapshot_conversions_match_buffer(doc in "[a-zé€😀\n]{0,40}", probe in 0usize..120) {
+            let b = Buffer::new(&doc);
+            let s = b.snapshot();
+            proptest::prop_assert_eq!(b.byte_to_char(probe), s.byte_to_char(probe));
+            proptest::prop_assert_eq!(b.char_to_byte(probe), s.char_to_byte(probe));
+            proptest::prop_assert_eq!(b.byte_to_utf16(probe), s.byte_to_utf16(probe));
+            proptest::prop_assert_eq!(b.utf16_to_byte(probe), s.utf16_to_byte(probe));
+            proptest::prop_assert_eq!(b.byte_to_point(probe), s.byte_to_point(probe));
+            let p = lini_core::Point { row: probe, col: probe };
+            proptest::prop_assert_eq!(b.point_to_byte(p), s.point_to_byte(p));
+        }
     }
 }
