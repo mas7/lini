@@ -83,8 +83,14 @@ fn check_crate_charters(root: &Path, out: &mut Vec<Violation>) {
             )));
             continue;
         };
+        if body.contains("Copy this file to") {
+            out.push(Violation(format!(
+                "crate `{name}` charter is still the unfilled template (remove the 'Copy this file to' banner)"
+            )));
+        }
+        let titles = charter_titles(&body);
         for section in REQUIRED_CHARTER_SECTIONS {
-            if !body.contains(&format!("## {section}")) {
+            if !titles.contains(*section) {
                 out.push(Violation(format!(
                     "crate `{name}` charter is missing required section: ## {section}"
                 )));
@@ -116,6 +122,7 @@ fn check_root_index(root: &Path, out: &mut Vec<Violation>) {
 
 /// Index lists a crate ⇒ its charter must exist; a crate on disk ⇒ it must be in the index.
 fn reconcile_crates(root: &Path, listed: &[String], out: &mut Vec<Violation>) {
+    report_duplicates("crate", listed, out);
     for c in listed {
         if !root.join("crates").join(c).join("AGENTS.md").is_file() {
             out.push(Violation(format!(
@@ -140,6 +147,7 @@ fn reconcile_crates(root: &Path, listed: &[String], out: &mut Vec<Violation>) {
 
 /// Index lists a playbook ⇒ the file must exist; a *.md on disk ⇒ it must be in the index.
 fn reconcile_playbooks(root: &Path, listed: &[String], out: &mut Vec<Violation>) {
+    report_duplicates("playbook", listed, out);
     for p in listed {
         if !root
             .join("docs/workflows")
@@ -151,22 +159,31 @@ fn reconcile_playbooks(root: &Path, listed: &[String], out: &mut Vec<Violation>)
             )));
         }
     }
+    const PLAYBOOK_ALLOWLIST: &[&str] = &["README", "readme"];
     if let Ok(entries) = std::fs::read_dir(root.join("docs/workflows")) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("md") {
-                // a `*.md` path always has a file stem.
-                #[allow(clippy::expect_used, reason = "*.md paths always have a file stem")]
-                let stem = p
-                    .file_stem()
-                    .expect("md path has stem")
-                    .to_string_lossy()
-                    .to_string();
-                if !listed.contains(&stem) {
-                    out.push(Violation(format!(
-                        "playbook `{stem}` exists but is absent from the root index"
-                    )));
-                }
+            let is_md = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("md"))
+                .unwrap_or(false);
+            if !is_md {
+                continue;
+            }
+            #[allow(clippy::expect_used, reason = "*.md paths always have a file stem")]
+            let stem = p
+                .file_stem()
+                .expect("md path has stem")
+                .to_string_lossy()
+                .to_string();
+            if PLAYBOOK_ALLOWLIST.contains(&stem.as_str()) {
+                continue;
+            }
+            if !listed.contains(&stem) {
+                out.push(Violation(format!(
+                    "playbook `{stem}` exists but is absent from the root index"
+                )));
             }
         }
     }
@@ -178,6 +195,7 @@ fn reconcile_playbooks(root: &Path, listed: &[String], out: &mut Vec<Violation>)
 /// flags a missing section loudly instead of silently treating it as "zero entries".
 /// Each bullet's name is its first token, split on whitespace or em-dash (`- foo — desc` → `foo`).
 fn index_entries(body: &str, title: &str) -> Option<Vec<String>> {
+    let body = strip_fences(body);
     let mut entries = Vec::new();
     let mut in_section = false;
     let mut found = false;
@@ -211,6 +229,51 @@ fn heading_title(line: &str) -> Option<&str> {
         return None;
     }
     line[hashes..].strip_prefix(' ').map(str::trim)
+}
+
+/// Returns the markdown body with fenced code regions blanked out, so heading/bullet parsing
+/// never sees content inside ``` or ~~~ fences.
+fn strip_fences(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut in_fence = false;
+    for line in body.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            out.push('\n');
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The set of real ATX heading titles in a (fence-stripped) charter body.
+fn charter_titles(body: &str) -> std::collections::BTreeSet<String> {
+    let stripped = strip_fences(body);
+    stripped
+        .lines()
+        .filter_map(|l| heading_title(l.trim_start()).map(str::to_string))
+        .collect()
+}
+
+/// Report any value that appears more than once in `listed`.
+fn report_duplicates(kind: &str, listed: &[String], out: &mut Vec<Violation>) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut dup = std::collections::BTreeSet::new();
+    for x in listed {
+        if !seen.insert(x) {
+            dup.insert(x.clone());
+        }
+    }
+    for x in dup {
+        out.push(Violation(format!(
+            "root index lists {kind} `{x}` more than once (duplicate)"
+        )));
+    }
 }
 
 #[cfg(test)]
@@ -337,5 +400,62 @@ mod tests {
             vs.iter().any(|v| v.0.contains("Workflow playbooks")),
             "got {vs:?}"
         );
+    }
+
+    #[test]
+    fn substring_heading_does_not_satisfy_section() {
+        let mut body = String::from("## Purposefully wrong\n\nx\n");
+        for s in ["Public API contract","Allowed dependencies","Invariants","Patterns","Anti-patterns","How to extend","Tests"] {
+            body.push_str(&format!("## {s}\n\nx\n"));
+        }
+        let d = fixture(&[("foo", Some(&body))], &["foo"], &[]);
+        let vs = check(d.path());
+        assert!(vs.iter().any(|v| v.0.contains("foo") && v.0.contains("Purpose")), "got {vs:?}");
+    }
+
+    #[test]
+    fn unfilled_template_charter_is_rejected() {
+        let mut body = String::from("# `lini-foo` — Charter\n\n> Copy this file to `crates/<name>/AGENTS.md` and fill every section.\n\n");
+        for s in REQUIRED_CHARTER_SECTIONS { body.push_str(&format!("## {s}\n\n\n")); }
+        let d = fixture(&[("foo", Some(&body))], &["foo"], &[]);
+        let vs = check(d.path());
+        assert!(vs.iter().any(|v| v.0.contains("foo") && v.0.contains("template")), "got {vs:?}");
+    }
+
+    #[test]
+    fn fenced_index_heading_is_ignored() {
+        let d = TempDir::new().unwrap();
+        std::fs::write(
+            d.path().join("AGENTS.md"),
+            "# C\n\n```\n## Crate index\n- ghost — crates/ghost/AGENTS.md\n```\n\n## Index\n\n### Crate index\n\n### Workflow playbooks\n",
+        ).unwrap();
+        let vs = check(d.path());
+        assert!(!vs.iter().any(|v| v.0.contains("ghost")), "fenced heading leaked: {vs:?}");
+    }
+
+    #[test]
+    fn duplicate_index_entry_is_flagged() {
+        let d = TempDir::new().unwrap();
+        std::fs::write(
+            d.path().join("AGENTS.md"),
+            "# C\n\n## Index\n\n### Crate index\n\n### Workflow playbooks\n- add-a-crate — docs/workflows/add-a-crate.md\n- add-a-crate — docs/workflows/add-a-crate.md\n",
+        ).unwrap();
+        std::fs::create_dir_all(d.path().join("docs/workflows")).unwrap();
+        std::fs::write(d.path().join("docs/workflows/add-a-crate.md"), "x").unwrap();
+        let vs = check(d.path());
+        assert!(vs.iter().any(|v| v.0.contains("duplicate") && v.0.contains("add-a-crate")), "got {vs:?}");
+    }
+
+    #[test]
+    fn uppercase_md_orphan_is_flagged_and_readme_is_ignored() {
+        let d = TempDir::new().unwrap();
+        std::fs::write(d.path().join("AGENTS.md"), "# C\n\n## Index\n\n### Crate index\n\n### Workflow playbooks\n").unwrap();
+        let w = d.path().join("docs/workflows");
+        std::fs::create_dir_all(&w).unwrap();
+        std::fs::write(w.join("ghost.MD"), "x").unwrap();
+        std::fs::write(w.join("README.md"), "x").unwrap();
+        let vs = check(d.path());
+        assert!(vs.iter().any(|v| v.0.contains("ghost")), "uppercase orphan missed: {vs:?}");
+        assert!(!vs.iter().any(|v| v.0.contains("README")), "README falsely flagged: {vs:?}");
     }
 }
