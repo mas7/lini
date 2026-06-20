@@ -10,6 +10,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("preflight") => preflight::run(),
         Some("check") => cmd_check(),
+        Some("book") => cmd_book(),
         Some("new-crate") => match args.get(1) {
             Some(name) => {
                 let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -35,7 +36,20 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         None => {
-            eprintln!("usage: cargo xtask <preflight|check|new-crate>");
+            eprintln!("usage: cargo xtask <preflight|check|new-crate|book>");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Build the mdBook (requires `mdbook` on PATH).
+fn cmd_book() -> ExitCode {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let book = root.parent().unwrap().join("docs/book");
+    match Command::new("mdbook").arg("build").arg(&book).status() {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        _ => {
+            eprintln!("book: mdbook build failed (is `mdbook` installed?)");
             ExitCode::FAILURE
         }
     }
