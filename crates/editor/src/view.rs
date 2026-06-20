@@ -125,10 +125,17 @@ impl EditorView {
             row: vr.start,
             col: 0,
         });
-        let end = snap.point_to_byte(lini_core::Point {
-            row: vr.end,
-            col: 0,
-        });
+        // `point_to_byte` clamps a past-end row to the last line's start, so `vr.end` (an exclusive
+        // row index that reaches `len_lines` when the viewport includes the last line) would collapse
+        // the range — emptying it entirely for a single-line doc. Use `len_bytes` for that case.
+        let end = if vr.end >= snap.len_lines() {
+            snap.len_bytes()
+        } else {
+            snap.point_to_byte(lini_core::Point {
+                row: vr.end,
+                col: 0,
+            })
+        };
         start..end.max(start)
     }
 
@@ -898,15 +905,9 @@ mod tests {
                 .unwrap_or(false)
         });
         assert!(highlighted_on_open, "file should highlight on open");
-        // Force a re-highlight over the full document so the headless viewport (empty in tests,
-        // since prepaint never runs) covers the text — then assert a real (non-default) styled run,
-        // proving the cache isn't just gap-filling DEFAULT runs.
-        view.update(vcx, |v, cx| {
-            if let Some(s) = v.syntax.as_mut() {
-                let snap = v.document.read(cx).snapshot();
-                s.rehighlight(&snap, 0..snap.len_bytes());
-            }
-        });
+        // The production path (current_viewport_bytes -> highlight) must carry a real (non-default)
+        // styled run — not just gap-filling DEFAULT runs. This single-line doc's viewport reaches the
+        // last line, so it also guards `current_viewport_bytes` against collapsing to an empty range.
         let styled_on_open = view.read_with(vcx, |v, _| {
             v.syntax
                 .as_ref()
