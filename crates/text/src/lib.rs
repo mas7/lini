@@ -27,3 +27,5 @@ pub use selection::{Selection, SelectionRange};
 
 mod transaction;
 pub use transaction::{Origin, Transaction};
+
+mod motion;

@@ -92,6 +92,11 @@ impl Buffer {
         &self.selection
     }
 
+    /// A read-only reference to the underlying rope (crate-internal; used by `motion`).
+    pub(crate) fn rope(&self) -> &ropey::Rope {
+        &self.rope
+    }
+
     /// Apply a transaction — the single edit chokepoint. Records an undo step when
     /// `tx.add_to_history`. Returns the applied change so external owners can remap.
     pub fn apply(&mut self, tx: crate::Transaction) -> Result<crate::ChangeSet, crate::TextError> {
