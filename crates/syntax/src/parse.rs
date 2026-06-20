@@ -52,6 +52,12 @@ impl Syntax {
         self.tree = Some(tree);
         self.parsed_version = version;
     }
+
+    /// Drop the current tree so the next `reparse` is a full parse. Used when an edit's `ChangeSet`
+    /// is unavailable (undo/redo), where reusing the stale tree as `old_tree` would be incorrect.
+    pub fn clear_tree(&mut self) {
+        self.tree = None;
+    }
 }
 
 /// Reparse `text` (a `Snapshot`), reusing `old_tree` for subtree sharing. Feeds the rope

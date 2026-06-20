@@ -47,6 +47,8 @@ Currently used:
   text — D6)
 - `lini-config` (L1 — `Theme`, `default_dark_theme`; the editor renders themed, syntax-highlighted
   text — D6)
+- `tree-sitter` (external; pinned at the workspace rev — the `syntax` public API surfaces tree-sitter
+  types (`Query`/`Tree`/`InputEdit`), so the editor names them directly)
 - `gpui`, `gpui_platform` (the GPU framework; pinned at the workspace rev)
 - dev: `proptest`, `criterion`
 

@@ -90,6 +90,14 @@ impl EditorSyntax {
         true
     }
 
+    /// Invalidate the current tree (the next reparse becomes a full parse) and bump the generation
+    /// so any in-flight background parse is superseded. Used on undo/redo, which produce no
+    /// `ChangeSet` to interpolate the tree with.
+    pub fn invalidate(&mut self) {
+        self.syntax.clear_tree();
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Re-highlight `viewport` from the current tree (called on install and on scroll).
     pub fn rehighlight(&mut self, text: &Snapshot, viewport: std::ops::Range<usize>) {
         if let Some(tree) = self.syntax.tree() {

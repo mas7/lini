@@ -415,18 +415,34 @@ impl EditorView {
 
     /// Undo the most recent edit step.
     fn on_undo(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
-        self.document.update(cx, |doc, cx| {
-            doc.undo();
+        let changed = self.document.update(cx, |doc, cx| {
+            let changed = doc.undo();
             cx.notify();
+            changed
         });
+        if changed && self.syntax.is_some() {
+            if let Some(s) = self.syntax.as_mut() {
+                s.invalidate();
+            }
+            let after = self.document.read(cx).snapshot();
+            self.spawn_reparse(after, cx);
+        }
     }
 
     /// Redo the most recently undone edit step.
     fn on_redo(&mut self, _: &Redo, _window: &mut Window, cx: &mut Context<Self>) {
-        self.document.update(cx, |doc, cx| {
-            doc.redo();
+        let changed = self.document.update(cx, |doc, cx| {
+            let changed = doc.redo();
             cx.notify();
+            changed
         });
+        if changed && self.syntax.is_some() {
+            if let Some(s) = self.syntax.as_mut() {
+                s.invalidate();
+            }
+            let after = self.document.read(cx).snapshot();
+            self.spawn_reparse(after, cx);
+        }
     }
 
     /// Catch-all for printable characters that are not bound to an action.
@@ -882,6 +898,29 @@ mod tests {
                 .unwrap_or(false)
         });
         assert!(highlighted_on_open, "file should highlight on open");
+        // Force a re-highlight over the full document so the headless viewport (empty in tests,
+        // since prepaint never runs) covers the text — then assert a real (non-default) styled run,
+        // proving the cache isn't just gap-filling DEFAULT runs.
+        view.update(vcx, |v, cx| {
+            if let Some(s) = v.syntax.as_mut() {
+                let snap = v.document.read(cx).snapshot();
+                s.rehighlight(&snap, 0..snap.len_bytes());
+            }
+        });
+        let styled_on_open = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| {
+                    s.runs(0)
+                        .iter()
+                        .any(|r| r.style != lini_core::StyleId::DEFAULT)
+                })
+                .unwrap_or(false)
+        });
+        assert!(
+            styled_on_open,
+            "row 0 should carry a real (non-default) styled run on open"
+        );
         // Type inside the body; the edit path spawns a reparse.
         vcx.simulate_keystrokes("a");
         vcx.run_until_parked();
@@ -892,5 +931,40 @@ mod tests {
                 .unwrap_or(false)
         });
         assert!(has_runs, "an edit should keep a non-empty token cache");
+    }
+
+    #[gpui::test]
+    fn undo_rehighlights_to_the_reverted_text(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("fn main() {}"));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked(); // initial parse of the 12-byte line
+                                // Type a character (row 0 grows to 13 bytes), then undo (back to 12).
+        vcx.simulate_keystrokes("x");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("ctrl-z");
+        vcx.run_until_parked();
+        // After undo, the cache must tile the REVERTED 12-byte row 0 — not the stale 13-byte text.
+        let reverted_len = doc.read_with(vcx, |d, _| d.snapshot().len_bytes());
+        let total: u32 = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| s.runs(0).iter().map(|r| r.len).sum())
+                .unwrap_or(0)
+        });
+        assert_eq!(reverted_len, 12, "sanity: undo reverted the buffer");
+        assert_eq!(
+            total as usize, reverted_len,
+            "undo must re-highlight to the reverted text length"
+        );
     }
 }
