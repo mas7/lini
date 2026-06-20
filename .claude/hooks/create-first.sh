@@ -1,25 +1,38 @@
 #!/usr/bin/env bash
-# PreToolUse hook: block edits under crates/<X>/ when that crate's charter is missing.
-# Reads the tool call as JSON on stdin; exit 2 blocks the call.
-set -euo pipefail
-
-input="$(cat)"
-path="$(printf '%s' "$input" | python3 -c '
-import json, sys
+# PreToolUse hook: block Write/Edit/MultiEdit/NotebookEdit to a file under crates/<X>/ when that
+# crate's AGENTS.md charter is missing. Authoring the charter itself is always allowed.
+# All parsing/canonicalization is done in Python for portability (no bash-version dependency).
+# Reads the tool call as JSON on stdin; exit 2 blocks the call, exit 0 allows it.
+exec python3 -c '
+import json, os, sys
+root = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
 try:
     d = json.load(sys.stdin)
 except Exception:
-    print(""); sys.exit(0)
-print(d.get("tool_input", {}).get("file_path", ""))
-')"
-
-case "$path" in
-  */crates/*)
-    crate_dir="${path%%/crates/*}/crates/$(printf '%s' "${path#*/crates/}" | cut -d/ -f1)"
-    if [ ! -f "$crate_dir/AGENTS.md" ]; then
-      echo "BLOCKED (create-first): $crate_dir/AGENTS.md is missing. Per the Prime Directive, author the crate charter first (docs/workflows/add-a-crate.md) before editing crate source." >&2
-      exit 2
-    fi
-    ;;
-esac
-exit 0
+    sys.exit(0)
+ti = d.get("tool_input", {}) or {}
+paths = []
+if isinstance(ti.get("file_path"), str):
+    paths.append(ti["file_path"])
+if isinstance(ti.get("notebook_path"), str):
+    paths.append(ti["notebook_path"])
+for e in ti.get("edits", []) or []:
+    if isinstance(e, dict) and isinstance(e.get("file_path"), str):
+        paths.append(e["file_path"])
+crates = os.path.join(root, "crates") + os.sep
+for p in paths:
+    ap = p if os.path.isabs(p) else os.path.normpath(os.path.join(root, p))
+    if not ap.startswith(crates):
+        continue
+    crate = ap[len(crates):].split(os.sep, 1)[0]
+    charter = os.path.join(root, "crates", crate, "AGENTS.md")
+    if ap == charter:
+        continue  # authoring/repairing the charter is always allowed
+    if not os.path.isfile(charter):
+        sys.stderr.write(
+            "BLOCKED (create-first): crates/%s/AGENTS.md is missing. Per the Prime Directive, "
+            "author the crate charter first (docs/workflows/add-a-crate.md) before editing crate source.\n" % crate
+        )
+        sys.exit(2)
+sys.exit(0)
+' "${CLAUDE_PROJECT_DIR:-$(pwd)}"
