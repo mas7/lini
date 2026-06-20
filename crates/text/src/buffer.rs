@@ -27,6 +27,46 @@ impl Buffer {
         self.rope.len_bytes()
     }
 
+    /// Number of Unicode-scalar (char) indices.
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    /// Byte offset → char index.
+    pub fn byte_to_char(&self, byte: usize) -> usize {
+        self.rope.byte_to_char(byte)
+    }
+
+    /// Char index → byte offset.
+    pub fn char_to_byte(&self, ch: usize) -> usize {
+        self.rope.char_to_byte(ch)
+    }
+
+    /// Byte offset → UTF-16 code-unit index.
+    pub fn byte_to_utf16(&self, byte: usize) -> usize {
+        self.rope.char_to_utf16_cu(self.rope.byte_to_char(byte))
+    }
+
+    /// UTF-16 code-unit index → byte offset.
+    pub fn utf16_to_byte(&self, cu: usize) -> usize {
+        self.rope.char_to_byte(self.rope.utf16_cu_to_char(cu))
+    }
+
+    /// Byte offset → row/col `Point` (`col` is the byte offset within the line).
+    pub fn byte_to_point(&self, byte: usize) -> lini_core::Point {
+        let row = self.rope.byte_to_line(byte);
+        let line_start = self.rope.line_to_byte(row);
+        lini_core::Point {
+            row,
+            col: byte - line_start,
+        }
+    }
+
+    /// `Point` → byte offset.
+    pub fn point_to_byte(&self, p: lini_core::Point) -> usize {
+        self.rope.line_to_byte(p.row) + p.col
+    }
+
     /// Number of lines (a trailing newline yields a final empty line, per ropey semantics).
     pub fn len_lines(&self) -> usize {
         self.rope.len_lines()
@@ -195,6 +235,21 @@ mod tests {
         b.undo();
         assert_eq!(b.text(), "hello");
         assert_eq!(b.selection().primary().head, 5); // restored to before
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn byte_char_utf16_point_round_trip(doc in "[a-zé€😀\n]{0,60}") {
+            let b = Buffer::new(&doc);
+            for ci in 0..=b.len_chars() {
+                let byte = b.char_to_byte(ci);
+                proptest::prop_assert_eq!(b.byte_to_char(byte), ci);
+                let u16 = b.byte_to_utf16(byte);
+                proptest::prop_assert_eq!(b.utf16_to_byte(u16), byte);
+                let p = b.byte_to_point(byte);
+                proptest::prop_assert_eq!(b.point_to_byte(p), byte);
+            }
+        }
     }
 
     proptest::proptest! {
