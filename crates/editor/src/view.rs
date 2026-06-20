@@ -45,6 +45,8 @@ pub struct EditorView {
     /// The per-buffer syntax state: compiled query, highlight map, token cache, and generation
     /// counter. `None` for plain-text mode (unknown language or failed query compile).
     syntax: Option<EditorSyntax>,
+    /// The active theme, shared with the element each frame for per-run color resolution.
+    theme: Rc<Theme>,
     /// Frame-time histogram (pure, no clock) fed by the render callback. Used by the dev-hud
     /// overlay (`dev-hud` feature) to display p50/p99 latency. The clock read lives here (shell),
     /// keeping `core::latency` pure per spec D5.
@@ -80,6 +82,7 @@ impl EditorView {
     ) -> Self {
         cx.observe(&document, |_this, _doc, cx| cx.notify())
             .detach();
+        let theme = Rc::new(theme);
         let syntax = language.and_then(|l| match EditorSyntax::new(l, &theme) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -93,6 +96,7 @@ impl EditorView {
             focus: cx.focus_handle(),
             viewport_rows: Rc::new(Cell::new(1.0)),
             syntax,
+            theme,
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
             #[cfg(feature = "dev-hud")]
@@ -491,6 +495,15 @@ impl Render for EditorView {
             self.last_frame_start = Some(now);
         }
 
+        // Build a per-row run provider for the element. A cheap Rc clone of the token cache is
+        // captured in the closure so the element (which outlives `render`) owns the cache without
+        // requiring the element to borrow the view.
+        let theme = Rc::clone(&self.theme);
+        let syntax_runs: Option<crate::element::SyntaxRuns> =
+            self.syntax.as_ref().and_then(|s| s.cache()).map(|cache| {
+                Rc::new(move |row: usize| cache.runs(row).to_vec()) as crate::element::SyntaxRuns
+            });
+
         // `mut` is needed only when `dev-hud` is active (to append the HUD child); suppress the
         // lint when the feature is off so `-D warnings` stays clean.
         #[cfg_attr(not(feature = "dev-hud"), allow(unused_mut))]
@@ -525,6 +538,8 @@ impl Render for EditorView {
                 self.document.clone(),
                 self.scroll.top_lines,
                 Rc::clone(&self.viewport_rows),
+                syntax_runs,
+                theme,
             ));
         // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
         // shipped in normal builds). The HUD reads `frame_hist` which is fed above.

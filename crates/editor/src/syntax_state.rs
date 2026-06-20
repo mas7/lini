@@ -5,6 +5,7 @@
 use lini_config::Theme;
 use lini_syntax::{grammar, highlight, HighlightMap, LanguageId, Syntax, TokenCache, TokenRun};
 use lini_text::Snapshot;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ pub struct EditorSyntax {
     syntax: Syntax,
     query: Arc<tree_sitter::Query>,
     map: HighlightMap,
-    cache: Option<TokenCache>,
+    cache: Option<Rc<TokenCache>>,
     /// Bumped on every edit; a background reparse is stale if a newer generation exists.
     generation: Arc<AtomicUsize>,
 }
@@ -42,6 +43,11 @@ impl EditorSyntax {
             Some(c) => c.runs(row),
             None => &[],
         }
+    }
+
+    /// A cheap `Rc` clone of the current token cache (for the element's per-row run closure).
+    pub fn cache(&self) -> Option<Rc<TokenCache>> {
+        self.cache.clone()
     }
 
     /// Interpolate the tree across an edit and bump the generation (UI thread, cheap).
@@ -101,7 +107,13 @@ impl EditorSyntax {
     /// Re-highlight `viewport` from the current tree (called on install and on scroll).
     pub fn rehighlight(&mut self, text: &Snapshot, viewport: std::ops::Range<usize>) {
         if let Some(tree) = self.syntax.tree() {
-            self.cache = Some(highlight(tree, text, viewport, &self.query, &self.map));
+            self.cache = Some(Rc::new(highlight(
+                tree,
+                text,
+                viewport,
+                &self.query,
+                &self.map,
+            )));
         }
     }
 }

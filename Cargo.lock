@@ -2955,9 +2955,12 @@ dependencies = [
  "criterion",
  "gpui",
  "gpui_platform",
+ "lini-config",
  "lini-core",
+ "lini-syntax",
  "lini-text",
  "proptest 1.11.0",
+ "tree-sitter",
 ]
 
 [[package]]
