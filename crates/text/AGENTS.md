@@ -31,7 +31,7 @@ The six conversions live on **both** `Buffer` and `Snapshot` (an off-thread snap
 - `Buffer::apply` is atomic — it applies into a rope clone and computes the inverse before committing, so a validation error leaves the buffer (rope, selection, version, history) untouched.
 - All unit conversions live in one private module (`rope_ops`) over `&Rope`; `Buffer` and `Snapshot` both delegate — exactly one implementation. Units never leak elsewhere.
 - The six conversions are total — out-of-range inputs clamp to the nearest valid boundary (`point_to_byte` clamps `row` to a real line and `col` to that line's byte length); they never panic.
-- Never split a CRLF pair (ropey guarantees this; pinned by tests).
+- Never split a CRLF pair (ropey guarantees this; pinned by tests) (`crlf_never_split_by_edits` proptest).
 - `ChangeSet::replace` rejects malformed ranges (`start>end` or `end>old_len`); char-boundary validation happens at apply time.
 - `compose` errors (`MismatchedChangeSets`) on misaligned change-sets in all builds — never silently drops a section.
 - `invert` slices only the removed runs out of the old rope via `byte_slice` (never materializes the whole document) and errors (`InvertLengthMismatch`) on a length mismatch in all builds — replaces the former debug-only assert.

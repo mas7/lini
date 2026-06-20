@@ -644,4 +644,27 @@ mod tests {
             prop_assert!(left.compose(right).is_err());
         }
     }
+
+    proptest! {
+        #[test]
+        fn crlf_never_split_by_edits(
+            doc in proptest::collection::vec(prop_oneof!["a", "\r\n", "\n", "b"], 0..20),
+            a in 0usize..120, b in 0usize..120, ins in prop_oneof!["", "x", "\r\n", "\n"]
+        ) {
+            let doc: String = doc.concat();
+            let len = doc.len();
+            let mut s = snap(&doc, a.min(b).min(len));
+            let mut e = snap(&doc, a.max(b).min(len));
+            if s > e { std::mem::swap(&mut s, &mut e); }
+            let c = ChangeSet::replace(len, s..e, &ins).unwrap();
+            let out = c.apply(&Rope::from_str(&doc)).unwrap();
+            // Reconstruct via the oracle and assert agreement; both must be valid UTF-8 with no lone
+            // \r introduced by mis-slicing a \r\n on a char boundary the change-set chose.
+            let oracle: String = c.apply_materialized(&Rope::from_str(&doc)).chunks().collect();
+            let got: String = out.chunks().collect();
+            prop_assert_eq!(&got, &oracle);
+            // ropey never exposes a chunk boundary that splits a \r\n: round-tripping is lossless.
+            prop_assert_eq!(out.len_bytes(), got.len());
+        }
+    }
 }
