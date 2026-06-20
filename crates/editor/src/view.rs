@@ -146,8 +146,20 @@ impl EditorView {
     /// Interpolation already done by the caller via `syntax.on_edit`; this spawns an off-thread
     /// reparse over `after` and installs it on the main thread IF still current (spec §10).
     fn spawn_reparse(&mut self, after: Snapshot, cx: &mut Context<Self>) {
-        let Some(syntax) = self.syntax.as_ref() else {
+        if self.syntax.is_none() {
             return;
+        }
+        // Degraded mode: a pathological file renders plain — drop highlighting and skip the parse so the
+        // UI thread never blocks on the parser (spec §10).
+        if !lini_syntax::should_highlight(&after) {
+            if let Some(s) = self.syntax.as_mut() {
+                s.degrade();
+            }
+            cx.notify();
+            return;
+        }
+        let Some(syntax) = self.syntax.as_ref() else {
+            return; // unreachable given the is_none() check above; keeps the borrow clean (no unwrap)
         };
         let started = syntax.current_generation();
         let lang = syntax.language();
@@ -947,6 +959,35 @@ mod tests {
                 .unwrap_or(false)
         });
         assert!(has_runs, "an edit should keep a non-empty token cache");
+    }
+
+    #[gpui::test]
+    fn pathological_file_renders_plain(cx: &mut gpui::TestAppContext) {
+        // A single minified line over the long-line threshold must NOT be highlighted.
+        let big_line = "x".repeat(40 * 1024); // > MAX_LINE_BYTES (32 KiB)
+        let doc = cx.new(|_cx| Document::from_str(&big_line));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        // No token cache → runs(0) is empty (the element paints one foreground run = plain text).
+        let has_runs = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| !s.runs(0).is_empty())
+                .unwrap_or(false)
+        });
+        assert!(
+            !has_runs,
+            "a pathological file must render plain (no token runs)"
+        );
     }
 
     #[gpui::test]

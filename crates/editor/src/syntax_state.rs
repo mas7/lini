@@ -96,6 +96,14 @@ impl EditorSyntax {
         true
     }
 
+    /// Enter degraded (plain-text) mode: drop the token cache so the element renders plain, drop the
+    /// tree (a later return to highlightable does a full parse), and bump the generation to supersede
+    /// any in-flight parse. Used when a file becomes too large / has a too-long line to highlight.
+    pub fn degrade(&mut self) {
+        self.cache = None;
+        self.invalidate(); // clears the tree + bumps the generation
+    }
+
     /// Invalidate the current tree (the next reparse becomes a full parse) and bump the generation
     /// so any in-flight background parse is superseded. Used on undo/redo, which produce no
     /// `ChangeSet` to interpolate the tree with.
