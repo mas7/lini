@@ -10,5 +10,5 @@
 3. Map any new highlight scopes to existing theme tokens (no new hardcoded colors).
 4. Add a golden test: a sample source file → expected token/scope spans.
 
-**Checklist:** grammar + queries in assets · registry entry · scopes mapped to tokens · golden test
+**Checklist:** grammar + queries in assets · registry entry · scopes mapped to theme tokens · golden test
 · `add a language` not needing new code paths (data only).
