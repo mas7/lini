@@ -4,7 +4,14 @@
 set -euo pipefail
 
 input="$(cat)"
-path="$(printf '%s' "$input" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("tool_input",{}).get("file_path",""))')"
+path="$(printf '%s' "$input" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print(""); sys.exit(0)
+print(d.get("tool_input", {}).get("file_path", ""))
+')"
 
 case "$path" in
   */crates/*)
