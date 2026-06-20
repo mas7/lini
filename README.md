@@ -1,0 +1,25 @@
+# Lini
+
+Lini is a native, GPU-rendered, open-source IDE written in Rust — built as a reference masterpiece
+for performance, structure, and extensibility.
+
+> **Status:** Phase 0 (foundation + governance scaffold). v1 builds a fast editor, file explorer,
+> and search with Tree-sitter highlighting, a command palette, a customizable keymap, themes/
+> settings, and tabs/splits — macOS first. See the
+> [design spec](docs/superpowers/specs/2026-06-20-lini-core-ide-design.md).
+
+## Develop
+
+```bash
+cargo xtask check   # fmt + clippy + test + governance preflight (the CI mirror)
+cargo xtask book    # build the architecture book (requires mdbook)
+```
+
+## Contributing
+
+Read the root [`AGENTS.md`](AGENTS.md) (the Constitution) **first** — it is the binding source of
+truth, especially the Prime Directive. Common tasks have deterministic playbooks in
+[`docs/workflows/`](docs/workflows/).
+
+The original React/Vite design prototype is archived under
+[`design-reference/`](design-reference/) as the visual/behavioral spec.
