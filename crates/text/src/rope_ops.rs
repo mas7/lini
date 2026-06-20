@@ -4,6 +4,48 @@
 
 use ropey::Rope;
 
+/// A borrowed, zero-copy view into buffer text (a windowed read for rendering/search). Wraps a
+/// ropey `RopeSlice` without exposing it, so callers get `chunks()`/`Display`/`len_bytes` without
+/// allocating a `String` per read (review A6).
+pub struct TextSlice<'a>(ropey::RopeSlice<'a>);
+
+impl<'a> TextSlice<'a> {
+    /// Construct from a rope slice (crate-internal).
+    pub(crate) fn new(inner: ropey::RopeSlice<'a>) -> Self {
+        Self(inner)
+    }
+
+    /// The borrowed `&str` chunks of this slice, in order (no allocation).
+    pub fn chunks(&self) -> impl Iterator<Item = &str> {
+        self.0.chunks()
+    }
+
+    /// Length in bytes.
+    pub fn len_bytes(&self) -> usize {
+        self.0.len_bytes()
+    }
+}
+
+impl std::fmt::Display for TextSlice<'_> {
+    /// Render the slice by streaming its chunks (still no intermediate `String`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for chunk in self.0.chunks() {
+            f.write_str(chunk)?;
+        }
+        Ok(())
+    }
+}
+
+/// The text of `range` as a zero-copy slice.
+pub(crate) fn byte_slice(rope: &Rope, range: std::ops::Range<usize>) -> TextSlice<'_> {
+    TextSlice::new(rope.byte_slice(range))
+}
+
+/// The text of line `row` (including its trailing break) as a zero-copy slice.
+pub(crate) fn line(rope: &Rope, row: usize) -> TextSlice<'_> {
+    TextSlice::new(rope.line(row))
+}
+
 /// Byte offset → char index, clamped to `[0, len_bytes]`.
 pub(crate) fn byte_to_char(rope: &Rope, byte: usize) -> usize {
     rope.byte_to_char(byte.min(rope.len_bytes()))

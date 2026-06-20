@@ -31,14 +31,14 @@ impl Snapshot {
         self.rope.len_lines()
     }
 
-    /// The text of line `row` (including its trailing line break), as a `String`.
-    pub fn line(&self, row: usize) -> String {
-        self.rope.line(row).chunks().collect()
+    /// The text of line `row` (including its trailing line break), zero-copy.
+    pub fn line(&self, row: usize) -> crate::TextSlice<'_> {
+        crate::rope_ops::line(&self.rope, row)
     }
 
-    /// The text of a byte range. `range` ends must be on char boundaries.
-    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> String {
-        self.rope.byte_slice(range).chunks().collect()
+    /// The text of a byte range, zero-copy. `range` ends must be on char boundaries.
+    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> crate::TextSlice<'_> {
+        crate::rope_ops::byte_slice(&self.rope, range)
     }
 
     /// Byte offset → char index (total; clamps). See [`crate::Buffer::byte_to_char`].
@@ -146,15 +146,15 @@ impl Buffer {
         self.rope.chunks().collect::<String>()
     }
 
-    /// The text of line `row` (including its trailing line break, per ropey), as a `String`.
-    pub fn line(&self, row: usize) -> String {
-        self.rope.line(row).chunks().collect()
+    /// The text of line `row` (including its trailing line break, per ropey), zero-copy.
+    pub fn line(&self, row: usize) -> crate::TextSlice<'_> {
+        crate::rope_ops::line(&self.rope, row)
     }
 
-    /// The text of a byte range (a windowed read for rendering/search). `range` ends must be on
-    /// char boundaries.
-    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> String {
-        self.rope.byte_slice(range).chunks().collect()
+    /// The text of a byte range (a windowed read for rendering/search), zero-copy. `range` ends
+    /// must be on char boundaries.
+    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> crate::TextSlice<'_> {
+        crate::rope_ops::byte_slice(&self.rope, range)
     }
 
     /// The monotonic edit version.
@@ -367,12 +367,12 @@ mod tests {
     #[test]
     fn line_and_byte_slice_reads() {
         let b = Buffer::new("ab\ncd\nef");
-        assert_eq!(b.line(1), "cd\n");
-        assert_eq!(b.byte_slice(3..5), "cd");
+        assert_eq!(b.line(1).to_string(), "cd\n");
+        assert_eq!(b.byte_slice(3..5).to_string(), "cd");
         let snap = b.snapshot();
         assert_eq!(snap.len_lines(), 3);
-        assert_eq!(snap.line(2), "ef");
-        assert_eq!(snap.byte_slice(0..2), "ab");
+        assert_eq!(snap.line(2).to_string(), "ef");
+        assert_eq!(snap.byte_slice(0..2).to_string(), "ab");
     }
 
     #[test]
@@ -489,5 +489,22 @@ mod tests {
             let p = lini_core::Point { row: probe, col: probe };
             proptest::prop_assert_eq!(b.point_to_byte(p), s.point_to_byte(p));
         }
+    }
+
+    #[test]
+    fn textslice_is_zero_copy_and_displays() {
+        let b = Buffer::new("ab\ncd\nef");
+        let line = b.line(1);
+        assert_eq!(line.to_string(), "cd\n");
+        assert_eq!(line.len_bytes(), 3);
+        let slice = b.byte_slice(3..5);
+        assert_eq!(slice.to_string(), "cd");
+        // chunks() yields borrowed &str without allocating a String.
+        let joined: String = slice.chunks().collect();
+        assert_eq!(joined, "cd");
+        // Same surface on Snapshot.
+        let s = b.snapshot();
+        assert_eq!(s.line(2).to_string(), "ef");
+        assert_eq!(s.byte_slice(0..2).to_string(), "ab");
     }
 }

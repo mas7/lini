@@ -54,6 +54,7 @@ mod buffer;
 pub use buffer::{Buffer, Snapshot};
 
 mod rope_ops;
+pub use rope_ops::TextSlice;
 
 mod history;
 

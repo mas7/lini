@@ -9,9 +9,13 @@ selection, undo history, the single unit-conversion site, and grapheme/line moti
 
 `Buffer` (with `apply`, `undo`/`redo`, `snapshot`, the byte/char/utf16/`Point` conversions, and the
 grapheme/line motion primitives), `Snapshot`, `ChangeSet`/`Section`, `Transaction`/`Origin`,
-`Selection`/`SelectionRange`, and `TextError`. Undo/redo `History` is internal (driven via `Buffer`);
+`Selection`/`SelectionRange`, `TextSlice`, and `TextError`. Undo/redo `History` is internal (driven via `Buffer`);
 anchoring is offset-based, remapped through `ChangeSet` (no separate `Anchor` type yet). Internals
 (rope wrapping, section encoding) stay private.
+
+`line`/`byte_slice` return a zero-copy `TextSlice<'_>` (`chunks()`/`Display`/`len_bytes`) on both
+`Buffer` and `Snapshot`; `text()` still returns an owned `String`. `ropey::RopeSlice` is not
+exposed in the public API — it is wrapped inside `TextSlice`.
 
 The six conversions live on **both** `Buffer` and `Snapshot` (an off-thread snapshot can read *and* convert).
 
