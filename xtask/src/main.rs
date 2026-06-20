@@ -1,6 +1,8 @@
 //! Lini workspace dev task-runner. Run via `cargo xtask <subcommand>`.
 
+mod bench;
 mod commit_lint;
+mod coverage;
 mod new_crate;
 mod preflight;
 
@@ -43,12 +45,24 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("coverage") => {
+            let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            #[allow(
+                clippy::expect_used,
+                reason = "xtask always lives under the workspace root"
+            )]
+            let root = root.parent().expect("xtask is under the workspace root");
+            coverage::run(root)
+        }
+        Some("bench") => bench::run(),
         Some(other) => {
             eprintln!("xtask: unknown subcommand `{other}`");
             ExitCode::FAILURE
         }
         None => {
-            eprintln!("usage: cargo xtask <preflight|check|new-crate|book|commit-lint>");
+            eprintln!(
+                "usage: cargo xtask <preflight|check|new-crate|book|commit-lint|coverage|bench>"
+            );
             ExitCode::FAILURE
         }
     }
