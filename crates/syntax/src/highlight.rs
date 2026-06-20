@@ -89,39 +89,41 @@ pub fn highlight(
 
     let provider = RopeProvider(text);
     let mut it = cursor.captures(query, tree.root_node(), provider);
-    while let Some((m, _capture_index)) = it.next() {
-        for cap in m.captures {
-            let node = cap.node;
-            let style = map.get(cap.index as usize);
-            if style == StyleId::DEFAULT {
-                continue;
+    // `captures()` yields once PER capture, in document order; `capture_index` selects the relevant
+    // capture in this match. Process only that one — re-walking `m.captures` would re-process every
+    // capture k times (O(k²)) and break the document-order contract.
+    while let Some((m, capture_index)) = it.next() {
+        let cap = m.captures[*capture_index];
+        let node = cap.node;
+        let style = map.get(cap.index as usize);
+        if style == StyleId::DEFAULT {
+            continue;
+        }
+        let (mut s, e) = (node.start_byte().max(q_start), node.end_byte().min(q_end));
+        while s < e {
+            let row = text.byte_to_point(s).row;
+            if row < first_row || row >= first_row + row_count {
+                break;
             }
-            let (mut s, e) = (node.start_byte().max(q_start), node.end_byte().min(q_end));
-            while s < e {
-                let row = text.byte_to_point(s).row;
-                if row < first_row || row >= first_row + row_count {
-                    break;
-                }
-                let row_start = text.point_to_byte(lini_core::Point { row, col: 0 });
-                // point_to_byte clamps to valid lines, so for the last row of the document
-                // asking for row+1 returns the same row's start. Use doc_len instead when on
-                // the last row.
-                let row_end = if row + 1 < text.len_lines() {
-                    text.point_to_byte(lini_core::Point {
-                        row: row + 1,
-                        col: 0,
-                    })
-                } else {
-                    doc_len
-                };
-                let span_end = e.min(row_end);
-                if span_end == s {
-                    // empty span — skip to avoid infinite loop (shouldn't happen for valid nodes)
-                    break;
-                }
-                per_row[row - first_row].push((s - row_start, span_end - row_start, style));
-                s = span_end;
+            let row_start = text.point_to_byte(lini_core::Point { row, col: 0 });
+            // point_to_byte clamps to valid lines, so for the last row of the document
+            // asking for row+1 returns the same row's start. Use doc_len instead when on
+            // the last row.
+            let row_end = if row + 1 < text.len_lines() {
+                text.point_to_byte(lini_core::Point {
+                    row: row + 1,
+                    col: 0,
+                })
+            } else {
+                doc_len
+            };
+            let span_end = e.min(row_end);
+            if span_end == s {
+                // empty span — skip to avoid infinite loop (shouldn't happen for valid nodes)
+                break;
             }
+            per_row[row - first_row].push((s - row_start, span_end - row_start, style));
+            s = span_end;
         }
     }
 
@@ -258,5 +260,32 @@ mod tests {
             row0.iter().any(|r| r.style != StyleId::DEFAULT),
             "at least one styled run"
         );
+    }
+
+    /// Multi-capture patterns (`println!` fires the 2-capture `macro_invocation` rule; `Vec<u8>` the
+    /// multi-capture `type_arguments` rule) exercise the per-capture iteration path the single-capture
+    /// golden test misses. Every row's runs must still tile its glyph byte length exactly, across rows.
+    #[test]
+    fn multi_capture_patterns_tile_each_row_exactly() {
+        let src =
+            "fn main() {\n    let v: Vec<u8> = Vec::new();\n    println!(\"{}\", v.len());\n}";
+        let snap = Buffer::new(src).snapshot();
+        let tree = reparse(&snap, None, LanguageId::Rust, &|| false).unwrap();
+        let (lang, query_src) = grammar(LanguageId::Rust);
+        let query = tree_sitter::Query::new(&lang, query_src).unwrap();
+        let names: Vec<&str> = query.capture_names().to_vec();
+        let map = HighlightMap::build(&names, capture_resolver(&names));
+
+        let cache = highlight(&tree, &snap, 0..src.len(), &query, &map);
+        for (row, line) in src.split('\n').enumerate() {
+            let total: u32 = cache.runs(row).iter().map(|r| r.len).sum();
+            assert_eq!(
+                total as usize,
+                line.len(),
+                "row {row} runs must tile its glyph length"
+            );
+        }
+        // The macro row carries styled runs (the 2-capture pattern resolved without dropping bytes).
+        assert!(cache.runs(2).iter().any(|r| r.style != StyleId::DEFAULT));
     }
 }
