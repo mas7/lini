@@ -36,3 +36,10 @@ criterion = "0.8"
 # the non-Xcode / CI escape hatch.
 gpui          = { git = "https://github.com/zed-industries/zed", rev = "f99df1a155673598965d35b73528557cedcfe6f2" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "f99df1a155673598965d35b73528557cedcfe6f2", features = ["font-kit"] }
+
+# Syntax highlighting (Phase 3). tree-sitter core + grammars are pinned as ONE locked unit (ABI 15,
+# accepts 13-15); NEVER float a grammar via `cargo update` (an ABI mismatch panics at set_language).
+# Grammars vendor generated C compiled by their build.rs + cc (needs a C compiler — CI already has
+# one for gpui). The other 10 grammars land in task 15, pinned to versions confirmed ABI-compatible.
+tree-sitter      = "0.26"
+tree-sitter-rust = "0.24"   # VERIFY the latest ABI-15 build at implementation time
