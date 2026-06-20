@@ -72,6 +72,10 @@ Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `perf`, `ci`
 
 ### Crate index
 
+- text — crates/text/AGENTS.md
+
+- core — crates/core/AGENTS.md
+
 <!-- preflight keeps this list in exact sync with crates/*. No crates exist yet (Phase 0). -->
 
 ### Workflow playbooks

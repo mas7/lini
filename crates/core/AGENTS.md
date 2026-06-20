@@ -1,0 +1,39 @@
+# `lini-core` — Charter (AGENTS.md)
+
+## Purpose
+
+The shared, dependency-free position vocabulary used across Lini (positions, bias, offset
+newtypes). It owns NO rope, NO GPUI, NO I/O — only pure value types. Unit *conversion* logic
+(which needs the rope) lives in `text`, not here.
+
+## Public API contract
+
+`Point { row, col }` (`col` = byte offset within the line), `Bias { Left, Right }`, and the offset
+newtypes `ByteOffset`, `CharOffset`, `Utf16Offset`. All are `Copy` value types. Nothing else is `pub`.
+
+## Allowed dependencies
+
+None. `core` is layer L0 and depends on no other crate (internal or external) in Phase 1.
+
+## Invariants
+
+- Pure value types only; no rope, no GPUI, no I/O.
+- No unit *conversion* logic here — conversions need the rope and live in `text`'s single conversion site.
+
+## Patterns
+
+Small `Copy` structs/enums with derived traits (`Debug, Clone, Copy, PartialEq, Eq`, plus `Ord` where a
+total order is meaningful, e.g. `Point`).
+
+## Anti-patterns
+
+- Do NOT add rope / GPUI / I/O dependencies.
+- Do NOT add unit-conversion functions (those belong in `text`).
+
+## How to extend
+
+Position/geometry vocabulary additions go here as pure types. See `docs/workflows/add-a-crate.md`.
+
+## Tests
+
+Unit tests beside the types (e.g. `Point` ordering). Coverage ≥90% (the gate activates with this crate).

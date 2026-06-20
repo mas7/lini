@@ -1,0 +1,368 @@
+//! CodeMirror 6-style change sets: a sequence of sections describing a document edit, with
+//! position mapping, composition, and inversion.
+
+use lini_core::Bias;
+use ropey::Rope;
+
+/// One section of a change. Read in order, the sections transform the old document into the new one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Section {
+    /// Copy `n` bytes unchanged from old → new.
+    Keep(usize),
+    /// Insert this text into the new document (consumes no old bytes).
+    Insert(String),
+    /// Remove `n` bytes from the old document (produces no new bytes).
+    Remove(usize),
+}
+
+/// A document change as an ordered list of sections.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangeSet {
+    sections: Vec<Section>,
+}
+
+impl ChangeSet {
+    /// Build a change that replaces `old[range]` with `text` over a document of `old_len` bytes.
+    pub fn replace(old_len: usize, range: std::ops::Range<usize>, text: &str) -> Self {
+        let mut sections = Vec::new();
+        if range.start > 0 {
+            sections.push(Section::Keep(range.start));
+        }
+        if !text.is_empty() {
+            sections.push(Section::Insert(text.to_string()));
+        }
+        if range.end > range.start {
+            sections.push(Section::Remove(range.end - range.start));
+        }
+        if range.end < old_len {
+            sections.push(Section::Keep(old_len - range.end));
+        }
+        Self { sections }
+    }
+
+    /// The old-document byte length this change spans.
+    pub fn old_len(&self) -> usize {
+        self.sections
+            .iter()
+            .map(|s| match s {
+                Section::Keep(n) | Section::Remove(n) => *n,
+                Section::Insert(_) => 0,
+            })
+            .sum()
+    }
+
+    /// The new-document byte length this change produces.
+    pub fn new_len(&self) -> usize {
+        self.sections
+            .iter()
+            .map(|s| match s {
+                Section::Keep(n) => *n,
+                Section::Insert(t) => t.len(),
+                Section::Remove(_) => 0,
+            })
+            .sum()
+    }
+
+    /// Apply this change to a rope, producing the new rope.
+    pub fn apply(&self, rope: &Rope) -> Rope {
+        let src: String = rope.chunks().collect();
+        let mut out = String::with_capacity(self.new_len());
+        let mut old = 0usize;
+        for sec in &self.sections {
+            match sec {
+                Section::Keep(n) => {
+                    out.push_str(&src[old..old + n]);
+                    old += n;
+                }
+                Section::Insert(t) => out.push_str(t),
+                Section::Remove(n) => old += n,
+            }
+        }
+        Rope::from_str(&out)
+    }
+
+    /// Remap a byte position from the old document to the new one. A position strictly inside a
+    /// removed run collapses to the deletion point; at an insertion boundary, `bias` decides
+    /// whether it lands before (`Left`) or after (`Right`) the inserted text.
+    /// Assumes well-formed sections (at most one `Insert` per old offset, and an `Insert` precedes
+    /// a co-located `Remove`), as produced by `replace`/`compose`; hand-built change-sets that
+    /// violate this can yield surprising bias results.
+    pub fn map_pos(&self, pos: usize, bias: Bias) -> usize {
+        let mut old = 0usize;
+        let mut new = 0usize;
+        for sec in &self.sections {
+            match sec {
+                Section::Keep(n) => {
+                    if pos < old + n {
+                        return new + (pos - old);
+                    }
+                    old += n;
+                    new += n;
+                }
+                Section::Remove(n) => {
+                    if pos < old + n {
+                        return new;
+                    }
+                    old += n;
+                }
+                Section::Insert(t) => {
+                    if pos == old {
+                        return match bias {
+                            Bias::Left => new,
+                            Bias::Right => new + t.len(),
+                        };
+                    }
+                    new += t.len();
+                }
+            }
+        }
+        new
+    }
+
+    /// The inverse change: applying `self` to `old` then this inverse restores `old`.
+    /// `old` is the document `self` applies to (needed to recover removed text).
+    pub fn invert(&self, old: &ropey::Rope) -> ChangeSet {
+        debug_assert_eq!(
+            old.len_bytes(),
+            self.old_len(),
+            "invert: `old` rope length != change-set old_len"
+        );
+        let src: String = old.chunks().collect();
+        let mut sections = Vec::new();
+        let mut pos = 0usize;
+        for sec in &self.sections {
+            match sec {
+                Section::Keep(n) => {
+                    sections.push(Section::Keep(*n));
+                    pos += n;
+                }
+                Section::Insert(t) => sections.push(Section::Remove(t.len())),
+                Section::Remove(n) => {
+                    sections.push(Section::Insert(src[pos..pos + n].to_string()));
+                    pos += n;
+                }
+            }
+        }
+        ChangeSet { sections }
+    }
+
+    /// Combine `self` (old→mid) then `other` (mid→new) into a single change (old→new).
+    pub fn compose(self, other: ChangeSet) -> ChangeSet {
+        debug_assert_eq!(
+            self.new_len(),
+            other.old_len(),
+            "compose: mismatched change-sets (self.new_len != other.old_len)"
+        );
+        let a = self.sections;
+        let mut out: Vec<Section> = Vec::new();
+        let mut ai = 0usize;
+        let mut a_pos = 0usize; // bytes consumed within a[ai]
+
+        for b in other.sections {
+            match b {
+                Section::Insert(s) => {
+                    advance_over_removes(&a, &mut ai, &mut a_pos, &mut out);
+                    push_section(&mut out, Section::Insert(s));
+                }
+                Section::Keep(n) => consume_a(&a, &mut ai, &mut a_pos, n, true, &mut out),
+                Section::Remove(n) => consume_a(&a, &mut ai, &mut a_pos, n, false, &mut out),
+            }
+        }
+        advance_over_removes(&a, &mut ai, &mut a_pos, &mut out);
+        ChangeSet { sections: out }
+    }
+}
+
+/// Append `sec` to `out`, merging with the previous section when it has the same kind.
+fn push_section(out: &mut Vec<Section>, sec: Section) {
+    match sec {
+        Section::Keep(0) | Section::Remove(0) => {}
+        Section::Insert(ref s) if s.is_empty() => {}
+        Section::Keep(n) => match out.last_mut() {
+            Some(Section::Keep(m)) => *m += n,
+            _ => out.push(Section::Keep(n)),
+        },
+        Section::Remove(n) => match out.last_mut() {
+            Some(Section::Remove(m)) => *m += n,
+            _ => out.push(Section::Remove(n)),
+        },
+        Section::Insert(s) => match out.last_mut() {
+            Some(Section::Insert(t)) => t.push_str(&s),
+            _ => out.push(Section::Insert(s)),
+        },
+    }
+}
+
+/// Advance the `a` cursor past any `Remove` sections (emitting them to `out`) and past any
+/// fully-consumed Keep/Insert, so `a[ai]` (if any) has remaining Keep/Insert content.
+fn advance_over_removes(a: &[Section], ai: &mut usize, a_pos: &mut usize, out: &mut Vec<Section>) {
+    loop {
+        if *ai >= a.len() {
+            return;
+        }
+        match &a[*ai] {
+            Section::Remove(r) => {
+                push_section(out, Section::Remove(*r));
+                *ai += 1;
+                *a_pos = 0;
+            }
+            Section::Keep(k) if *a_pos >= *k => {
+                *ai += 1;
+                *a_pos = 0;
+            }
+            Section::Insert(s) if *a_pos >= s.len() => {
+                *ai += 1;
+                *a_pos = 0;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Consume `n` mid-document bytes from `a`, mapping them to `out`: kept-from-old bytes become
+/// Keep (if `keeping`) or Remove (if not); a-inserted bytes become Insert (if `keeping`) or vanish.
+fn consume_a(
+    a: &[Section],
+    ai: &mut usize,
+    a_pos: &mut usize,
+    mut n: usize,
+    keeping: bool,
+    out: &mut Vec<Section>,
+) {
+    while n > 0 {
+        advance_over_removes(a, ai, a_pos, out);
+        match &a[*ai] {
+            Section::Keep(k) => {
+                let t = n.min(*k - *a_pos);
+                push_section(
+                    out,
+                    if keeping {
+                        Section::Keep(t)
+                    } else {
+                        Section::Remove(t)
+                    },
+                );
+                *a_pos += t;
+                n -= t;
+            }
+            Section::Insert(s) => {
+                let t = n.min(s.len() - *a_pos);
+                if keeping {
+                    push_section(out, Section::Insert(s[*a_pos..*a_pos + t].to_string()));
+                }
+                *a_pos += t;
+                n -= t;
+            }
+            Section::Remove(_) => unreachable!("advance_over_removes leaves only Keep/Insert"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Snap a byte offset down to the nearest char boundary within `doc`.
+    fn snap(doc: &str, b: usize) -> usize {
+        let mut b = b.min(doc.len());
+        while !doc.is_char_boundary(b) {
+            b -= 1;
+        }
+        b
+    }
+
+    #[test]
+    fn apply_insert_delete_replace() {
+        let r = Rope::from_str("hello world");
+        let inserted: String = ChangeSet::replace(11, 0..0, "say ")
+            .apply(&r)
+            .chunks()
+            .collect();
+        assert_eq!(inserted, "say hello world");
+        let replaced: String = ChangeSet::replace(11, 6..11, "there")
+            .apply(&r)
+            .chunks()
+            .collect();
+        assert_eq!(replaced, "hello there");
+        let deleted: String = ChangeSet::replace(11, 5..11, "")
+            .apply(&r)
+            .chunks()
+            .collect();
+        assert_eq!(deleted, "hello");
+    }
+
+    #[test]
+    fn lengths() {
+        let c = ChangeSet::replace(11, 6..11, "there");
+        assert_eq!(c.old_len(), 11);
+        assert_eq!(c.new_len(), 6 + 5); // "hello " (6 bytes) + "there" (5 bytes)
+    }
+
+    proptest! {
+        #[test]
+        fn map_pos_monotonic_and_endpoints(doc in "[a-z]{0,40}", a in 0usize..40, b in 0usize..40, ins in "[a-z]{0,6}") {
+            let len = doc.len();
+            let (s, e) = (a.min(b).min(len), a.max(b).min(len));
+            let c = ChangeSet::replace(len, s..e, &ins);
+            prop_assert_eq!(c.map_pos(0, lini_core::Bias::Left), 0);
+            prop_assert_eq!(c.map_pos(len, lini_core::Bias::Right), c.new_len());
+            let mut prev = 0;
+            for p in 0..=len {
+                let m = c.map_pos(p, lini_core::Bias::Right);
+                prop_assert!(m >= prev, "map_pos not monotonic at {p}");
+                prev = m;
+            }
+        }
+
+        #[test]
+        fn compose_equals_sequential_apply(doc in "[a-z]{0,30}", s1 in 0usize..30, l1 in 0usize..6, ins1 in "[a-z]{0,4}", s2 in 0usize..30, l2 in 0usize..6, ins2 in "[a-z]{0,4}") {
+            let r0 = ropey::Rope::from_str(&doc);
+            let len0 = doc.len();
+            let a = ChangeSet::replace(len0, s1.min(len0)..(s1 + l1).min(len0), &ins1);
+            let r1 = a.apply(&r0);
+            let len1 = r1.len_bytes();
+            let b = ChangeSet::replace(len1, s2.min(len1)..(s2 + l2).min(len1), &ins2);
+            let r2_seq: String = b.apply(&r1).chunks().collect();
+            let r2_comp: String = a.clone().compose(b.clone()).apply(&r0).chunks().collect();
+            prop_assert_eq!(r2_seq, r2_comp);
+        }
+
+        #[test]
+        fn invert_round_trips(doc in "[a-z]{0,30}", s in 0usize..30, l in 0usize..6, ins in "[a-z]{0,4}") {
+            let r0 = ropey::Rope::from_str(&doc);
+            let len = doc.len();
+            let c = ChangeSet::replace(len, s.min(len)..(s + l).min(len), &ins);
+            let r1 = c.apply(&r0);
+            let back: String = c.invert(&r0).apply(&r1).chunks().collect();
+            prop_assert_eq!(back, doc);
+        }
+
+        #[test]
+        fn multibyte_invert_round_trips(doc in "[a-zé€😀]{0,30}", a in 0usize..160, b in 0usize..160, ins in "[a-zé€]{0,5}") {
+            let len = doc.len();
+            let mut s = snap(&doc, a.min(b));
+            let mut e = snap(&doc, a.max(b));
+            if s > e { std::mem::swap(&mut s, &mut e); }
+            let c = ChangeSet::replace(len, s..e, &ins);
+            let r0 = ropey::Rope::from_str(&doc);
+            let r1 = c.apply(&r0);
+            let back: String = c.invert(&r0).apply(&r1).chunks().collect();
+            prop_assert_eq!(back, doc);
+        }
+
+        #[test]
+        fn map_pos_keep_region_preserves_byte(doc in "[a-z]{1,40}", a in 0usize..40, b in 0usize..40, ins in "[a-z]{0,6}") {
+            let len = doc.len();
+            let (s, e) = (a.min(b).min(len), a.max(b).min(len));
+            let c = ChangeSet::replace(len, s..e, &ins);
+            let r1: String = c.apply(&ropey::Rope::from_str(&doc)).chunks().collect();
+            // Positions strictly inside the leading Keep region must map to the same byte in the new doc.
+            for p in 0..s {
+                let mp = c.map_pos(p, lini_core::Bias::Right);
+                prop_assert_eq!(r1.as_bytes()[mp], doc.as_bytes()[p], "byte mismatch at p={}", p);
+            }
+        }
+    }
+}

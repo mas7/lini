@@ -1,0 +1,5 @@
+//! `lini-core` — the dependency-free vocabulary (positions, bias, offsets) shared across Lini.
+//! See `AGENTS.md` for this crate's charter.
+
+pub mod position;
+pub use position::{Bias, ByteOffset, CharOffset, Point, Utf16Offset};

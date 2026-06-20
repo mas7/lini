@@ -1,0 +1,372 @@
+//! The text buffer (rope) and its read-only snapshot. The single edit chokepoint and the single
+//! unit-conversion site.
+
+use ropey::Rope;
+
+/// An immutable, cheap (O(1)) clone of a buffer's text + version, safe to read off-thread.
+#[derive(Clone)]
+pub struct Snapshot {
+    rope: ropey::Rope,
+    version: u64,
+}
+
+impl Snapshot {
+    /// The snapshot text as a `String`.
+    pub fn text(&self) -> String {
+        self.rope.chunks().collect()
+    }
+
+    /// Total length in bytes.
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    /// The buffer version this snapshot was taken at.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Number of lines.
+    pub fn len_lines(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    /// The text of line `row` (including its trailing line break), as a `String`.
+    pub fn line(&self, row: usize) -> String {
+        self.rope.line(row).chunks().collect()
+    }
+
+    /// The text of a byte range. `range` ends must be on char boundaries.
+    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> String {
+        self.rope.byte_slice(range).chunks().collect()
+    }
+}
+
+/// An editable text buffer backed by a rope.
+pub struct Buffer {
+    rope: Rope,
+    version: u64,
+    selection: crate::Selection,
+    history: crate::history::History,
+}
+
+impl Buffer {
+    /// Create a buffer from a string slice.
+    pub fn new(text: &str) -> Self {
+        Self {
+            rope: Rope::from_str(text),
+            version: 0,
+            selection: crate::Selection::cursor(0),
+            history: crate::history::History::default(),
+        }
+    }
+
+    /// Total length in bytes.
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    /// Number of Unicode-scalar (char) indices.
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    /// Byte offset → char index.
+    pub fn byte_to_char(&self, byte: usize) -> usize {
+        self.rope.byte_to_char(byte)
+    }
+
+    /// Char index → byte offset.
+    pub fn char_to_byte(&self, ch: usize) -> usize {
+        self.rope.char_to_byte(ch)
+    }
+
+    /// Byte offset → UTF-16 code-unit index.
+    pub fn byte_to_utf16(&self, byte: usize) -> usize {
+        self.rope.char_to_utf16_cu(self.rope.byte_to_char(byte))
+    }
+
+    /// UTF-16 code-unit index → byte offset.
+    pub fn utf16_to_byte(&self, cu: usize) -> usize {
+        self.rope.char_to_byte(self.rope.utf16_cu_to_char(cu))
+    }
+
+    /// Byte offset → row/col `Point` (`col` is the byte offset within the line).
+    pub fn byte_to_point(&self, byte: usize) -> lini_core::Point {
+        let row = self.rope.byte_to_line(byte);
+        let line_start = self.rope.line_to_byte(row);
+        lini_core::Point {
+            row,
+            col: byte - line_start,
+        }
+    }
+
+    /// `Point` → byte offset.
+    pub fn point_to_byte(&self, p: lini_core::Point) -> usize {
+        self.rope.line_to_byte(p.row) + p.col
+    }
+
+    /// Number of lines (a trailing newline yields a final empty line, per ropey semantics).
+    pub fn len_lines(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    /// The whole buffer text as a `String`.
+    pub fn text(&self) -> String {
+        self.rope.chunks().collect::<String>()
+    }
+
+    /// The text of line `row` (including its trailing line break, per ropey), as a `String`.
+    pub fn line(&self, row: usize) -> String {
+        self.rope.line(row).chunks().collect()
+    }
+
+    /// The text of a byte range (a windowed read for rendering/search). `range` ends must be on
+    /// char boundaries.
+    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> String {
+        self.rope.byte_slice(range).chunks().collect()
+    }
+
+    /// The monotonic edit version.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Replace the selection.
+    pub fn set_selection(&mut self, sel: crate::Selection) {
+        self.selection = sel;
+    }
+
+    /// The current selection.
+    pub fn selection(&self) -> &crate::Selection {
+        &self.selection
+    }
+
+    /// A read-only reference to the underlying rope (crate-internal; used by `motion`).
+    pub(crate) fn rope(&self) -> &ropey::Rope {
+        &self.rope
+    }
+
+    /// Take a cheap, immutable snapshot for off-thread reads (parse/search). The live buffer keeps
+    /// editing independently.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            rope: self.rope.clone(),
+            version: self.version,
+        }
+    }
+
+    /// Apply a transaction — the single edit chokepoint. Records an undo step when
+    /// `tx.add_to_history`. Returns the applied change so external owners can remap.
+    pub fn apply(&mut self, tx: crate::Transaction) -> Result<crate::ChangeSet, crate::TextError> {
+        let expected = self.rope.len_bytes();
+        if tx.changes.old_len() != expected {
+            return Err(crate::TextError::LengthMismatch {
+                expected,
+                got: tx.changes.old_len(),
+            });
+        }
+        let old_rope = self.rope.clone();
+        let selection_before = self.selection.clone();
+        self.rope = tx.changes.apply(&self.rope);
+        self.selection = match &tx.selection {
+            Some(s) => s.clone(),
+            None => selection_before.map(&tx.changes),
+        };
+        self.version += 1;
+        if tx.add_to_history {
+            let inverse = tx.changes.invert(&old_rope);
+            self.history.record(
+                tx.changes.clone(),
+                inverse,
+                selection_before,
+                self.selection.clone(),
+                tx.origin,
+            );
+        }
+        Ok(tx.changes)
+    }
+
+    /// Undo the most recent (coalesced) edit step. Returns `true` if something was undone.
+    pub fn undo(&mut self) -> bool {
+        if let Some((inverse, sel)) = self.history.undo() {
+            self.rope = inverse.apply(&self.rope);
+            self.selection = sel;
+            self.version += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Redo the most recently undone edit step. Returns `true` if something was redone.
+    pub fn redo(&mut self) -> bool {
+        if let Some((forward, sel)) = self.history.redo() {
+            self.rope = forward.apply(&self.rope);
+            self.selection = sel;
+            self.version += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl std::str::FromStr for Buffer {
+    type Err = std::convert::Infallible;
+
+    /// Create a buffer from a string slice.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self::new(s))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn reads_basics() {
+        let b = Buffer::new("héllo\nworld");
+        assert_eq!(b.text(), "héllo\nworld");
+        assert_eq!(b.len_bytes(), "héllo\nworld".len()); // é is 2 bytes
+        assert_eq!(b.len_lines(), 2);
+        assert_eq!(b.version(), 0);
+    }
+
+    #[test]
+    fn apply_edits_and_maps_selection() {
+        use crate::{Origin, Selection, Transaction};
+        let mut b = Buffer::new("hello world");
+        b.set_selection(Selection::cursor(11));
+        let tx = Transaction::edit(b.len_bytes(), 0..0, "say ", Origin::Type); // insert at start
+        let applied = b.apply(tx).unwrap();
+        assert_eq!(b.text(), "say hello world");
+        assert_eq!(b.selection().primary().head, 15); // 11 + 4
+        assert_eq!(applied.new_len(), 15);
+        assert_eq!(b.version(), 1);
+    }
+
+    #[test]
+    fn apply_rejects_length_mismatch() {
+        use crate::{Origin, Transaction};
+        let mut b = Buffer::new("hello");
+        let tx = Transaction::edit(99, 0..0, "x", Origin::Type); // wrong old_len
+        assert!(b.apply(tx).is_err());
+    }
+
+    #[test]
+    fn typing_coalesces_into_one_undo_step() {
+        use crate::{Origin, Transaction};
+        let mut b = Buffer::new("");
+        b.apply(Transaction::edit(0, 0..0, "a", Origin::Type))
+            .unwrap();
+        b.apply(Transaction::edit(1, 1..1, "b", Origin::Type))
+            .unwrap();
+        assert_eq!(b.text(), "ab");
+        assert!(b.undo());
+        assert_eq!(b.text(), ""); // both typed chars undone in one step
+        assert!(b.redo());
+        assert_eq!(b.text(), "ab");
+        assert!(b.undo());
+        assert_eq!(b.text(), "");
+        assert!(!b.undo()); // nothing left
+    }
+
+    #[test]
+    fn distinct_origin_splits_undo_steps() {
+        use crate::{Origin, Transaction};
+        let mut b = Buffer::new("");
+        b.apply(Transaction::edit(0, 0..0, "a", Origin::Type))
+            .unwrap();
+        b.apply(Transaction::edit(1, 1..1, "X", Origin::Paste))
+            .unwrap();
+        assert!(b.undo());
+        assert_eq!(b.text(), "a"); // only the paste
+        assert!(b.undo());
+        assert_eq!(b.text(), ""); // then the type
+    }
+
+    #[test]
+    fn undo_restores_selection() {
+        use crate::{Origin, Selection, Transaction};
+        let mut b = Buffer::new("hello");
+        b.set_selection(Selection::cursor(5));
+        b.apply(Transaction::edit(5, 0..0, "X", Origin::Paste))
+            .unwrap(); // insert at 0
+        assert_eq!(b.selection().primary().head, 6); // mapped past the insert
+        b.undo();
+        assert_eq!(b.text(), "hello");
+        assert_eq!(b.selection().primary().head, 5); // restored to before
+    }
+
+    #[test]
+    fn snapshot_is_independent_of_later_edits() {
+        use crate::{Origin, Transaction};
+        let mut b = Buffer::new("hello");
+        let snap = b.snapshot();
+        assert_eq!(snap.len_bytes(), 5);
+        assert_eq!(snap.version(), 0);
+        b.apply(Transaction::edit(5, 5..5, " world", Origin::Type))
+            .unwrap();
+        // The snapshot is readable from another thread and unaffected by the later edit.
+        let s = std::thread::spawn(move || snap.text()).join().unwrap();
+        assert_eq!(s, "hello");
+        assert_eq!(b.text(), "hello world");
+        assert_eq!(b.version(), 1);
+    }
+
+    #[test]
+    fn line_and_byte_slice_reads() {
+        let b = Buffer::new("ab\ncd\nef");
+        assert_eq!(b.line(1), "cd\n");
+        assert_eq!(b.byte_slice(3..5), "cd");
+        let snap = b.snapshot();
+        assert_eq!(snap.len_lines(), 3);
+        assert_eq!(snap.line(2), "ef");
+        assert_eq!(snap.byte_slice(0..2), "ab");
+    }
+
+    #[test]
+    fn apply_with_explicit_selection_overrides_mapping() {
+        use crate::{Origin, Selection, Transaction};
+        let mut b = Buffer::new("hello");
+        let mut tx = Transaction::edit(5, 5..5, "!", Origin::Command);
+        tx.selection = Some(Selection::cursor(0)); // explicit selection wins over auto-mapping
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "hello!");
+        assert_eq!(b.selection().primary().head, 0);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn byte_char_utf16_point_round_trip(doc in "[a-zé€😀\n]{0,60}") {
+            let b = Buffer::new(&doc);
+            for ci in 0..=b.len_chars() {
+                let byte = b.char_to_byte(ci);
+                proptest::prop_assert_eq!(b.byte_to_char(byte), ci);
+                let u16 = b.byte_to_utf16(byte);
+                proptest::prop_assert_eq!(b.utf16_to_byte(u16), byte);
+                let p = b.byte_to_point(byte);
+                proptest::prop_assert_eq!(b.point_to_byte(p), byte);
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn full_undo_restores_original(doc in "[a-z]{0,20}", inserts in proptest::collection::vec(("[a-z]{0,3}", 0usize..25), 0..6)) {
+            use crate::{Origin, Transaction};
+            let mut b = Buffer::new(&doc);
+            for (ins, at) in &inserts {
+                let len = b.len_bytes();
+                let pos = (*at).min(len);
+                // Origin::Command -> each is a distinct (non-coalesced) undo step.
+                b.apply(Transaction::edit(len, pos..pos, ins, Origin::Command)).unwrap();
+            }
+            while b.undo() {}
+            proptest::prop_assert_eq!(b.text(), doc);
+        }
+    }
+}
