@@ -9,12 +9,15 @@ user/layered settings, multiple themes, live reload, keymaps, or any UI (all Pha
 
 ## Public API contract
 
-- `Rgba { r, g, b, a }` (8-bit channels) — a parsed `#rrggbb`/`#rrggbbaa` color.
-- `ResolvedStyle { color: Rgba, bold: bool, italic: bool, underline: bool }`.
+- `Rgba { r, g, b, a }` (8-bit channels) — a parsed `#rrggbb`/`#rrggbbaa` color; `Rgba::rgb(r,g,b)`
+  and `Rgba::parse(literal, scope) -> Result<Rgba, ThemeError>`.
+- `ResolvedStyle { color: Rgba, bold: bool, italic: bool, underline: bool }` — derives `Default`.
 - `Theme` with `resolve(scope: &str) -> lini_core::StyleId` (longest-dotted-prefix, dot-boundary
   checked so `key` != `keyword`) and `style(StyleId) -> &ResolvedStyle`; `capture_names(...)`-free
   (the editor builds the HighlightMap, passing `Theme::resolve` as the resolver).
-- `default_dark_theme() -> Theme` — the bundled dark theme parsed from embedded TOML.
+- `ThemeBuilder::new(default_style) -> ThemeBuilder` — accumulates de-duplicated styles;
+  `intern(ResolvedStyle) -> StyleId`, `scope(&str, StyleId)`, `build() -> Theme`.
+- `default_dark_theme() -> Theme` — the bundled dark theme (full scope table added in Task 4).
 - `ThemeError` (thiserror) for TOML parse / malformed color failures.
 
 ## Allowed dependencies

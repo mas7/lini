@@ -3,7 +3,7 @@
 //! The full TOML schema and parse logic are implemented in Phase 3 Task 4.
 //! This module provides the `default_dark_theme()` function skeleton so the crate compiles.
 
-use crate::{ResolvedStyle, Rgba, Theme};
+use crate::{ResolvedStyle, Rgba, Theme, ThemeBuilder};
 
 /// Return the bundled default dark theme.
 ///
@@ -21,5 +21,5 @@ pub fn default_dark_theme() -> Theme {
         italic: false,
         underline: false,
     };
-    Theme::new(vec![default_style], std::collections::BTreeMap::new())
+    ThemeBuilder::new(default_style).build()
 }
