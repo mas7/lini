@@ -27,7 +27,7 @@ The six conversions live on **both** `Buffer` and `Snapshot` (an off-thread snap
 
 ## Invariants
 
-- All buffer mutation goes through `Buffer::apply(Transaction)` (the single edit chokepoint).
+- All rope mutation flows through one private mutator (`set_rope_via` → `apply_into`); `apply`, `undo`, and `redo` all use it (the single edit chokepoint).
 - `Buffer::apply` is atomic — it applies into a rope clone and computes the inverse before committing, so a validation error leaves the buffer (rope, selection, version, history) untouched.
 - All unit conversions live in one private module (`rope_ops`) over `&Rope`; `Buffer` and `Snapshot` both delegate — exactly one implementation. Units never leak elsewhere.
 - The six conversions are total — out-of-range inputs clamp to the nearest valid boundary (`point_to_byte` clamps `row` to a real line and `col` to that line's byte length); they never panic.

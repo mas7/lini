@@ -227,33 +227,34 @@ impl Buffer {
         Ok(tx.changes)
     }
 
+    /// The single rope-mutation path shared by `apply`, `undo`, and `redo`. Applies a change-set
+    /// in place via `apply_into` (so the chokepoint invariant holds literally) and bumps the
+    /// version. The change-sets stored in history are always well-formed, so this never errors in
+    /// practice; on the impossible error it leaves the rope untouched and reports failure.
+    fn set_rope_via(&mut self, change: &crate::ChangeSet, sel: crate::Selection) -> bool {
+        let mut new_rope = self.rope.clone();
+        if change.apply_into(&mut new_rope).is_err() {
+            return false;
+        }
+        self.rope = new_rope;
+        self.selection = sel;
+        self.version += 1;
+        true
+    }
+
     /// Undo the most recent (coalesced) edit step. Returns `true` if something was undone.
     pub fn undo(&mut self) -> bool {
-        if let Some((inverse, sel)) = self.history.undo() {
-            let Ok(r) = inverse.apply(&self.rope) else {
-                return false;
-            }; // refined in task 10
-            self.rope = r;
-            self.selection = sel;
-            self.version += 1;
-            true
-        } else {
-            false
+        match self.history.undo() {
+            Some((inverse, sel)) => self.set_rope_via(&inverse, sel),
+            None => false,
         }
     }
 
     /// Redo the most recently undone edit step. Returns `true` if something was redone.
     pub fn redo(&mut self) -> bool {
-        if let Some((forward, sel)) = self.history.redo() {
-            let Ok(r) = forward.apply(&self.rope) else {
-                return false;
-            }; // refined in task 10
-            self.rope = r;
-            self.selection = sel;
-            self.version += 1;
-            true
-        } else {
-            false
+        match self.history.redo() {
+            Some((forward, sel)) => self.set_rope_via(&forward, sel),
+            None => false,
         }
     }
 }
@@ -459,6 +460,20 @@ mod tests {
         assert!(b.apply(tx).is_err());
         assert_eq!(b.text(), before); // untouched
         assert_eq!(b.version(), before_version); // version not bumped
+    }
+
+    #[test]
+    fn undo_redo_route_through_apply_into() {
+        use crate::{Origin, Transaction};
+        // Behavioral pin: undo/redo via the private mutator yield the same results as before.
+        let mut b = Buffer::new("hello");
+        b.apply(Transaction::edit(5, 5..5, " world", Origin::Command).unwrap())
+            .unwrap();
+        assert_eq!(b.text(), "hello world");
+        assert!(b.undo());
+        assert_eq!(b.text(), "hello");
+        assert!(b.redo());
+        assert_eq!(b.text(), "hello world");
     }
 
     proptest::proptest! {
