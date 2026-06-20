@@ -146,3 +146,16 @@ fn allows_bash_command_outside_crates() {
         0
     );
 }
+
+#[test]
+fn blocks_bash_absolute_path_redirection() {
+    // An absolute path to a charterless crate written via shell redirection must be blocked.
+    // The old regex only matched tokens that began with `crates/`; an absolute-path prefix
+    // like `/Users/.../crates/ghost/src/lib.rs` evaded it. The fix captures the full token.
+    let abs_path = repo_root().join("crates/ghost/src/lib.rs");
+    let json = format!(
+        r#"{{"tool_input":{{"command":"echo x > {}"}}}}"#,
+        abs_path.display()
+    );
+    assert_eq!(run_hook(&json), 2);
+}

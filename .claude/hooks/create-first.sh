@@ -31,11 +31,15 @@ if isinstance(ti.get("notebook_path"), str):
 for e in ti.get("edits", []) or []:
     if isinstance(e, dict) and isinstance(e.get("file_path"), str):
         paths.append(e["file_path"])
-# Bash tool: scan the command for crates/<name>/... path tokens (shell redirection or any write).
+# Bash tool: scan the command for path tokens that contain crates/<name>/...
+# Capture the FULL token (including any absolute-path prefix) so that
+# `echo x > /abs/path/crates/ghost/f` is caught alongside `crates/ghost/f`.
+# A token is a maximal run of non-shell-separator chars; we keep only those
+# that contain `crates/` (case-insensitive) somewhere inside them.
 cmd = ti.get("command")
 if isinstance(cmd, str):
-    for m in re.finditer(r"(?:^|[\s=<>\"'(])((?:\./)?[Cc]rates/[^\s\"'<>|;&)]+)", cmd):
-        paths.append(m.group(1))
+    for m in re.finditer(r"[^\s\"'<>|;&)]*[Cc]rates/[^\s\"'<>|;&)]+", cmd):
+        paths.append(m.group(0))
 
 
 def realcase(p):

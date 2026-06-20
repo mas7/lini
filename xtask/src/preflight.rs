@@ -270,18 +270,37 @@ const CRATE_DEPS: &[(&str, &[&str])] = &[
     ("editor", &["core", "text", "syntax", "commands"]),
     (
         "workbench",
+        // AGENTS.md "L5 workbench → core, all services, editor, extension, gpui"
+        // "all services" = fs, config, syntax, search, commands (L1–L2 support crates).
         &[
             "core",
             "text",
             "fs",
             "config",
+            "syntax",
             "search",
             "commands",
             "editor",
             "extension",
         ],
     ),
-    ("lini", &["workbench", "editor", "config"]),
+    (
+        "lini",
+        // AGENTS.md "L6 lini (bin) → workbench, editor, services"
+        // "services" = fs, config, syntax, search, commands (L1–L2 support crates).
+        &[
+            "core",
+            "text",
+            "fs",
+            "config",
+            "syntax",
+            "search",
+            "commands",
+            "workbench",
+            "editor",
+            "extension",
+        ],
+    ),
 ];
 
 /// The allowed internal deps for `crate_name`, if it is a known crate.
@@ -318,6 +337,19 @@ fn layer_of(crate_name: &str) -> Option<u8> {
 /// Assert each crate's internal (`lini-*`) dependencies point to a strictly lower layer, and that
 /// each is named in the crate's charter "Allowed dependencies" section (doc<->Cargo drift).
 fn check_layering(root: &Path, out: &mut Vec<Violation>) {
+    // Load [workspace.dependencies] from the root Cargo.toml so workspace-inherited deps
+    // (e.g. `lini-text = { workspace = true }`) can be resolved to their effective package names.
+    let workspace_deps: Option<toml::Table> = std::fs::read_to_string(root.join("Cargo.toml"))
+        .ok()
+        .and_then(|s| s.parse::<toml::Table>().ok())
+        .and_then(|t| {
+            t.get("workspace")
+                .and_then(|w| w.as_table())
+                .and_then(|w| w.get("dependencies"))
+                .and_then(|d| d.as_table())
+                .cloned()
+        });
+
     let Ok(entries) = std::fs::read_dir(root.join("crates")) else {
         return;
     };
@@ -336,7 +368,7 @@ fn check_layering(root: &Path, out: &mut Vec<Violation>) {
         // Collect internal (`lini-*`) deps across all dependency tables (review H6).
         let mut internal_deps: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
-        collect_internal_deps(&manifest, &mut internal_deps);
+        collect_internal_deps(&manifest, workspace_deps.as_ref(), &mut internal_deps);
         if internal_deps.is_empty() {
             // No internal deps in any table — the layering law has no edge to check here.
             // NOTE (deliberate limitation): a crate absent from LAYERS but with no internal deps
@@ -387,16 +419,56 @@ fn check_layering(root: &Path, out: &mut Vec<Violation>) {
 /// `[target.'cfg(..)'.{dependencies,dev-dependencies,build-dependencies}]` as well as the three
 /// top-level tables. Each dep resolves to its package name: `package = "lini-…"` when present, else
 /// the table key (review H6: `[target.*]` tables and renamed deps both evaded the old scan).
-fn collect_internal_deps(manifest: &toml::Table, out: &mut std::collections::BTreeSet<String>) {
+///
+/// `workspace_deps` is the parsed `[workspace.dependencies]` table from the root `Cargo.toml`.
+/// It is used to resolve workspace-inherited renamed deps: when a dep has `workspace = true` and
+/// no local `package` key, the key is looked up in the workspace table to find its effective
+/// package name (which may carry a `lini-` prefix that local scan would otherwise miss).
+fn collect_internal_deps(
+    manifest: &toml::Table,
+    workspace_deps: Option<&toml::Table>,
+    out: &mut std::collections::BTreeSet<String>,
+) {
     /// Scan one `[*dependencies]` table, resolving each entry to its package name.
-    fn scan_table(t: &toml::Table, out: &mut std::collections::BTreeSet<String>) {
+    /// `workspace_deps`: the `[workspace.dependencies]` table for resolving `workspace = true` entries.
+    fn scan_table(
+        t: &toml::Table,
+        workspace_deps: Option<&toml::Table>,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
         for (key, val) in t {
-            // The effective package name is `package = "…"` if given, else the table key.
-            let pkg = val
+            // Resolve the effective package name.  Priority:
+            // 1. Local `package = "…"` → use that directly.
+            // 2. `workspace = true` (no local `package`) → look up the key in [workspace.dependencies]
+            //    and use ITS `package` value (or the key itself if no `package` there either).
+            // 3. Fall back to the table key.
+            //
+            // This ensures `lini-text = { workspace = true }` in a crate manifest is governed
+            // even when the workspace manifest carries the `package` rename; external deps like
+            // `ropey = { workspace = true }` have no `lini-` prefix and remain unflagged.
+            let is_workspace_inherited = val
+                .as_table()
+                .and_then(|d| d.get("workspace"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let local_package = val
                 .as_table()
                 .and_then(|d| d.get("package"))
-                .and_then(|p| p.as_str())
-                .unwrap_or(key.as_str());
+                .and_then(|p| p.as_str());
+            let pkg: &str = if let Some(lp) = local_package {
+                // Explicit local `package` always wins.
+                lp
+            } else if is_workspace_inherited {
+                // No local `package`; look in [workspace.dependencies] for this key.
+                workspace_deps
+                    .and_then(|wd| wd.get(key.as_str()))
+                    .and_then(|wv| wv.as_table())
+                    .and_then(|wt| wt.get("package"))
+                    .and_then(|p| p.as_str())
+                    .unwrap_or(key.as_str())
+            } else {
+                key.as_str()
+            };
             if let Some(internal) = pkg.strip_prefix("lini-") {
                 out.insert(internal.to_string());
             }
@@ -404,7 +476,7 @@ fn collect_internal_deps(manifest: &toml::Table, out: &mut std::collections::BTr
     }
     for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
         if let Some(t) = manifest.get(table_name).and_then(|d| d.as_table()) {
-            scan_table(t, out);
+            scan_table(t, workspace_deps, out);
         }
     }
     // Recurse into [target.'cfg(..)'.{...}] tables.
@@ -413,7 +485,7 @@ fn collect_internal_deps(manifest: &toml::Table, out: &mut std::collections::BTr
             if let Some(cfg_t) = cfg.as_table() {
                 for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
                     if let Some(t) = cfg_t.get(table_name).and_then(|d| d.as_table()) {
-                        scan_table(t, out);
+                        scan_table(t, workspace_deps, out);
                     }
                 }
             }
@@ -877,6 +949,81 @@ mod tests {
             !vs.iter()
                 .any(|v| v.0.contains("text") && v.0.contains("core")),
             "got {vs:?}"
+        );
+    }
+
+    /// Build a temp root with a workspace Cargo.toml declaring [workspace.dependencies],
+    /// and a crate whose Cargo.toml uses `{ workspace = true }` to inherit a dep.
+    /// `ws_deps_toml` is the body of the `[workspace.dependencies]` table (key = value lines).
+    /// `crate_cargo_deps_toml` is the body of the `[dependencies]` table in the crate manifest.
+    fn fixture_with_workspace_deps(
+        ws_deps_toml: &str,
+        crate_cargo_deps_toml: &str,
+        crate_name: &str,
+        charter_dep_mention: Option<&str>,
+    ) -> TempDir {
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        // Workspace Cargo.toml
+        let ws_toml = format!(
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.dependencies]\n{ws_deps_toml}\n"
+        );
+        std::fs::write(root.join("Cargo.toml"), ws_toml).unwrap();
+        // Crate directory
+        let cdir = root.join("crates").join(crate_name);
+        std::fs::create_dir_all(cdir.join("src")).unwrap();
+        let crate_toml = format!(
+            "[package]\nname = \"lini-{crate_name}\"\nversion=\"0.0.0\"\n\n[dependencies]\n{crate_cargo_deps_toml}\n"
+        );
+        std::fs::write(cdir.join("Cargo.toml"), crate_toml).unwrap();
+        // Charter
+        let mut charter = String::new();
+        for s in REQUIRED_CHARTER_SECTIONS {
+            charter.push_str(&format!("## {s}\n\n"));
+            if *s == "Allowed dependencies" {
+                if let Some(mention) = charter_dep_mention {
+                    charter.push_str(&format!("- {mention}\n\n"));
+                } else {
+                    charter.push_str("body\n\n");
+                }
+            } else {
+                charter.push_str("body\n\n");
+            }
+        }
+        std::fs::write(cdir.join("AGENTS.md"), charter).unwrap();
+        d
+    }
+
+    #[test]
+    fn workspace_inherited_renamed_internal_dep_is_governed() {
+        // Workspace manifest: `text = { package = "lini-text", path = "../text" }`
+        // Crate manifest: `text = { workspace = true }` (no local `package` key)
+        // Without Fix 3, scan_table sees key="text", no local package → pkg="text" → no lini- prefix → missed.
+        // With Fix 3, it looks up "text" in [workspace.dependencies], finds package="lini-text" → governs it.
+        let ws_deps = r#"text = { package = "lini-text", path = "../text" }"#;
+        let crate_deps = r#"text = { workspace = true }"#;
+        // core (L0) must NOT depend on text (L1): this is an upward violation.
+        let d = fixture_with_workspace_deps(ws_deps, crate_deps, "core", Some("lini-text"));
+        let vs = check_layering_only(d.path());
+        assert!(
+            vs.iter()
+                .any(|v| v.0.contains("core") && v.0.contains("text")),
+            "workspace-inherited rename evasion missed: {vs:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_inherited_external_dep_is_not_flagged() {
+        // `ropey = { workspace = true }` — workspace manifest has `ropey = "1.6"` (no `lini-` prefix).
+        // This must NOT be flagged as an internal dep.
+        let ws_deps = r#"ropey = "1.6""#;
+        let crate_deps = r#"ropey = { workspace = true }"#;
+        // Use "core" which has no internal deps here — so the only things to check are the external ones.
+        let d = fixture_with_workspace_deps(ws_deps, crate_deps, "core", None);
+        let vs = check_layering_only(d.path());
+        assert!(
+            !vs.iter().any(|v| v.0.contains("ropey")),
+            "external workspace dep falsely flagged: {vs:?}"
         );
     }
 
