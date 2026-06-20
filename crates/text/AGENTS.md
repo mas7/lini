@@ -15,7 +15,7 @@ anchoring is offset-based, remapped through `ChangeSet` (no separate `Anchor` ty
 
 `TextError` carries `LengthMismatch`, `MismatchedChangeSets`, `InvertLengthMismatch`, `NotCharBoundary`, and `InvalidRange` (the change-set algebra and edit chokepoint fail loud and recoverable).
 
-`ChangeSet::replace` is fallible (`-> Result<_, TextError>`); it returns `InvalidRange` when the range is malformed. `Transaction::edit` propagates this as `-> Result<_, TextError>`.
+`ChangeSet::replace` is fallible (`-> Result<_, TextError>`); it returns `InvalidRange` when the range is malformed. `Transaction::edit` propagates this as `-> Result<_, TextError>`. `ChangeSet::compose` is fallible (`-> Result<_, TextError>`); it returns `MismatchedChangeSets` when `self.new_len() != other.old_len()`.
 
 ## Allowed dependencies
 
@@ -29,6 +29,7 @@ anchoring is offset-based, remapped through `ChangeSet` (no separate `Anchor` ty
 - All unit conversions live in `buffer.rs` (the single conversion site); units never leak elsewhere.
 - Never split a CRLF pair (ropey guarantees this; pinned by tests).
 - `ChangeSet::replace` rejects malformed ranges (`start>end` or `end>old_len`); char-boundary validation happens at apply time.
+- `compose` errors (`MismatchedChangeSets`) on misaligned change-sets in all builds — never silently drops a section.
 
 ## Patterns
 

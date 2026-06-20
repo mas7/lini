@@ -38,14 +38,27 @@ impl History {
                 .unwrap_or(false);
         if coalesce {
             if let Some(prev) = self.undo.pop() {
-                self.undo.push(Entry {
-                    inverse: inverse.compose(prev.inverse),
-                    forward: prev.forward.compose(forward),
-                    selection_before: prev.selection_before,
-                    selection_after,
-                    origin,
-                });
-                return;
+                // On well-formed history these always compose; if they ever didn't, declining to
+                // coalesce keeps undo correct rather than corrupting it. (?-unreachable in practice.)
+                match (
+                    inverse.clone().compose(prev.inverse.clone()),
+                    prev.forward.clone().compose(forward.clone()),
+                ) {
+                    (Ok(new_inverse), Ok(new_forward)) => {
+                        self.undo.push(Entry {
+                            inverse: new_inverse,
+                            forward: new_forward,
+                            selection_before: prev.selection_before,
+                            selection_after,
+                            origin,
+                        });
+                        return;
+                    }
+                    _ => {
+                        // Restore the popped entry and fall through to push standalone.
+                        self.undo.push(prev);
+                    }
+                }
             }
         }
         self.undo.push(Entry {

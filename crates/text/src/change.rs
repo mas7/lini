@@ -162,12 +162,17 @@ impl ChangeSet {
     }
 
     /// Combine `self` (old→mid) then `other` (mid→new) into a single change (old→new).
-    pub fn compose(self, other: ChangeSet) -> ChangeSet {
-        debug_assert_eq!(
-            self.new_len(),
-            other.old_len(),
-            "compose: mismatched change-sets (self.new_len != other.old_len)"
-        );
+    ///
+    /// Returns [`TextError::MismatchedChangeSets`] when `self.new_len() != other.old_len()`
+    /// instead of the old debug-only assert, so a length mismatch can never silently drop a
+    /// section in release builds (review C2).
+    pub fn compose(self, other: ChangeSet) -> Result<ChangeSet, TextError> {
+        if self.new_len() != other.old_len() {
+            return Err(TextError::MismatchedChangeSets {
+                left_new: self.new_len(),
+                right_old: other.old_len(),
+            });
+        }
         let a = self.sections;
         let mut out: Vec<Section> = Vec::new();
         let mut ai = 0usize;
@@ -184,7 +189,7 @@ impl ChangeSet {
             }
         }
         advance_over_removes(&a, &mut ai, &mut a_pos, &mut out);
-        ChangeSet { sections: out }
+        Ok(ChangeSet { sections: out })
     }
 }
 
@@ -343,7 +348,7 @@ mod tests {
             let len1 = r1.len_bytes();
             let b = ChangeSet::replace(len1, s2.min(len1)..(s2 + l2).min(len1), &ins2).unwrap();
             let r2_seq: String = b.apply(&r1).chunks().collect();
-            let r2_comp: String = a.clone().compose(b.clone()).apply(&r0).chunks().collect();
+            let r2_comp: String = a.clone().compose(b.clone()).unwrap().apply(&r0).chunks().collect();
             prop_assert_eq!(r2_seq, r2_comp);
         }
 
@@ -410,5 +415,30 @@ mod tests {
     #[test]
     fn replace_accepts_valid_range() {
         assert!(ChangeSet::replace(11, 6..11, "there").is_ok());
+    }
+
+    #[test]
+    fn compose_mismatch_errors_not_silent_ok() {
+        // left produces 3 new bytes; right expects 5 old bytes -> mismatch.
+        let left = ChangeSet::replace(0, 0..0, "abc").unwrap(); // new_len 3
+        let right = ChangeSet::replace(5, 0..0, "z").unwrap(); // old_len 5
+        assert_eq!(
+            left.compose(right),
+            Err(TextError::MismatchedChangeSets {
+                left_new: 3,
+                right_old: 5
+            })
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn compose_never_silently_drops(doc in "[a-z]{0,20}", extra in 1usize..6) {
+            // A right change whose old_len deliberately exceeds left.new_len must Err, never Ok.
+            let left = ChangeSet::replace(doc.len(), 0..0, &doc).unwrap();
+            let bad_old = left.new_len() + extra;
+            let right = ChangeSet::replace(bad_old, 0..0, "q").unwrap();
+            prop_assert!(left.compose(right).is_err());
+        }
     }
 }
