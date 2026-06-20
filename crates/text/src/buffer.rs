@@ -157,7 +157,8 @@ impl Buffer {
     }
 
     /// Apply a transaction — the single edit chokepoint. Records an undo step when
-    /// `tx.add_to_history`. Returns the applied change so external owners can remap.
+    /// `tx.add_to_history`. Returns the applied change so external owners can remap. On any
+    /// validation error the buffer is left completely untouched (atomic).
     pub fn apply(&mut self, tx: crate::Transaction) -> Result<crate::ChangeSet, crate::TextError> {
         let expected = self.rope.len_bytes();
         if tx.changes.old_len() != expected {
@@ -166,17 +167,25 @@ impl Buffer {
                 got: tx.changes.old_len(),
             });
         }
-        let old_rope = self.rope.clone();
+        // Apply into a clone first: a NotCharBoundary error here leaves `self` untouched.
+        let mut new_rope = self.rope.clone();
+        tx.changes.apply_into(&mut new_rope)?;
+        // The inverse is also fallible; compute it before committing any state.
+        let inverse = if tx.add_to_history {
+            Some(tx.changes.invert(&self.rope)?)
+        } else {
+            None
+        };
+
+        // All fallible work done — commit.
         let selection_before = self.selection.clone();
-        let new_rope = tx.changes.apply(&self.rope)?; // refined in task 6
         self.rope = new_rope;
         self.selection = match &tx.selection {
             Some(s) => s.clone(),
             None => selection_before.map(&tx.changes),
         };
         self.version += 1;
-        if tx.add_to_history {
-            let inverse = tx.changes.invert(&old_rope)?;
+        if let Some(inverse) = inverse {
             self.history.record(
                 tx.changes.clone(),
                 inverse,
@@ -375,5 +384,23 @@ mod tests {
             while b.undo() {}
             proptest::prop_assert_eq!(b.text(), doc);
         }
+    }
+
+    #[test]
+    fn apply_is_atomic_on_validation_error() {
+        use crate::{ChangeSet, Origin, Transaction};
+        let mut b = Buffer::new("é"); // 2 bytes
+        let before = b.text();
+        let before_version = b.version();
+        // Hand-build a mid-char Keep that apply_into rejects; length still matches (2 bytes).
+        let tx = Transaction {
+            changes: ChangeSet::replace(2, 1..1, "x").unwrap(), // start=1 is mid-é -> NotCharBoundary at apply
+            selection: None,
+            origin: Origin::Command,
+            add_to_history: true,
+        };
+        assert!(b.apply(tx).is_err());
+        assert_eq!(b.text(), before); // untouched
+        assert_eq!(b.version(), before_version); // version not bumped
     }
 }
