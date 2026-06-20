@@ -3,9 +3,23 @@
 use anyhow::{bail, Context};
 use std::path::Path;
 
+/// A valid Cargo-compatible crate name: lowercase alphanumerics in dash-separated, non-empty segments.
+fn is_valid_crate_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('-').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+}
+
 /// Scaffold a new crate under `<root>/crates/<name>`: Cargo.toml, src/lib.rs, AGENTS.md (from the
 /// template), and insert it into the root AGENTS.md "Crate index". Returns an error on failure.
 pub fn scaffold(root: &Path, name: &str) -> anyhow::Result<()> {
+    if !is_valid_crate_name(name) {
+        bail!("invalid crate name `{name}` (must match ^[a-z0-9]+(-[a-z0-9]+)*$)");
+    }
     let crate_dir = root.join("crates").join(name);
     if crate_dir.exists() {
         bail!("crate `{name}` already exists");
@@ -139,5 +153,27 @@ mod tests {
         std::fs::write(d.path().join("AGENTS.md"), "# C\n\nno index here\n").unwrap();
         let err = insert_into_index(d.path(), "demo").unwrap_err();
         assert!(err.to_string().contains("Crate index"), "got {err}");
+    }
+
+    #[test]
+    fn rejects_invalid_names() {
+        let d = skeleton();
+        for bad in [
+            "my crate", "feat: x", "name/sub", "--x", "Name", "a--b", "-x", "x-",
+        ] {
+            assert!(scaffold(d.path(), bad).is_err(), "should reject `{bad}`");
+            assert!(
+                !d.path().join("crates").join(bad).exists(),
+                "must not create dir for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_valid_names() {
+        let d = skeleton();
+        for ok in ["core", "text", "source-control", "lsp2"] {
+            assert!(scaffold(d.path(), ok).is_ok(), "should accept `{ok}`");
+        }
     }
 }
