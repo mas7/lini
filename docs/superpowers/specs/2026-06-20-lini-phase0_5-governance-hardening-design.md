@@ -163,6 +163,23 @@ In `.github/`:
   from Claude Code; canonicalization is defense-in-depth) and keep the stateless existence semantics.
 - **Doc reconciliation drift** → the new commit-type cross-check test is itself a guard against re-divergence.
 
+## Execution decisions (recorded during Phase 0.5 implementation)
+
+**W2 — Layering guard implementation decisions:**
+1. The layering guard scans `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]`
+   sections of each crate's `Cargo.toml` — all three can carry internal `lini-*` deps and are equally
+   subject to the layering law.
+2. The "no declared layer" check is deliberately deferred to crates that have internal deps: a
+   forgotten leaf crate with no internal `lini-*` dependencies is unflagged but layering-irrelevant
+   (it cannot introduce an upward edge). Once such a crate grows an internal dep, it will be required
+   to appear in the `LAYERS` table.
+
+**W4 — Hook implementation decision:**
+The hook was implemented as a portable Python block embedded in a thin `bash` wrapper (`exec python3
+-c '...'`), rather than the bash `mapfile`-based draft in the plan. `mapfile` (process substitution
+with `< <(...)`) requires bash 4+, which is not available on macOS's default `/bin/bash` (version
+3.2). The Python approach runs on any system with Python 3 and has no bash-version dependency.
+
 ## 6. Open items for the plan
 
 - Exact pinned versions for `ropey`, `unicode-segmentation`, `thiserror`, `proptest`, `criterion`, `toml`,

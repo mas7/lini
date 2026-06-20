@@ -625,55 +625,50 @@ Expected: FAIL — `blocks_bare_relative_path`, `allows_authoring_the_charter_it
 
 - [ ] **Step 3: Rewrite the hook**
 
-Replace `.claude/hooks/create-first.sh` with:
+Replace `.claude/hooks/create-first.sh` with the portable Python-based implementation. Note: the
+`mapfile` (bash 4+ process substitution) approach in the original draft is unavailable on macOS's
+default `/bin/bash` (version 3.2), hence the Python design below:
 ```bash
 #!/usr/bin/env bash
 # PreToolUse hook: block Write/Edit/MultiEdit/NotebookEdit to a file under crates/<X>/ when that
 # crate's AGENTS.md charter is missing. Authoring the charter itself is always allowed.
+# All parsing/canonicalization is done in Python for portability (no bash-version dependency).
 # Reads the tool call as JSON on stdin; exit 2 blocks the call, exit 0 allows it.
-set -euo pipefail
-
-root="${CLAUDE_PROJECT_DIR:-$(pwd)}"
-input="$(cat)"
-
-# Extract every candidate path: tool_input.file_path, edits[*].file_path, notebook_path.
-mapfile -t paths < <(printf '%s' "$input" | python3 -c '
-import json, sys
+exec python3 -c '
+import json, os, sys
+root = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
 try:
     d = json.load(sys.stdin)
+# Fail-open on unparseable input: Claude Code always sends valid JSON, and a governance hook must not brick the session on a parse hiccup; a non-JSON payload is not a crate edit anyway.
 except Exception:
     sys.exit(0)
 ti = d.get("tool_input", {}) or {}
-out = []
-if isinstance(ti.get("file_path"), str): out.append(ti["file_path"])
-if isinstance(ti.get("notebook_path"), str): out.append(ti["notebook_path"])
+paths = []
+if isinstance(ti.get("file_path"), str):
+    paths.append(ti["file_path"])
+if isinstance(ti.get("notebook_path"), str):
+    paths.append(ti["notebook_path"])
 for e in ti.get("edits", []) or []:
-    if isinstance(e, dict) and isinstance(e.get("file_path"), str): out.append(e["file_path"])
-for p in out: print(p)
-')
-
-for path in "${paths[@]:-}"; do
-  [ -z "$path" ] && continue
-  # Normalize to an absolute path rooted at the project dir (no realpath: the file may not exist).
-  case "$path" in
-    /*) abs="$path" ;;
-    *)  abs="$root/${path#./}" ;;
-  esac
-  # Only govern paths inside THIS workspace's crates/ tree.
-  case "$abs" in
-    "$root"/crates/*)
-      rest="${abs#"$root"/crates/}"
-      crate="${rest%%/*}"
-      # Authoring/repairing the charter itself is always allowed.
-      [ "$abs" = "$root/crates/$crate/AGENTS.md" ] && continue
-      if [ ! -f "$root/crates/$crate/AGENTS.md" ]; then
-        echo "BLOCKED (create-first): crates/$crate/AGENTS.md is missing. Per the Prime Directive, author the crate charter first (docs/workflows/add-a-crate.md) before editing crate source." >&2
-        exit 2
-      fi
-      ;;
-  esac
-done
-exit 0
+    if isinstance(e, dict) and isinstance(e.get("file_path"), str):
+        paths.append(e["file_path"])
+# Only paths inside this workspace crates/ are governed; absolute paths to other trees are not ours. normpath collapses ".." BEFORE this check, so a charter-bearing crate name cannot be used as cover to reach a charterless one.
+crates = os.path.join(root, "crates") + os.sep
+for p in paths:
+    ap = p if os.path.isabs(p) else os.path.normpath(os.path.join(root, p))
+    if not ap.startswith(crates):
+        continue
+    crate = ap[len(crates):].split(os.sep, 1)[0]
+    charter = os.path.join(root, "crates", crate, "AGENTS.md")
+    if ap == charter:
+        continue  # authoring/repairing the charter is always allowed
+    if not os.path.isfile(charter):
+        sys.stderr.write(
+            "BLOCKED (create-first): crates/%s/AGENTS.md is missing. Per the Prime Directive, "
+            "author the crate charter first (docs/workflows/add-a-crate.md) before editing crate source.\n" % crate
+        )
+        sys.exit(2)
+sys.exit(0)
+' "${CLAUDE_PROJECT_DIR:-$(pwd)}"
 ```
 
 - [ ] **Step 4: Update the settings matcher (clarity)**
