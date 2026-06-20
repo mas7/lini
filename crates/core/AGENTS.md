@@ -6,10 +6,16 @@ The shared, dependency-free position vocabulary used across Lini (positions, bia
 newtypes). It owns NO rope, NO GPUI, NO I/O — only pure value types. Unit *conversion* logic
 (which needs the rope) lives in `text`, not here.
 
+Plus pure latency value types (`DurationNanos`, `LatencyHistogram`) — deterministic aggregation
+only; the clock is injected by callers, so `core` stays pure.
+
 ## Public API contract
 
 `Point { row, col }` (`col` = byte offset within the line), `Bias { Left, Right }`, and the offset
 newtypes `ByteOffset`, `CharOffset`, `Utf16Offset`. All are `Copy` value types. Nothing else is `pub`.
+
+`DurationNanos(u64)` and `LatencyHistogram` (`new`, `record`, `percentile`, `merge`, `count`) —
+log-bucketed, clock-free.
 
 ## Allowed dependencies
 
@@ -19,6 +25,9 @@ None. `core` is layer L0 and depends on no other crate (internal or external) in
 
 - Pure value types only; no rope, no GPUI, no I/O.
 - No unit *conversion* logic here — conversions need the rope and live in `text`'s single conversion site.
+- No clock reads: `core` never calls `Instant::now()`, `SystemTime::now()`, or any random source.
+  Latency types accept already-measured `DurationNanos` from callers, keeping this crate headlessly
+  testable and deterministic.
 
 ## Patterns
 
