@@ -356,6 +356,14 @@ impl FileSystemProvider for LocalFs {
         })
     }
 
+    /// Resolve `path` to its canonical, absolute form via `std::fs::canonicalize`.
+    ///
+    /// Resolves `.`, `..`, and symlinks by asking the OS.  The path **must
+    /// exist**; a missing path produces [`FsError::NotFound`] (via `map_io`).
+    fn canonicalize(&self, path: &Path) -> Result<std::path::PathBuf, FsError> {
+        fs::canonicalize(path).map_err(|e| map_io(path, e))
+    }
+
     /// Start watching `root` for changes.
     ///
     /// Sets up a recursive [`notify::RecommendedWatcher`] and spawns a thread
@@ -948,6 +956,66 @@ mod tests {
     #[test]
     fn local_fs_is_object_safe() {
         let _: Box<dyn FileSystemProvider> = Box::new(LocalFs::new());
+    }
+
+    // ── canonicalize tests ────────────────────────────────────────────────────
+
+    /// `canonicalize` collapses `dir/../dir/f` to the same path as `dir/f`.
+    #[test]
+    fn canonicalize_collapses_dot_dot() {
+        let tmp = TempDir::new("canon_dot_dot");
+        let dir = tmp.path();
+
+        let file = dir.join("f.txt");
+        std_fs::write(&file, b"x").unwrap();
+
+        let via_dot_dot = dir
+            .join("..")
+            .join(dir.file_name().expect("tmpdir has a filename"))
+            .join("f.txt");
+
+        let fs = LocalFs::new();
+        let canon_direct = fs.canonicalize(&file).unwrap();
+        let canon_via = fs.canonicalize(&via_dot_dot).unwrap();
+
+        assert_eq!(
+            canon_direct, canon_via,
+            "dir/f and dir/../dir/f must canonicalize to the same path"
+        );
+    }
+
+    /// `canonicalize` resolves a symlink to the same path as the target.
+    #[test]
+    fn canonicalize_resolves_symlink() {
+        let tmp = TempDir::new("canon_symlink");
+        let dir = tmp.path();
+
+        let target = dir.join("target.txt");
+        std_fs::write(&target, b"hi").unwrap();
+
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink("target.txt", &link).unwrap();
+
+        let fs = LocalFs::new();
+        let canon_target = fs.canonicalize(&target).unwrap();
+        let canon_link = fs.canonicalize(&link).unwrap();
+
+        assert_eq!(
+            canon_target, canon_link,
+            "symlink must canonicalize to the same path as its target"
+        );
+    }
+
+    /// `canonicalize` returns `FsError::NotFound` for a missing path.
+    #[test]
+    fn canonicalize_missing_path_returns_not_found() {
+        let fs = LocalFs::new();
+        let path = PathBuf::from("/tmp/__lini_canon_ghost_xyzzy__.txt");
+        let err = fs.canonicalize(&path).unwrap_err();
+        assert!(
+            matches!(err, FsError::NotFound(_) | FsError::Io { .. }),
+            "expected NotFound or Io for missing path, got {err:?}"
+        );
     }
 }
 

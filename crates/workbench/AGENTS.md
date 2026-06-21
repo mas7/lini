@@ -33,9 +33,11 @@ empty lib. The planned surface is documented here so the charter is complete on 
 
 **Planned public surface:**
 
-- `BufferStore` — `open(path, provider, cx) -> Entity<Document>` (deduplicated via path→entity
-  map), `save(path, cx) -> Task<Result<(), WorkbenchError>>` (snapshot → off-thread `lini-fs`
-  write → supersede-checked `mark_saved`), `is_dirty(path) -> bool`, `open_paths()`.
+- `BufferStore` — `open(path, cx) -> Entity<Document>` (provider supplied at construction;
+  deduplicated via canonicalized path→entity map — `LocalFs` uses `std::fs::canonicalize` to
+  resolve symlinks and case; `InMemoryFs` uses lexical normalization), `save(path, cx) ->
+  Task<Result<(), WorkbenchError>>` (snapshot → off-thread `lini-fs` write → supersede-checked
+  `mark_saved`), `is_dirty(path) -> bool`, `open_paths()`.
 - `Explorer` — the explorer GPUI view (`impl Render`), its tree `Element` (`ExplorerElement`
   implementing the three-method GPUI element lifecycle), and `rows_realized()` /
   `rows_realized_reset()` (exposed only under `#[cfg(any(test, feature = "perf-probe"))]`).
@@ -99,6 +101,11 @@ Permitted-but-not-yet-added (arrives in later phases):
 - **One buffer, N views:** the `BufferStore` enforces that a given canonical path maps to exactly
   one `Entity<Document>`. A second call to `open(path)` with the same path returns the existing
   entity. View state diverges; buffer state is shared via GPUI's entity model.
+  The cross-view re-render contract (an edit in one `EditorView` triggers `cx.notify()` which
+  causes every other view's render to see the updated buffer) is owned by `EditorView`'s
+  `cx.observe` + the edit-path `cx.notify()` call — not by `BufferStore`. `BufferStore`'s tests
+  prove shared STATE (same `entity_id`, shared rope); re-render propagation is tested in the
+  `EditorView` layer.
 - **No `unwrap`/`expect` in non-test code** except on a documented invariant (comment why).
 - **`lini-fs` owns disk IO; `lini-editor` owns the rope.** The workbench orchestrates between them
   but never reaches into the rope directly or issues raw `std::fs` calls.

@@ -110,7 +110,8 @@ impl BufferStore {
     ///
     /// # Steps
     ///
-    /// 1. Normalise `path` to a stable canonical key.
+    /// 1. Canonicalize `path` via the provider to a stable key (resolves `.`,
+    ///    `..`, and symlinks for `LocalFs`; lexical-absolute for `InMemoryFs`).
     /// 2. If the map already has a live entry (weak handle upgrades), return it.
     /// 3. Otherwise, read via the provider, detect the line-ending and language,
     ///    build a `Document::from_file`, register it, and return the new entity.
@@ -118,6 +119,8 @@ impl BufferStore {
     /// # Errors
     ///
     /// - [`WorkbenchError::Fs`] on any provider error (not-found, permission, …).
+    ///   Opening a non-existent path fails here because `canonicalize` requires
+    ///   the path to exist.
     /// - [`WorkbenchError::FileTooLarge`] when the provider returns
     ///   [`FileRead::Large`].
     pub fn open<C: gpui::AppContext>(
@@ -125,7 +128,8 @@ impl BufferStore {
         path: &Path,
         cx: &mut C,
     ) -> Result<Entity<Document>, WorkbenchError> {
-        let key = normalize_path(path);
+        // Canonicalize first — propagate the error for missing/unreadable paths.
+        let key = self.provider.canonicalize(path)?;
 
         // Fast path: the entry exists and the weak handle is still alive.
         if let Some(entry) = self.open.get(&key) {
@@ -135,15 +139,15 @@ impl BufferStore {
             // Weak handle dangled — fall through to re-read.
         }
 
-        // Read from the provider.
-        let file_read = self.provider.read(path)?;
+        // Read via the canonical path so we use the resolved path identity.
+        let file_read = self.provider.read(&key)?;
         let text = match file_read {
             FileRead::Text(t) => t,
             FileRead::Large { size } => return Err(WorkbenchError::FileTooLarge { size }),
         };
 
         let line_ending = LineEnding::detect(&text);
-        let language = language_for_path(path);
+        let language = language_for_path(&key);
 
         let doc = Document::from_file(key.clone(), text.as_str());
         let entity = cx.new(|_| doc);
@@ -162,8 +166,12 @@ impl BufferStore {
 
     /// Return the language detected at open time for `path`, if the file is
     /// currently open and the entry is live.
+    ///
+    /// Canonicalizes `path` for the lookup; falls back to lexical normalisation
+    /// if canonicalization fails (e.g. the file was deleted while its buffer
+    /// remains open).
     pub fn language(&self, path: &Path) -> Option<LanguageId> {
-        let key = normalize_path(path);
+        let key = self.resolve_key(path);
         let entry = self.open.get(&key)?;
         entry.doc.upgrade()?;
         entry.language
@@ -171,19 +179,39 @@ impl BufferStore {
 
     /// Return the line-ending style detected at open time for `path`, if the
     /// file is currently open and the entry is live.
+    ///
+    /// Canonicalizes `path` for the lookup; falls back to lexical normalisation
+    /// if canonicalization fails (e.g. the file was deleted while its buffer
+    /// remains open).
     pub fn line_ending(&self, path: &Path) -> Option<LineEnding> {
-        let key = normalize_path(path);
+        let key = self.resolve_key(path);
         let entry = self.open.get(&key)?;
         entry.doc.upgrade()?;
         Some(entry.line_ending)
     }
 
     /// Returns `true` when `path` has a live (upgradable) entry in the store.
+    ///
+    /// Canonicalizes `path` for the lookup; falls back to lexical normalisation
+    /// if canonicalization fails (e.g. the file was deleted while its buffer
+    /// remains open).
     pub fn is_open(&self, path: &Path) -> bool {
-        let key = normalize_path(path);
+        let key = self.resolve_key(path);
         self.open
             .get(&key)
             .is_some_and(|e| e.doc.upgrade().is_some())
+    }
+
+    /// Produce the map key for `path`.
+    ///
+    /// Tries `provider.canonicalize` first.  If that fails (e.g. the file was
+    /// deleted while its buffer is still open), falls back to the purely lexical
+    /// [`normalize_path`] so that the accessor keeps working for already-open
+    /// entries without propagating the error.
+    fn resolve_key(&self, path: &Path) -> PathBuf {
+        self.provider
+            .canonicalize(path)
+            .unwrap_or_else(|_| normalize_path(path))
     }
 
     /// Remove every entry whose weak handle no longer upgrades.
@@ -308,14 +336,14 @@ mod tests {
         );
     }
 
-    // ── Reopen after drop rebuilds the entity (new entity_id) ───────────────
+    // ── Reopen after drop rebuilds the entity (new entity_id, re-reads content) ─
 
     #[gpui::test]
     fn reopen_after_drop_gives_new_entity(cx: &mut gpui::TestAppContext) {
         let fs = Arc::new(InMemoryFs::new());
         seed(&fs, "/r/a.rs", "fn main() {}");
 
-        let mut store = make_store(fs);
+        let mut store = make_store(Arc::clone(&fs));
 
         let e1 = store.open(Path::new("/r/a.rs"), cx).unwrap();
         let first_id = e1.entity_id();
@@ -327,11 +355,24 @@ mod tests {
         // ref-count reaches zero and the weak handle stops upgrading.
         cx.run_until_parked();
 
+        // Mutate the file via the provider BEFORE reopening so that we can
+        // confirm the reopen actually re-reads from disk rather than replaying
+        // a cached buffer.
+        fs.write(Path::new("/r/a.rs"), b"fn main() { /* mutated */ }")
+            .unwrap();
+
         let e2 = store.open(Path::new("/r/a.rs"), cx).unwrap();
         assert_ne!(
             e2.entity_id(),
             first_id,
             "after all strong handles are dropped the next open must create a NEW entity"
+        );
+
+        // The new entity must reflect the mutated file contents.
+        let text = e2.read_with(cx, |d, _| d.snapshot().text());
+        assert!(
+            text.contains("mutated"),
+            "reopened buffer must contain the mutated content, got: {text:?}"
         );
     }
 
@@ -397,6 +438,10 @@ mod tests {
         struct LargeFileProvider;
 
         impl FileSystemProvider for LargeFileProvider {
+            fn canonicalize(&self, path: &Path) -> Result<PathBuf, FsError> {
+                // Return a lexical-absolute path; the stub has no real FS.
+                Ok(normalize_path(path))
+            }
             fn read(&self, _path: &Path) -> Result<FileRead, FsError> {
                 Ok(FileRead::Large {
                     size: 128 * 1024 * 1024,
@@ -476,5 +521,139 @@ mod tests {
 
         store.prune_dead();
         assert_eq!(store.open.len(), 0, "prune_dead must remove dead entries");
+    }
+
+    // ── InMemoryFs canonicalize: .. and . are collapsed ───────────────────────
+
+    #[test]
+    fn in_memory_fs_canonicalize_collapses_dot_dot() {
+        let fs = InMemoryFs::new();
+        // Seed the file so the path is "reachable" in principle.
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.write(Path::new("/r/a.rs"), b"fn x() {}").unwrap();
+
+        // /r/../r/a.rs  must collapse to /r/a.rs
+        let canon = fs
+            .canonicalize(Path::new("/r/../r/a.rs"))
+            .expect("canonicalize must succeed for a lexically valid path");
+        assert_eq!(
+            canon,
+            PathBuf::from("/r/a.rs"),
+            "InMemoryFs::canonicalize must collapse .."
+        );
+    }
+
+    #[test]
+    fn in_memory_fs_canonicalize_collapses_cur_dir() {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.write(Path::new("/r/a.rs"), b"fn x() {}").unwrap();
+
+        let canon = fs
+            .canonicalize(Path::new("/r/./a.rs"))
+            .expect("canonicalize must succeed");
+        assert_eq!(canon, PathBuf::from("/r/a.rs"));
+    }
+
+    // ── LocalFs dedup regression tests (real tmpdir) ──────────────────────────
+    //
+    // These prove that `BufferStore::open` keyed on the canonical path deduplicates
+    // paths that name the same file via different spellings.
+
+    /// Open `dir/a.rs` and `dir/../dir/a.rs` — must be the SAME entity.
+    #[gpui::test]
+    fn dot_dot_open_deduplicates(cx: &mut gpui::TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        // Create `a.rs` in the temp dir.
+        let file_path = dir.join("a.rs");
+        std::fs::write(&file_path, b"fn main() {}").unwrap();
+
+        let fs: Arc<dyn FileSystemProvider> = Arc::new(lini_fs::LocalFs::new());
+        let mut store = BufferStore::new(Arc::clone(&fs));
+
+        let e1 = store.open(&file_path, cx).unwrap();
+
+        // Construct dir/../dir/a.rs — different string, same inode.
+        let via_dot_dot = dir
+            .join("..")
+            .join(dir.file_name().expect("tmpdir has a file name"))
+            .join("a.rs");
+
+        let e2 = store.open(&via_dot_dot, cx).unwrap();
+
+        assert_eq!(
+            e1.entity_id(),
+            e2.entity_id(),
+            "dir/a.rs and dir/../dir/a.rs must deduplicate to ONE entity"
+        );
+    }
+
+    /// Open `dir/a.rs` and a symlink `dir/link.rs -> a.rs` — must be the SAME entity.
+    #[gpui::test]
+    fn symlink_open_deduplicates(cx: &mut gpui::TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        let file_path = dir.join("a.rs");
+        std::fs::write(&file_path, b"fn sym() {}").unwrap();
+
+        // Create a symlink: dir/link.rs -> a.rs
+        let link_path = dir.join("link.rs");
+        std::os::unix::fs::symlink("a.rs", &link_path).unwrap();
+
+        let fs: Arc<dyn FileSystemProvider> = Arc::new(lini_fs::LocalFs::new());
+        let mut store = BufferStore::new(Arc::clone(&fs));
+
+        let e1 = store.open(&file_path, cx).unwrap();
+        let e2 = store.open(&link_path, cx).unwrap();
+
+        assert_eq!(
+            e1.entity_id(),
+            e2.entity_id(),
+            "a.rs and link.rs (symlink to a.rs) must deduplicate to ONE entity"
+        );
+    }
+
+    /// On macOS (case-insensitive volume) open `dir/a.rs` and `dir/A.rs` —
+    /// must be the SAME entity.
+    ///
+    /// This test is guarded to macOS because case-insensitivity is a property of
+    /// the HFS+/APFS volume, not the OS.  On Linux with a case-sensitive FS these
+    /// would be two distinct files and the test is meaningless (so we skip it).
+    /// The symlink and `..` tests above already exercise the `canonicalize` path;
+    /// case-folding rides on the same `std::fs::canonicalize` call.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn case_different_open_deduplicates_on_macos(cx: &mut gpui::TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        let file_path = dir.join("a.rs");
+        std::fs::write(&file_path, b"fn case_test() {}").unwrap();
+
+        let upper_path = dir.join("A.rs");
+
+        // If the FS is case-sensitive, `A.rs` will not resolve to `a.rs` and
+        // opening it will fail.  In that case the dedup doesn't apply — skip.
+        // We detect this by checking whether the uppercase path exists after
+        // creating the lowercase one (on case-insensitive FS it does).
+        if !upper_path.exists() {
+            // Case-sensitive FS on macOS (rare but possible with custom volumes).
+            return;
+        }
+
+        let fs: Arc<dyn FileSystemProvider> = Arc::new(lini_fs::LocalFs::new());
+        let mut store = BufferStore::new(Arc::clone(&fs));
+
+        let e1 = store.open(&file_path, cx).unwrap();
+        let e2 = store.open(&upper_path, cx).unwrap();
+
+        assert_eq!(
+            e1.entity_id(),
+            e2.entity_id(),
+            "a.rs and A.rs must deduplicate on a case-insensitive macOS volume"
+        );
     }
 }

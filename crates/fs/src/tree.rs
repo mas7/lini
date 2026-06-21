@@ -959,6 +959,9 @@ mod tests {
         }
 
         impl FileSystemProvider for CountingFs {
+            fn canonicalize(&self, p: &Path) -> Result<PathBuf, FsError> {
+                self.inner.canonicalize(p)
+            }
             fn read_dir(&self, dir: &Path) -> Result<Vec<crate::DirEntry>, FsError> {
                 self.reads.fetch_add(1, Ordering::SeqCst);
                 self.inner.read_dir(dir)

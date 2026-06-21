@@ -383,6 +383,17 @@ impl FileSystemProvider for InMemoryFs {
         }
     }
 
+    /// Return the lexical-absolute canonical form of `path`.
+    ///
+    /// The in-memory filesystem has no OS backing, so symlinks do not exist and
+    /// case-folding is not applicable.  Lexical normalisation (collapsing `.`
+    /// and `..` to an absolute path) is therefore the canonical form within one
+    /// `InMemoryFs` session.  No existence check is performed — the subsequent
+    /// `read` will return [`FsError::NotFound`] for an unseeded path.
+    fn canonicalize(&self, path: &Path) -> Result<PathBuf, FsError> {
+        Self::normalise(path)
+    }
+
     fn watch(&self, _root: &Path) -> Result<WatchStream, FsError> {
         let (stream, tx) = WatchStream::channel();
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());

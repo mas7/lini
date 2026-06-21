@@ -11,7 +11,7 @@
 //! magic, no boxing of `Future`s, and no object-safety problems caused by
 //! generic return types.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{DirEntry, FileRead, FsError, Metadata, WatchStream};
 
@@ -70,6 +70,24 @@ pub trait FileSystemProvider: Send + Sync {
     ///
     /// Returns [`FsError::NotFound`] when the path does not exist.
     fn metadata(&self, path: &Path) -> Result<Metadata, FsError>;
+
+    /// Resolve `path` to a stable canonical key for the same on-disk entry.
+    ///
+    /// For [`crate::LocalFs`] this calls `std::fs::canonicalize`, which resolves
+    /// `.`, `..`, and **symlinks** to the absolute real path.  The path **must
+    /// exist** — `LocalFs::canonicalize` propagates [`FsError::NotFound`] for a
+    /// missing path, which is intentional: `BufferStore::open` only canonicalises
+    /// a file it is about to read, so a missing path should fail.
+    ///
+    /// For [`crate::InMemoryFs`] the in-memory model has no OS backing, so
+    /// lexical-absolute normalisation (collapsing `.`/`..`) is the canonical
+    /// form; the implementation never touches the real filesystem.
+    ///
+    /// # Object safety
+    ///
+    /// Returns a concrete `PathBuf`; no generics or `impl Trait`.  The method is
+    /// therefore object-safe and `Box<dyn FileSystemProvider>` remains valid.
+    fn canonicalize(&self, path: &Path) -> Result<PathBuf, FsError>;
 
     /// Start watching `root` for changes.
     ///
