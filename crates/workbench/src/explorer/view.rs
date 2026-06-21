@@ -205,14 +205,6 @@ impl ExplorerView {
         &self.workspace
     }
 
-    /// Mutable access to the underlying [`Workspace`].
-    ///
-    /// Exposed for tests and for the live watcher pump (Task 16) to install
-    /// event results without going through `apply_watch_events`.
-    pub fn workspace_mut(&mut self) -> &mut Workspace {
-        &mut self.workspace
-    }
-
     // ── Containing-directory resolution ───────────────────────────────────────
 
     /// Resolve the "containing directory" to use as the parent for a new entry.
