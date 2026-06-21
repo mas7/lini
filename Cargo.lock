@@ -3060,6 +3060,8 @@ dependencies = [
  "ignore",
  "lini-core",
  "notify",
+ "proptest 1.11.0",
+ "tempfile",
  "thiserror 2.0.18",
 ]
 

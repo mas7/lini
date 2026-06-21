@@ -19,12 +19,16 @@ pub mod error;
 pub mod local;
 pub mod memory;
 pub mod provider;
+pub mod tree;
 pub mod types;
 
 pub use error::FsError;
 pub use local::LocalFs;
 pub use memory::InMemoryFs;
 pub use provider::FileSystemProvider;
+pub use tree::{
+    Children, GitignoreMatcher, IgnoreMatcher, NoIgnore, Node, NodeId, VisibleRow, Workspace,
+};
 pub use types::{
     DirEntry, FileKind, FileRead, LineEnding, Metadata, WatchEvent, WatchKind, WatchStream,
     MAX_OPEN_BYTES,

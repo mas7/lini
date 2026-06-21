@@ -12,3 +12,7 @@ lini-core = { path = "../core" }
 notify.workspace = true
 ignore.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile = "3"
