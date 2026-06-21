@@ -54,13 +54,15 @@ jobs:
         # above). An ABI mismatch between tree-sitter core and any grammar crate surfaces as a
         # set_language failure and is caught by lini-syntax's golden integration tests
         # (*_grammar_loads_without_abi_panic); lini-syntax is covered by cargo build/test --workspace.
-        run: cargo build --workspace
+        # --locked enforces the committed Cargo.lock: CI fails if any dependency would float, which is
+        # what keeps the grammars (and all deps) pinned as the "one locked unit" the workspace requires.
+        run: cargo build --workspace --locked
       - name: Test
         # gpui::test annotated smokes run headlessly via gpui_platform's headless test context
         # (no display required). The deterministic projection/gate tests (prepaint_shapes_only_visible_rows)
         # also run headlessly. Wall-clock 120 Hz criterion benches are NOT run in CI — they are
         # informational (flaky on shared runners) and validated manually on ProMotion hardware.
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: Governance preflight
         run: cargo xtask preflight
       - name: Coverage

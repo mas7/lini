@@ -20,6 +20,7 @@ coverage/
 # Rust
 /target
 **/*.rs.bk
+**/*.bak
 
 # Subagent worktrees (created under .claude/ by the agent harness; transient)
 .claude/worktrees/

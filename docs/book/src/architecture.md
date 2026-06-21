@@ -3,9 +3,9 @@
 Lini is a Cargo workspace whose layers are compiler-enforced (an upward import does not compile):
 
 - **core** (L0) — base types, errors, position units, latency instrumentation (pure value types — `DurationNanos`/`LatencyHistogram`; landed in Phase 1.5).
-- **text / fs / config** (L1) — rope `Buffer` + `Transaction`/`ChangeSet`/`Snapshot`/`Selection`/undo; filesystem provider; layered config. `config` provides `Theme` (scope→`StyleId` resolution, `ResolvedStyle`/`Rgba`) and the bundled `default_dark_theme()`.
-- **syntax / search / commands** (L2) — Tree-sitter highlighting (Phase 3, shipped); ripgrep + fuzzy search; command registry. `syntax` owns the language registry (12 `LanguageId` variants, 11 grammar crates), incremental `reparse`, viewport-bounded `highlight`, `HighlightMap`, and `TokenCache`; it is theme-agnostic. `EditorSyntax` (scheduling + shaping seam) lives in `editor`, not here.
-- **extension** (L3) — contribution registry + WASM (wasmtime/WIT) sandbox.
+- **text / fs / config** (L1) — rope `Buffer` + `Transaction`/`ChangeSet`/`Snapshot`/`Selection`/undo; filesystem provider; layered config. `config` provides `Theme` (scope→`StyleId` resolution, `ResolvedStyle`/`Rgba`) and the bundled `default_dark_theme()`. (`fs` is a **reserved** layer slot — built in Phase 4.)
+- **syntax / search / commands** (L2) — Tree-sitter highlighting (Phase 3, shipped); ripgrep + fuzzy search; command registry. `syntax` owns the language registry (12 `LanguageId` variants, 11 grammar crates), incremental `reparse`, viewport-bounded `highlight`, `HighlightMap`, and `TokenCache`; it is theme-agnostic. `EditorSyntax` (scheduling + shaping seam) lives in `editor`, not here. (`search`/`commands` are **reserved** — Phase 5.)
+- **extension** (L3) — contribution registry + WASM (wasmtime/WIT) sandbox. (**Reserved** — Phase 6.)
 - **editor** (L4) — the custom GPU editor surface (Phase 2+3, shipped). A custom GPUI `Element` that
   renders one `text::Buffer` (held as `Document`) with strict viewport virtualization (O(visible
   rows) per frame), cursor, multi-range selection, keyboard editing, scroll, and multi-run syntax

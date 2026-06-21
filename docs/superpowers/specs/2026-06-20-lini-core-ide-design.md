@@ -40,7 +40,7 @@ rendering, extension models, search, and app shells).
 | 2.6 | **Internal architecture** | **Layered Cargo workspace + functional editor core + GPUI imperative shell** ("Approach A"), grafting Zed's proven rope + GPUI integration inside the layered structure. |
 | 2.7 | **Buffer** | **`ropey`** (CRLF-safe, O(log n)) behind a `Buffer` abstraction, with a documented escape hatch to a Zed-style sum-tree if profiling demands per-node summaries. |
 | 2.8 | **Extension sandbox** | **WASM Component Model (wasmtime + WIT)** — security is a cornerstone. |
-| 2.9 | **Frame budget** | **8.33 ms (120 Hz ProMotion)** as the CI gate; **16.6 ms (60 Hz) is the hard floor we must never drop below.** |
+| 2.9 | **Frame budget** | **8.33 ms (120 Hz ProMotion)** is the design target; the deterministic CI gate is the **O(visible) lines-shaped bound** (`prepaint_shapes_only_visible_rows`) — wall-clock frametime is *informational* (criterion benches off-CI + a manual ProMotion check), not gated. **16.6 ms (60 Hz) is the hard floor we must never drop below.** |
 | 2.10 | **App config format** | **TOML** (settings/themes/keymaps — hand-editable, comments). |
 | 2.11 | **Extension manifest format** | **JSON** (VS Code-compatible, to ease porting *declarative* assets). |
 | 2.12 | **Bundled languages (v1)** | Rust, TypeScript/JS/TSX, JSON, TOML, Markdown, HTML/CSS, Python, **PHP**. |
@@ -389,8 +389,10 @@ first, updated in lockstep, provably in sync with reality.
   (not pixels).
 - **Integration** — a headless/offscreen harness driving open folder → open file → edit → highlight
   → search → palette → split.
-- **Performance** — `criterion` benches + a frametime harness asserting the 8.33 ms budget; a
-  perf-budget CI job fails on regression; 100 MB-file / 50k-char-line fixtures pin degraded mode.
+- **Performance** — the deterministic **O(visible) lines-shaped gate** (`prepaint_shapes_only_visible_rows`)
+  is the hard CI assertion that per-frame work does not scale with document size; `criterion` benches +
+  the frametime harness are *informational* (wall-clock is flaky on shared runners, validated manually on
+  ProMotion) and are NOT run in CI; 100 MB-file / 50k-char-line fixtures pin degraded mode.
 
 ### 9.2 Documentation
 
