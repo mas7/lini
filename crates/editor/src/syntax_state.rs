@@ -125,3 +125,97 @@ impl EditorSyntax {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use lini_text::Buffer;
+
+    /// Build a minimal `EditorSyntax` for Rust (the grammar that is always available).
+    fn make_syntax() -> EditorSyntax {
+        EditorSyntax::new(
+            lini_syntax::LanguageId::Rust,
+            &lini_config::default_dark_theme(),
+        )
+        .expect("Rust grammar must load")
+    }
+
+    /// Parse a small Rust snippet to get a real `tree_sitter::Tree`.
+    fn parse_snippet(src: &str) -> tree_sitter::Tree {
+        let buf = Buffer::new(src);
+        let snap = buf.snapshot();
+        lini_syntax::reparse(&snap, None, lini_syntax::LanguageId::Rust, &|| false)
+            .expect("parse must succeed for a valid Rust snippet")
+    }
+
+    /// `install_if_current` with a stale generation must return `false` and leave the cache `None`.
+    #[test]
+    fn install_if_current_rejects_stale_generation() {
+        let mut es = make_syntax();
+        // Bump the generation to 1 (simulating an edit that arrived after the parse started).
+        es.on_edit(&[]);
+        assert_eq!(
+            es.current_generation(),
+            1,
+            "sanity: one edit = generation 1"
+        );
+
+        let src = "fn main() {}";
+        let tree = parse_snippet(src);
+        let snap = Buffer::new(src).snapshot();
+
+        // Call install_if_current with started=0 (stale) vs live generation=1.
+        let installed = es.install_if_current(tree, 0, &snap, 0..snap.len_bytes());
+        assert!(!installed, "a stale generation must be rejected");
+        assert!(
+            es.cache().is_none(),
+            "cache must remain None after a stale install"
+        );
+    }
+
+    /// `install_if_current` with the current generation must return `true` and populate the cache.
+    #[test]
+    fn install_if_current_accepts_current_generation() {
+        let mut es = make_syntax();
+        // One edit takes generation to 1; parse started=1 matches the live generation.
+        es.on_edit(&[]);
+        let started = es.current_generation();
+        assert_eq!(started, 1);
+
+        let src = "fn main() {}";
+        let tree = parse_snippet(src);
+        let snap = Buffer::new(src).snapshot();
+
+        let installed = es.install_if_current(tree, started, &snap, 0..snap.len_bytes());
+        assert!(installed, "current generation must be accepted");
+        assert!(
+            es.cache().is_some(),
+            "cache must be populated after a current install"
+        );
+    }
+
+    /// A second (newer) edit supersedes a pending install: generation N+1 vs started=N → rejected.
+    #[test]
+    fn install_if_current_supersedes_when_newer_edit_arrives() {
+        let mut es = make_syntax();
+        es.on_edit(&[]); // generation → 1 (parse started here)
+        let started = es.current_generation(); // 1
+        es.on_edit(&[]); // generation → 2 (newer edit arrives while parse was in flight)
+
+        let src = "fn main() {}";
+        let tree = parse_snippet(src);
+        let snap = Buffer::new(src).snapshot();
+
+        // The parse started at generation 1 but the live generation is now 2 → must be rejected.
+        let installed = es.install_if_current(tree, started, &snap, 0..snap.len_bytes());
+        assert!(
+            !installed,
+            "a superseded parse (started=1, live=2) must be discarded"
+        );
+        assert!(
+            es.cache().is_none(),
+            "cache must remain None for a superseded parse"
+        );
+    }
+}

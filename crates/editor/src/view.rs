@@ -24,6 +24,20 @@ use lini_core::latency::{DurationNanos, LatencyHistogram};
 use lini_syntax::LanguageId;
 use lini_text::{ChangeSet, Snapshot, Transaction};
 
+/// The outcome of a background reparse (or degraded-mode check).
+///
+/// Returned from the background task inside `spawn_reparse`; applied on the main thread under a
+/// supersession check keyed by the `started` generation. `Snapshot` is captured inside `Tree`
+/// because the viewport-highlight step needs it on the main thread.
+enum ParseOutcome {
+    /// The file is pathological (too large or has an over-long line) — drop to plain text.
+    Degrade,
+    /// The parse completed: install the tree and re-highlight `viewport`.
+    Tree(tree_sitter::Tree, Snapshot),
+    /// The parse was cancelled because a newer edit arrived (generation superseded) — discard.
+    Cancelled,
+}
+
 /// Ephemeral scroll state: the vertical offset in fractional lines (whole = top row).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScrollState {
@@ -145,21 +159,15 @@ impl EditorView {
 
     /// Interpolation already done by the caller via `syntax.on_edit`; this spawns an off-thread
     /// reparse over `after` and installs it on the main thread IF still current (spec §10).
+    ///
+    /// The UI thread does O(1) work here — it captures the generation/lang/tree/handle and spawns.
+    /// The background task runs `should_highlight` (O(n) scan) FIRST; a pathological file yields a
+    /// `Degrade` outcome which is applied back on the main thread under the same supersession check
+    /// as a real parse (a newer edit discards the stale degrade decision). This ensures "the UI
+    /// thread never blocks on the parser" is literally true for both normal and degraded files.
     fn spawn_reparse(&mut self, after: Snapshot, cx: &mut Context<Self>) {
-        if self.syntax.is_none() {
-            return;
-        }
-        // Degraded mode: a pathological file renders plain — drop highlighting and skip the parse so the
-        // UI thread never blocks on the parser (spec §10).
-        if !lini_syntax::should_highlight(&after) {
-            if let Some(s) = self.syntax.as_mut() {
-                s.degrade();
-            }
-            cx.notify();
-            return;
-        }
         let Some(syntax) = self.syntax.as_ref() else {
-            return; // unreachable given the is_none() check above; keeps the borrow clean (no unwrap)
+            return;
         };
         let started = syntax.current_generation();
         let lang = syntax.language();
@@ -167,26 +175,47 @@ impl EditorView {
         let gen_handle = syntax.generation_handle();
         let task = cx.spawn(async move |this, cx| {
             let snapshot = after;
-            let parsed = cx
+            // Run the degraded-mode check and the parse entirely in the background — the UI
+            // thread does not touch should_highlight at all.
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let tree = lini_syntax::reparse(&snapshot, old_tree.as_ref(), lang, &|| {
+                    if !lini_syntax::should_highlight(&snapshot) {
+                        return ParseOutcome::Degrade;
+                    }
+                    match lini_syntax::reparse(&snapshot, old_tree.as_ref(), lang, &|| {
                         gen_handle.load(std::sync::atomic::Ordering::SeqCst) != started
-                    });
-                    (tree, snapshot)
+                    }) {
+                        Some(tree) => ParseOutcome::Tree(tree, snapshot),
+                        None => ParseOutcome::Cancelled,
+                    }
                 })
                 .await;
-            let (tree, snapshot) = parsed;
-            if let Some(tree) = tree {
-                let _ = this.update(cx, |view, cx| {
-                    let viewport = view.current_viewport_bytes(&snapshot);
-                    if let Some(syntax) = view.syntax.as_mut() {
-                        if syntax.install_if_current(tree, started, &snapshot, viewport) {
-                            cx.notify();
+            let _ = this.update(cx, |view, cx| {
+                match outcome {
+                    ParseOutcome::Degrade => {
+                        // Apply the degrade under the same supersession check: if a newer edit
+                        // has already arrived, discard this stale degrade decision.
+                        if let Some(s) = view.syntax.as_mut() {
+                            if s.current_generation() == started {
+                                s.degrade();
+                                cx.notify();
+                            }
                         }
                     }
-                });
-            }
+                    ParseOutcome::Tree(tree, snapshot) => {
+                        let viewport = view.current_viewport_bytes(&snapshot);
+                        if let Some(syntax) = view.syntax.as_mut() {
+                            if syntax.install_if_current(tree, started, &snapshot, viewport) {
+                                cx.notify();
+                            }
+                        }
+                    }
+                    ParseOutcome::Cancelled => {
+                        // A newer edit superseded this parse — discard silently.
+                    }
+                }
+            });
         });
         task.detach();
     }
