@@ -17,7 +17,12 @@ gpui         = { workspace = true }
 gpui_platform = { workspace = true }
 thiserror    = { workspace = true }
 
+[features]
+# The deterministic "rows realized" probe used by the O(visible) virtualization gate. Off in release.
+perf-probe = []
+
 [dev-dependencies]
 gpui      = { workspace = true, features = ["test-support"] }
 lini-text = { path = "../text" }
+proptest  = { workspace = true }
 tempfile  = "3"
