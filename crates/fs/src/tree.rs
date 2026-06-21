@@ -404,6 +404,13 @@ impl Workspace {
     /// consistent. The expanded set and any external selection are unaffected
     /// (they key by `NodeId`).
     ///
+    /// # Rename-onto-existing (collision semantics)
+    ///
+    /// If `new_path` is already occupied by a live node (a victim), that victim's
+    /// subtree is removed first — consistent with POSIX rename(2), which atomically
+    /// replaces the destination.  After this call the victim's [`NodeId`] is gone
+    /// from the arena/index; the renamed node takes the path.
+    ///
     /// Does NOT call the provider's `rename` — that is the workbench's job.
     pub fn rename_node(&mut self, id: NodeId, new_path: PathBuf) {
         let old_path = match self.get(id) {
@@ -415,6 +422,15 @@ impl Workspace {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| new_path.to_string_lossy().into_owned());
+
+        // Collision guard: if new_path already names a LIVE node (other than
+        // `id` itself), remove that victim's subtree first so the path_index
+        // and arena stay consistent (overwrite semantics, matching the fs).
+        if let Some(victim_id) = self.path_index.get(&new_path).copied() {
+            if victim_id != id {
+                self.remove_subtree(victim_id);
+            }
+        }
 
         // Update path_index: remove old, insert new for renamed node.
         self.path_index.remove(&old_path);
@@ -1505,6 +1521,60 @@ mod tests {
         );
     }
 
+    // ── Rename-collision guard ────────────────────────────────────────────────
+
+    /// Rename `a` onto an existing `b`:
+    /// - `b`'s old node must be gone from arena/index/flatten.
+    /// - `a`'s NodeId must now be findable at path `b`.
+    /// - flatten must be consistent (no duplicate, no stale entry).
+    #[test]
+    fn rename_onto_existing_removes_victim_and_keeps_renamed_node() {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.write(Path::new("/r/a"), b"aaa").unwrap();
+        fs.write(Path::new("/r/b"), b"bbb").unwrap();
+
+        let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore));
+        ws.expand(ws.root_id()).unwrap();
+
+        // Locate a and b NodeIds.
+        let a_id = ws.node_at_path(Path::new("/r/a")).unwrap();
+        let b_id = ws.node_at_path(Path::new("/r/b")).unwrap();
+        assert_ne!(a_id, b_id);
+
+        // Rename a → b (clobber b).
+        ws.rename_node(a_id, PathBuf::from("/r/b"));
+
+        // a's NodeId now lives at path /r/b.
+        assert_eq!(
+            ws.node_at_path(Path::new("/r/b")),
+            Some(a_id),
+            "renamed node's id must resolve at new path"
+        );
+        // Old path /r/a is gone.
+        assert_eq!(ws.node_at_path(Path::new("/r/a")), None);
+        // Victim b's old NodeId is tombstoned.
+        assert!(
+            ws.get(b_id).is_none(),
+            "victim's arena slot must be tombstoned after clobber"
+        );
+        // flatten is consistent: exactly one row named "b", none named "a".
+        let rows = ws.flatten();
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names.iter().filter(|&&n| n == "b").count(),
+            1,
+            "exactly one 'b' row in flatten; got {names:?}"
+        );
+        assert!(
+            !names.contains(&"a"),
+            "'a' must not appear in flatten after rename; got {names:?}"
+        );
+        // The row for 'b' must carry a's NodeId.
+        let b_row = rows.iter().find(|r| r.name == "b").unwrap();
+        assert_eq!(b_row.id, a_id, "row id must be a's NodeId");
+    }
+
     // ── apply_events tests ────────────────────────────────────────────────────
 
     fn events_workspace() -> Workspace {
@@ -1921,77 +1991,189 @@ mod proptests {
         }
 
         // ── apply_events oracle: incremental must match fresh rebuild ─────────
+        //
+        // Spec D6/D8: "incremental apply_events EQUALS a full re-walk" for
+        // create, remove, and rename on both files AND directories (including
+        // nested/expanded subtrees).
+        //
+        // Seed layout (fixed):
+        //   /r/
+        //     dir_a/          <- dir, expanded in ws
+        //       f1            <- file
+        //       f2            <- file
+        //     dir_b/          <- dir (not expanded, but loaded under root)
+        //     file_x          <- file
+        //
+        // Mutations (proptest-chosen, 0..5):
+        //   0 = remove file_x (if present)
+        //   1 = create new top-level file "nx<N>"
+        //   2 = remove dir_a (loaded subtree)
+        //   3 = rename file f1 inside dir_a to a fresh name "rf<N>"
+        //   4 = rename dir_a itself to a fresh name "rd<N>" (expanded dir rename)
+        //
+        // After all mutations, compare full flatten against an independent
+        // fresh Workspace opened over the same mutated InMemoryFs with the
+        // same expanded set (root + dir_a / its renamed version).
+        //
+        // Full VisibleRow tuples (name, depth, kind) are compared — not names alone.
+        // Additionally asserts NodeId + expanded-flag survive a dir rename.
 
         #[test]
         fn apply_events_matches_fresh_rebuild(
-            seed_names in prop::collection::vec("[a-z][a-z0-9]{0,4}", 2..8usize),
-            mutations in prop::collection::vec(0u8..2u8, 1..5usize),
+            mutations in prop::collection::vec(0u8..5u8, 0..8usize),
         ) {
+            // ── Fixed seed structure ──────────────────────────────────────────
             let root = PathBuf::from("/r");
             let fs = InMemoryFs::new();
             fs.create_dir(&root).unwrap_or(());
+            fs.create_dir(&root.join("dir_a")).unwrap_or(());
+            fs.write(&root.join("dir_a").join("f1"), b"f1").unwrap_or(());
+            fs.write(&root.join("dir_a").join("f2"), b"f2").unwrap_or(());
+            fs.create_dir(&root.join("dir_b")).unwrap_or(());
+            fs.write(&root.join("file_x"), b"fx").unwrap_or(());
 
-            // Deduplicate seed names.
-            let mut unique_names: Vec<String> = Vec::new();
-            for name in &seed_names {
-                if !name.is_empty() && !name.contains('/') && !unique_names.contains(name) {
-                    unique_names.push(name.clone());
-                }
-            }
-
-            // Seed files at /r/<name>.
-            for name in &unique_names {
-                let path = root.join(name);
-                let _ = fs.write(&path, b"data");
-            }
-
-            // Build workspace and expand root.
+            // ── Build workspace, expand root AND dir_a ────────────────────────
             let mut ws = Workspace::open(root.clone(), Box::new(fs.clone()), Box::new(NoIgnore));
-            let _ = ws.expand(ws.root_id());
+            ws.expand(ws.root_id()).unwrap_or(());
 
-            // Track current file names for mutations.
-            let mut current_names: Vec<String> = unique_names.clone();
-            let mut extra_counter = 0usize;
+            // Locate dir_a and expand it so its children are loaded.
+            let dir_a_id_initial = ws.node_at_path(&root.join("dir_a"));
+            if let Some(da_id) = dir_a_id_initial {
+                ws.expand(da_id).unwrap_or(());
+            }
+
+            // ── Mutable state tracking ────────────────────────────────────────
+            // We need to track what the current name of dir_a is (may be renamed)
+            // and which extra-nodes have been created, to keep fs and ws in sync.
+            let mut file_x_exists = true;
+            let mut dir_a_name: Option<String> = Some("dir_a".to_string());
+            let mut f1_exists = true;  // f1 inside dir_a
+            let mut extra_nx_counter = 0usize;
+            let mut extra_rf_counter = 0usize;
+            let mut extra_rd_counter = 0usize;
 
             for mutation in &mutations {
                 match mutation {
+                    // 0: remove file_x if present
                     0 => {
-                        // Remove first file if any.
-                        if let Some(name) = current_names.first().cloned() {
-                            let path = root.join(&name);
+                        if file_x_exists {
+                            let path = root.join("file_x");
                             let _ = fs.remove(&path);
                             ws.apply_events(&[WatchEvent {
                                 path: path.clone(),
                                 kind: WatchKind::Removed,
                             }]);
-                            current_names.retain(|n| n != &name);
+                            file_x_exists = false;
                         }
                     }
+                    // 1: create a fresh top-level file
                     1 => {
-                        // Create new file.
-                        let name = format!("extra{extra_counter}");
-                        extra_counter += 1;
+                        let name = format!("nx{extra_nx_counter}");
+                        extra_nx_counter += 1;
                         let path = root.join(&name);
                         let _ = fs.write(&path, b"new");
                         ws.apply_events(&[WatchEvent {
                             path: path.clone(),
                             kind: WatchKind::Created,
                         }]);
-                        current_names.push(name);
+                    }
+                    // 2: remove dir_a subtree (if still present)
+                    2 => {
+                        if let Some(ref dname) = dir_a_name.clone() {
+                            let path = root.join(dname);
+                            let _ = fs.remove(&path);
+                            ws.apply_events(&[WatchEvent {
+                                path: path.clone(),
+                                kind: WatchKind::Removed,
+                            }]);
+                            dir_a_name = None;
+                            f1_exists = false;
+                        }
+                    }
+                    // 3: rename f1 inside dir_a to a fresh name (if both exist)
+                    3 => {
+                        if let (Some(ref dname), true) = (dir_a_name.clone(), f1_exists) {
+                            let from = root.join(dname).join("f1");
+                            let new_fname = format!("rf{extra_rf_counter}");
+                            extra_rf_counter += 1;
+                            let to = root.join(dname).join(&new_fname);
+                            let _ = fs.rename(&from, &to);
+                            ws.apply_events(&[WatchEvent {
+                                path: from.clone(),
+                                kind: WatchKind::Renamed { from: from.clone(), to: to.clone() },
+                            }]);
+                            f1_exists = false; // f1 is now renamed; we don't track the new name
+                        }
+                    }
+                    // 4: rename dir_a itself to a fresh name (if present)
+                    4 => {
+                        if let Some(ref dname) = dir_a_name.clone() {
+                            let from = root.join(dname);
+                            let new_dname = format!("rd{extra_rd_counter}");
+                            extra_rd_counter += 1;
+                            let to = root.join(&new_dname);
+
+                            // Capture dir_a's NodeId BEFORE rename to check it survives.
+                            let dir_a_id_before = ws.node_at_path(&from);
+                            let was_expanded = dir_a_id_before.map(|id| ws.expanded.contains(&id)).unwrap_or(false);
+
+                            let _ = fs.rename(&from, &to);
+                            ws.apply_events(&[WatchEvent {
+                                path: from.clone(),
+                                kind: WatchKind::Renamed { from: from.clone(), to: to.clone() },
+                            }]);
+
+                            // Assert: NodeId and expanded-flag survive the dir rename.
+                            if let Some(before_id) = dir_a_id_before {
+                                let after_id = ws.node_at_path(&to);
+                                prop_assert_eq!(
+                                    after_id,
+                                    Some(before_id),
+                                    "dir rename must preserve NodeId"
+                                );
+                                if was_expanded {
+                                    prop_assert!(
+                                        ws.expanded.contains(&before_id),
+                                        "expanded flag must survive dir rename"
+                                    );
+                                }
+                            }
+
+                            dir_a_name = Some(new_dname);
+                        }
                     }
                     _ => {}
                 }
             }
 
-            // Fresh rebuild from same fs.
+            // ── Build the oracle: fresh Workspace over the mutated fs ─────────
             let mut ws2 = Workspace::open(root.clone(), Box::new(fs.clone()), Box::new(NoIgnore));
-            let _ = ws2.expand(ws2.root_id());
+            ws2.expand(ws2.root_id()).unwrap_or(());
 
-            // Compare flattened names (order must match — both sort dirs-first, then alphabetically).
-            let names1: Vec<String> = ws.flatten().into_iter().map(|r| r.name).collect();
-            let names2: Vec<String> = ws2.flatten().into_iter().map(|r| r.name).collect();
+            // Expand whichever dir_a name (possibly renamed) is in ws2.
+            if let Some(ref dname) = dir_a_name {
+                if let Some(da_id2) = ws2.node_at_path(&root.join(dname)) {
+                    // Only expand in oracle if incremental ws has it expanded.
+                    if let Some(da_id) = ws.node_at_path(&root.join(dname)) {
+                        if ws.expanded.contains(&da_id) {
+                            ws2.expand(da_id2).unwrap_or(());
+                        }
+                    }
+                }
+            }
 
-            prop_assert_eq!(names1, names2, "incremental apply_events must match fresh rebuild");
+            // ── Compare full VisibleRow tuples (name, depth, kind) ────────────
+            // We project to (name, depth, kind) — NodeIds differ between the two
+            // workspaces (independent allocations), but everything else must match.
+            let proj = |r: VisibleRow| (r.name, r.depth, r.kind);
+            let rows1: Vec<_> = ws.flatten().into_iter().map(proj).collect();
+            let rows2: Vec<_> = ws2.flatten().into_iter().map(proj).collect();
+
+            prop_assert_eq!(
+                rows1,
+                rows2,
+                "incremental apply_events must equal fresh rebuild (full tuple compare)"
+            );
         }
     }
 }
