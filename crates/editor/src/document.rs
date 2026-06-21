@@ -2,27 +2,64 @@
 //! `Entity<Document>`. The single mutation path is `apply` (delegating to `Buffer::apply`, the edit
 //! chokepoint). Reads (`snapshot`, `selection`, `version`) are cheap; off-thread work uses the
 //! `Snapshot`. No view state lives here (spec §3, the State/View seam).
+//!
+//! `Document` is **disk-agnostic**: it stores the file *identity* (`path`) and a dirty baseline
+//! (`saved_version`) but never touches the filesystem. The actual file read/write and line-ending
+//! handling live in the workbench buffer-store (Phase 4, Task 10).
+
+use std::path::{Path, PathBuf};
 
 use lini_text::{Buffer, ChangeSet, Selection, Snapshot, TextError, Transaction};
 
-/// One open text document: a `text::Buffer` plus nothing else.
+/// One open text document: a `text::Buffer` plus file identity and a dirty baseline.
+///
+/// `Document` is disk-agnostic — it carries the file *path* (identity) and a `saved_version`
+/// (the [`version()`](Document::version) at last open/save) but never reads from or writes to
+/// disk. The workbench buffer-store performs the disk I/O (Phase 4 Task 10).
 pub struct Document {
     buffer: Buffer,
+    /// The path this document was opened from (or will be saved to). `None` for scratch buffers.
+    path: Option<PathBuf>,
+    /// The [`version()`](Document::version) at the time this document was last opened or saved.
+    /// Used to derive [`is_dirty()`](Document::is_dirty).
+    saved_version: u64,
 }
 
 impl Document {
-    /// A new empty document.
+    /// A new empty scratch document (no path, not dirty).
     pub fn empty() -> Self {
+        let buffer = Buffer::new("");
+        let saved_version = buffer.version();
         Self {
-            buffer: Buffer::new(""),
+            buffer,
+            path: None,
+            saved_version,
         }
     }
 
-    /// A document seeded with `text` (e.g. a CLI file load).
+    /// A scratch document seeded with `text` (no path, not dirty at construction).
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Self {
+        let buffer = Buffer::new(text);
+        let saved_version = buffer.version();
         Self {
-            buffer: Buffer::new(text),
+            buffer,
+            path: None,
+            saved_version,
+        }
+    }
+
+    /// A document loaded from `path` with initial content `text`.
+    ///
+    /// `saved_version` is set to the initial [`version()`](Document::version), so the document
+    /// starts as **not dirty** (a freshly-loaded file has no unsaved changes).
+    pub fn from_file(path: PathBuf, text: &str) -> Self {
+        let buffer = Buffer::new(text);
+        let saved_version = buffer.version();
+        Self {
+            buffer,
+            path: Some(path),
+            saved_version,
         }
     }
 
@@ -63,6 +100,40 @@ impl Document {
         self.buffer.set_selection(sel);
     }
 
+    /// The file path this document was opened from (or will be saved to). `None` for scratch
+    /// buffers.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// The [`version()`](Document::version) at the time this document was last opened or saved.
+    /// The workbench calls this to know which snapshot it should compare against.
+    pub fn saved_version(&self) -> u64 {
+        self.saved_version
+    }
+
+    /// Returns `true` if the buffer has been edited since it was last opened or saved.
+    ///
+    /// # Monotonic version semantics
+    ///
+    /// `version()` is a **monotonic counter** — it never decreases. Undo/redo increment it just
+    /// like edits do. This means that after an edit followed by an undo, `version()` is still
+    /// greater than `saved_version`, so `is_dirty()` returns `true` even if the text content
+    /// matches the saved state. This is intentional and documented: dirty tracking here is
+    /// version-based, not content-hash-based.
+    pub fn is_dirty(&self) -> bool {
+        self.version() != self.saved_version
+    }
+
+    /// Record the current save point. The workbench calls this with the version of the snapshot
+    /// it just wrote to disk, so subsequent comparisons against `is_dirty()` are accurate.
+    ///
+    /// Passing a version other than the current one is valid (e.g. the workbench wrote a slightly
+    /// older snapshot); the document will be dirty again on the next edit.
+    pub fn mark_saved(&mut self, version: u64) {
+        self.saved_version = version;
+    }
+
     /// A reference to the underlying buffer — used by `input` to call grapheme-motion methods.
     pub(crate) fn buffer_ref(&self) -> &Buffer {
         &self.buffer
@@ -90,6 +161,106 @@ mod tests {
         let d = Document::empty();
         assert_eq!(d.snapshot().text(), "");
         assert_eq!(d.snapshot().len_bytes(), 0);
+    }
+
+    // --- file identity + dirty tracking ---
+
+    #[test]
+    fn from_str_is_not_dirty_and_has_no_path() {
+        let d = Document::from_str("x");
+        assert!(
+            !d.is_dirty(),
+            "freshly constructed from_str should not be dirty"
+        );
+        assert!(d.path().is_none(), "from_str has no path");
+    }
+
+    #[test]
+    fn empty_is_not_dirty_and_has_no_path() {
+        let d = Document::empty();
+        assert!(
+            !d.is_dirty(),
+            "freshly constructed empty() should not be dirty"
+        );
+        assert!(d.path().is_none(), "empty() has no path");
+    }
+
+    #[test]
+    fn from_file_is_not_dirty_and_path_roundtrips() {
+        let path = PathBuf::from("/tmp/test.txt");
+        let d = Document::from_file(path.clone(), "hello");
+        assert!(!d.is_dirty(), "freshly loaded file should not be dirty");
+        assert_eq!(
+            d.path(),
+            Some(path.as_path()),
+            "path() must return the supplied path"
+        );
+    }
+
+    #[test]
+    fn edit_makes_dirty_mark_saved_clears_it_and_further_edit_redirties() {
+        let mut d = Document::from_str("hello");
+        assert!(!d.is_dirty());
+
+        // Apply an edit — document becomes dirty.
+        let tx = Transaction::edit(5, 5..5, " world", Origin::Type).unwrap();
+        d.apply(tx).unwrap();
+        assert!(d.is_dirty(), "after an edit the document must be dirty");
+
+        // Mark saved at the current version — no longer dirty.
+        let v = d.version();
+        d.mark_saved(v);
+        assert!(
+            !d.is_dirty(),
+            "after mark_saved at current version the document is clean"
+        );
+        assert_eq!(d.saved_version(), v);
+
+        // A further edit makes it dirty again.
+        let tx2 = Transaction::edit(11, 11..11, "!", Origin::Type).unwrap();
+        d.apply(tx2).unwrap();
+        assert!(
+            d.is_dirty(),
+            "a new edit after mark_saved must be dirty again"
+        );
+    }
+
+    #[test]
+    fn undo_redo_bump_version_and_stay_dirty_vs_saved_baseline() {
+        // Documented behavior: version() is a MONOTONIC counter. Undo does NOT reset it to a
+        // prior value. So after edit + undo the document is still dirty even though the text
+        // content matches the saved state.
+        let mut d = Document::from_str("abc");
+        let saved_v = d.version();
+        d.mark_saved(saved_v); // baseline
+
+        // Apply one edit.
+        let tx = Transaction::edit(3, 3..3, "d", Origin::Type).unwrap();
+        d.apply(tx).unwrap();
+        let after_edit = d.version();
+        assert!(after_edit > saved_v);
+        assert!(d.is_dirty());
+
+        // Undo — version increments again (monotonic), does NOT return to saved_v.
+        let undone = d.undo();
+        assert!(undone, "undo should succeed");
+        assert!(
+            d.version() > saved_v,
+            "version is monotonic: undo increments it, does not rewind to saved baseline"
+        );
+        assert!(
+            d.is_dirty(),
+            "after edit+undo the doc is still dirty (version > saved_version) — documented behavior"
+        );
+
+        // Redo — version increments once more.
+        let redone = d.redo();
+        assert!(redone, "redo should succeed");
+        assert!(
+            d.version() > after_edit,
+            "redo increments version beyond the post-edit version"
+        );
+        assert!(d.is_dirty());
     }
 
     #[gpui::test]

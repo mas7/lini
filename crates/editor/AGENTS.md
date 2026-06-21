@@ -15,13 +15,22 @@ IME (Phase 2.5).
 
 ## Public API contract
 
-- `Document` (wraps `text::Buffer`):
-  - `Document::empty()` / `Document::from_str(&str)` — constructors.
+- `Document` (wraps `text::Buffer`) — **disk-agnostic**: carries file identity and a dirty baseline
+  but never reads/writes disk; actual I/O and line-ending handling live in the workbench buffer-store
+  (Phase 4 Task 10).
+  - `Document::empty()` / `Document::from_str(&str)` — scratch constructors (no path, not dirty).
+  - `Document::from_file(path: PathBuf, text: &str) -> Self` — file-backed constructor: path set,
+    `saved_version` = initial `version()` so a freshly-loaded file is not dirty.
   - `apply(Transaction) -> Result<ChangeSet, TextError>` — the single edit chokepoint.
   - `snapshot() -> Snapshot` — cheap O(1) immutable clone for off-thread reads.
   - `selection() -> &Selection` / `set_selection(Selection)` — read/write ephemeral cursor state.
-  - `version() -> u64` — monotonic edit counter.
+  - `version() -> u64` — monotonic edit counter (never decreases; undo/redo also increment it).
   - `undo() -> bool` / `redo() -> bool` — history navigation.
+  - `path() -> Option<&Path>` — the file identity (`None` for scratch buffers).
+  - `saved_version() -> u64` — the `version()` at last open/save.
+  - `is_dirty() -> bool` — `version() != saved_version`; version-based, not content-hash-based.
+    After an edit+undo the document remains dirty because the counter is monotonic.
+  - `mark_saved(version: u64)` — called by the workbench after writing a snapshot to disk.
   - `pub(crate) buffer_ref() -> &Buffer` — crate-internal rope access.
 - `EditorView` (`impl Render`) and `EditorView::new(Entity<Document>, &mut Window, &mut Context)`;
   `ScrollState` (ephemeral scroll offset, `top_lines: f32`).
