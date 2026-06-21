@@ -16,11 +16,13 @@
 //! ```
 
 pub mod error;
+pub mod local;
 pub mod memory;
 pub mod provider;
 pub mod types;
 
 pub use error::FsError;
+pub use local::LocalFs;
 pub use memory::InMemoryFs;
 pub use provider::FileSystemProvider;
 pub use types::{
