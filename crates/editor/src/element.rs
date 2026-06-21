@@ -14,8 +14,9 @@
 use crate::document::Document;
 use crate::projection::{self, Viewport};
 use gpui::{
-    App, Bounds, Element, Entity, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement,
-    LayoutId, Pixels, ShapedLine, Style, TextAlign, TextRun, Window,
+    App, Bounds, Element, Entity, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
+    InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, Style, TextAlign, TextRun,
+    UnderlineStyle, Window,
 };
 
 /// A cheaply-cloned closure that maps a document row index to its token runs for this frame.
@@ -254,7 +255,7 @@ impl Element for EditorElement {
                 .unwrap_or_default();
             let runs = build_text_runs(&token_runs, line, &self.theme, &font);
             let shaped_line = window.text_system().shape_line(
-                gpui::SharedString::from(line.to_owned()),
+                gpui::SharedString::from(line),
                 Pixels::from(FONT_SIZE_PX),
                 &runs,
                 None,
@@ -422,17 +423,36 @@ pub(crate) fn build_text_runs(
         if len == 0 {
             continue;
         }
-        let color = if tr.style == lini_core::StyleId::DEFAULT {
-            FOREGROUND
+        let (run_font, color, run_underline) = if tr.style == lini_core::StyleId::DEFAULT {
+            (font.clone(), FOREGROUND, None)
         } else {
-            rgba_to_hsla(theme.style(tr.style).color)
+            let s = theme.style(tr.style);
+            // Derive a per-run Font from the base font, applying bold/italic from the theme style.
+            let mut run_font = font.clone();
+            if s.bold {
+                run_font.weight = FontWeight::BOLD;
+            }
+            if s.italic {
+                run_font.style = FontStyle::Italic;
+            }
+            // Underline: 1 px, inherits run color (color: None → renderer uses the glyph color).
+            let run_underline = if s.underline {
+                Some(UnderlineStyle {
+                    thickness: Pixels::from(1.0),
+                    color: None,
+                    wavy: false,
+                })
+            } else {
+                None
+            };
+            (run_font, rgba_to_hsla(s.color), run_underline)
         };
         runs.push(TextRun {
             len,
-            font: font.clone(),
+            font: run_font,
             color,
             background_color: None,
-            underline: None,
+            underline: run_underline,
             strikethrough: None,
         });
         used += len;
@@ -644,5 +664,176 @@ mod tests {
         let theme = lini_config::default_dark_theme();
         let runs = build_text_runs(&[], "", &theme, &Font::default());
         assert_eq!(runs.len(), 0, "empty line -> zero runs");
+    }
+
+    // ── audit finding syntax-config-2: italic/bold/underline from ResolvedStyle ──
+
+    /// A token run whose scope resolves to italic (e.g. `comment` in the default dark theme) must
+    /// produce a `TextRun` whose font style is `FontStyle::Italic`. A DEFAULT run on the same line
+    /// must remain `FontStyle::Normal`, proving the attribute is per-run and not global.
+    #[test]
+    fn italic_scope_yields_italic_text_run() {
+        let theme = lini_config::default_dark_theme();
+        let comment_id = theme.resolve("comment");
+        // Confirm the theme fixture actually marks comment as italic; if not, the test is vacuous.
+        assert!(
+            theme.style(comment_id).italic,
+            "default_dark_theme must mark 'comment' italic (config test already asserts this)"
+        );
+
+        // Two runs: one comment (italic) followed by one DEFAULT (normal).
+        let token_runs = vec![
+            lini_syntax::TokenRun {
+                style: comment_id,
+                len: 5,
+            },
+            lini_syntax::TokenRun {
+                style: lini_core::StyleId::DEFAULT,
+                len: 4,
+            },
+        ];
+        let runs = build_text_runs(&token_runs, "// hi xxx", &theme, &Font::default());
+        assert_eq!(runs.len(), 2, "expected exactly two runs");
+
+        // The italic comment run.
+        assert_eq!(
+            runs[0].font.style,
+            FontStyle::Italic,
+            "comment run must use FontStyle::Italic"
+        );
+        // The DEFAULT run must stay Normal (base font unchanged).
+        assert_eq!(
+            runs[1].font.style,
+            FontStyle::Normal,
+            "DEFAULT run must stay FontStyle::Normal"
+        );
+        // The two must differ, confirming the attribute is truly per-run.
+        assert_ne!(
+            runs[0].font.style, runs[1].font.style,
+            "italic and normal runs must differ"
+        );
+        // Lengths tile the full line.
+        let total: usize = runs.iter().map(|r| r.len).sum();
+        assert_eq!(total, "// hi xxx".len(), "runs must tile the whole line");
+    }
+
+    /// A `ResolvedStyle` with `underline = true` must produce a `TextRun` with `underline: Some(..)`;
+    /// one with `underline = false` must produce `underline: None`.
+    #[test]
+    fn underline_scope_yields_underline_text_run() {
+        use lini_config::{ResolvedStyle, Rgba, ThemeBuilder};
+        // Build a minimal theme with one underlined style and one plain style.
+        let default_style = ResolvedStyle {
+            color: Rgba::rgb(0xcc, 0xcc, 0xcc),
+            ..Default::default()
+        };
+        let mut b = ThemeBuilder::new(default_style);
+        let underline_id = b.intern(ResolvedStyle {
+            color: Rgba::rgb(0xff, 0x00, 0x00),
+            underline: true,
+            ..Default::default()
+        });
+        let plain_id = b.intern(ResolvedStyle {
+            color: Rgba::rgb(0x00, 0xff, 0x00),
+            ..Default::default()
+        });
+        b.scope("markup.underline", underline_id);
+        b.scope("markup.plain", plain_id);
+        let theme = b.build();
+
+        assert!(
+            theme.style(underline_id).underline,
+            "markup.underline must have underline=true"
+        );
+        assert!(
+            !theme.style(plain_id).underline,
+            "markup.plain must have underline=false"
+        );
+
+        let token_runs = vec![
+            lini_syntax::TokenRun {
+                style: underline_id,
+                len: 4,
+            },
+            lini_syntax::TokenRun {
+                style: plain_id,
+                len: 5,
+            },
+        ];
+        let runs = build_text_runs(&token_runs, "link text", &theme, &Font::default());
+        assert_eq!(runs.len(), 2, "expected exactly two runs");
+
+        assert!(
+            runs[0].underline.is_some(),
+            "underlined scope must produce underline: Some(..)"
+        );
+        assert!(
+            runs[1].underline.is_none(),
+            "plain scope must produce underline: None"
+        );
+        // The underline thickness must be positive (1 px as specified).
+        let u = runs[0].underline.unwrap();
+        assert!(
+            f32::from(u.thickness) > 0.0,
+            "underline thickness must be positive, got {:?}",
+            u.thickness
+        );
+        // color: None → inherits the glyph color, as specified.
+        assert!(
+            u.color.is_none(),
+            "underline color must be None (inherits run color)"
+        );
+    }
+
+    /// A bold scope must produce a `TextRun` whose font weight is `FontWeight::BOLD`;
+    /// a DEFAULT run must keep `FontWeight::NORMAL`.
+    #[test]
+    fn bold_scope_yields_bold_text_run() {
+        use lini_config::{ResolvedStyle, Rgba, ThemeBuilder};
+        let default_style = ResolvedStyle {
+            color: Rgba::rgb(0xcc, 0xcc, 0xcc),
+            ..Default::default()
+        };
+        let mut b = ThemeBuilder::new(default_style);
+        let bold_id = b.intern(ResolvedStyle {
+            color: Rgba::rgb(0x56, 0x9c, 0xd6),
+            bold: true,
+            ..Default::default()
+        });
+        b.scope("keyword.strong", bold_id);
+        let theme = b.build();
+
+        assert!(
+            theme.style(bold_id).bold,
+            "keyword.strong must have bold=true"
+        );
+
+        let token_runs = vec![
+            lini_syntax::TokenRun {
+                style: bold_id,
+                len: 2,
+            },
+            lini_syntax::TokenRun {
+                style: lini_core::StyleId::DEFAULT,
+                len: 2,
+            },
+        ];
+        let runs = build_text_runs(&token_runs, "fn x", &theme, &Font::default());
+        assert_eq!(runs.len(), 2, "expected exactly two runs");
+
+        assert_eq!(
+            runs[0].font.weight,
+            FontWeight::BOLD,
+            "bold scope must produce FontWeight::BOLD"
+        );
+        assert_eq!(
+            runs[1].font.weight,
+            FontWeight::NORMAL,
+            "DEFAULT run must stay FontWeight::NORMAL"
+        );
+        assert_ne!(
+            runs[0].font.weight, runs[1].font.weight,
+            "bold and normal runs must differ"
+        );
     }
 }
