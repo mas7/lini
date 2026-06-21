@@ -356,11 +356,9 @@ mod tests {
     /// We use this path because `NodeId(pub(crate) u32)` cannot be constructed from outside
     /// `lini_fs`. `InMemoryFs` is the headless provider; `flatten()` gives us real `NodeId`s.
     ///
-    /// The tree layout is: a root with alternating Dir/File children at a single level of depth.
-    /// For `n` rows we expand the root and then each of the first `dir_count` dirs so we get
-    /// roughly `n` visible rows. For simplicity this helper creates exactly `n` flat children
-    /// (all files) plus the root expanded — giving exactly `n` rows, which is sufficient for the
-    /// gate test.
+    /// The layout is deliberately flat: `n` files directly under an expanded `/root`. `expand`
+    /// eagerly loads the children, so `flatten()` returns exactly `n` depth-0 rows — enough to
+    /// drive the O(visible) gate (which only needs the tree to be far taller than the viewport).
     fn flat_rows(n: usize) -> Vec<VisibleRow> {
         let fs = InMemoryFs::new();
         fs.create_dir(Path::new("/root")).unwrap();
