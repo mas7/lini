@@ -1,0 +1,20 @@
+[package]
+name = "lini-workbench"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lini-core    = { path = "../core" }
+lini-fs      = { path = "../fs" }
+lini-editor  = { path = "../editor" }
+lini-syntax  = { path = "../syntax" }
+lini-config  = { path = "../config" }
+gpui         = { workspace = true }
+gpui_platform = { workspace = true }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

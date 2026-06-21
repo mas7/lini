@@ -3101,6 +3101,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lini-workbench"
+version = "0.0.0"
+dependencies = [
+ "gpui",
+ "gpui_platform",
+ "lini-config",
+ "lini-core",
+ "lini-editor",
+ "lini-fs",
+ "lini-syntax",
+]
+
+[[package]]
 name = "link-section"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

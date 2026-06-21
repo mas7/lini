@@ -77,6 +77,8 @@ Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `perf`, `ci`
 
 ### Crate index
 
+- workbench — crates/workbench/AGENTS.md
+
 - fs — crates/fs/AGENTS.md
 
 - syntax — crates/syntax/AGENTS.md
