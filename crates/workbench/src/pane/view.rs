@@ -206,6 +206,28 @@ impl Pane {
         self.tabs.get(i).is_some_and(|t| t.doc.read(cx).is_dirty())
     }
 
+    /// Return the path of the currently active tab, or `None` when no tabs are open.
+    ///
+    /// Used by [`SplitView::split_focused`] to copy the active file into the new
+    /// pane so both panes start showing the same document.
+    pub fn active_path(&self) -> Option<&std::path::Path> {
+        self.active
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| t.path.as_path())
+    }
+
+    /// Return the GPUI entity id of the document in the active tab, or `None` when
+    /// no tabs are open.
+    ///
+    /// Used by the shared-buffer test gate to assert that two panes reference the
+    /// **same** `Entity<Document>` after a split.
+    #[cfg(test)]
+    pub fn active_doc_id(&self) -> Option<gpui::EntityId> {
+        self.active
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| t.doc.entity_id())
+    }
+
     /// Return the document entity at tab `i`, or `None` if out of bounds.
     ///
     /// Available for test-only inspection.
