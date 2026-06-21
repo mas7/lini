@@ -17,6 +17,11 @@ pub fn run(root: &std::path::Path) -> ExitCode {
         println!("coverage: no pure crates yet — skipping (gate activates in Phase 1)");
         return ExitCode::SUCCESS;
     }
+    // NOTE: `--fail-under-lines 90` is a CRATE AGGREGATE threshold, not a per-file floor.
+    // A 100%-covered sibling file (e.g., `edit.rs`) can mask a weakly-covered one (e.g.,
+    // `parse.rs` at 58%) and still pass this gate.  The correct mitigation is NOT a
+    // per-file-floor rewrite of this gate (follow-up task) but writing direct unit tests
+    // for every module so each file's own coverage stays high regardless of the aggregate.
     let mut args: Vec<String> = vec!["llvm-cov".into(), "--fail-under-lines".into(), "90".into()];
     for c in &present {
         args.push("-p".into());

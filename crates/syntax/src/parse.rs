@@ -108,6 +108,139 @@ mod tests {
         Buffer::new(src).snapshot()
     }
 
+    // ── Syntax state-machine unit tests ──────────────────────────────────────
+    // These exercise every method of `Syntax` directly in this headless test
+    // binary (lini-syntax), satisfying the ≥90% headless coverage mandate.
+    // They were absent before (parse.rs was 58%/46% line/function covered).
+
+    #[test]
+    fn syntax_new_initial_state() {
+        let s = Syntax::new(LanguageId::Rust);
+        assert!(s.tree().is_none(), "new Syntax must have no tree");
+        assert_eq!(
+            s.language(),
+            LanguageId::Rust,
+            "language must match constructor arg"
+        );
+        assert_eq!(s.parsed_version(), 0, "parsed_version must start at 0");
+    }
+
+    #[test]
+    fn syntax_edit_without_tree_is_noop() {
+        // edit() when no tree is installed must not panic and tree stays None.
+        let mut s = Syntax::new(LanguageId::Rust);
+        let dummy_edit = tree_sitter::InputEdit {
+            start_byte: 0,
+            old_end_byte: 0,
+            new_end_byte: 3,
+            start_position: tree_sitter::Point { row: 0, column: 0 },
+            old_end_position: tree_sitter::Point { row: 0, column: 0 },
+            new_end_position: tree_sitter::Point { row: 0, column: 3 },
+        };
+        s.edit(&dummy_edit); // must not panic
+        assert!(
+            s.tree().is_none(),
+            "tree must stay None after edit with no tree installed"
+        );
+    }
+
+    #[test]
+    fn syntax_set_tree_installs_tree_and_version() {
+        let src = "fn main() {}";
+        let text = snap(src);
+        let tree = reparse(&text, None, LanguageId::Rust, &|| false).expect("parse");
+        let mut s = Syntax::new(LanguageId::Rust);
+        s.set_tree(tree, 42);
+        assert!(s.tree().is_some(), "tree() must be Some after set_tree");
+        assert_eq!(
+            s.parsed_version(),
+            42,
+            "parsed_version must be the supplied version"
+        );
+    }
+
+    #[test]
+    fn syntax_edit_after_set_tree_mutates_tree_without_panic() {
+        // Install a tree then apply an edit — tree-sitter interpolates it in place.
+        let src = "fn main() {}";
+        let mut buf = Buffer::new(src);
+        let before = buf.snapshot();
+        let tree = reparse(&before, None, LanguageId::Rust, &|| false).expect("parse");
+
+        let tx = Transaction::edit(buf.len_bytes(), 12..12, " ", Origin::Type).unwrap();
+        let change = buf.apply(tx).unwrap();
+        let after = buf.snapshot();
+
+        let edits = input_edit_from_change(&change, &before, &after);
+        assert!(!edits.is_empty(), "expected at least one InputEdit");
+
+        let mut s = Syntax::new(LanguageId::Rust);
+        s.set_tree(tree, 1);
+        for e in &edits {
+            s.edit(e); // must not panic; tree stays Some
+        }
+        assert!(s.tree().is_some(), "tree must remain Some after edit");
+    }
+
+    #[test]
+    fn syntax_clear_tree_resets_to_none() {
+        let src = "fn f() {}";
+        let text = snap(src);
+        let tree = reparse(&text, None, LanguageId::Rust, &|| false).expect("parse");
+        let mut s = Syntax::new(LanguageId::Rust);
+        s.set_tree(tree, 7);
+        assert!(s.tree().is_some());
+        s.clear_tree();
+        assert!(s.tree().is_none(), "tree() must be None after clear_tree");
+    }
+
+    #[test]
+    fn syntax_clear_tree_does_not_reset_parsed_version() {
+        // The clear_tree() implementation only nils the tree field; parsed_version is unchanged.
+        // This test asserts the actual behaviour so any future change is caught explicitly.
+        let src = "fn f() {}";
+        let text = snap(src);
+        let tree = reparse(&text, None, LanguageId::Rust, &|| false).expect("parse");
+        let mut s = Syntax::new(LanguageId::Rust);
+        s.set_tree(tree, 99);
+        s.clear_tree();
+        assert_eq!(
+            s.parsed_version(),
+            99,
+            "clear_tree does not reset parsed_version — it only nils the tree"
+        );
+    }
+
+    #[test]
+    fn syntax_full_state_transition_sequence() {
+        // new → set_tree(v1) → clear_tree → set_tree(v2): verify each step.
+        let src = "fn a() {} fn b() {}";
+        let text = snap(src);
+        let tree1 = reparse(&text, None, LanguageId::Rust, &|| false).expect("parse v1");
+        let tree2 = reparse(&text, None, LanguageId::Rust, &|| false).expect("parse v2");
+
+        let mut s = Syntax::new(LanguageId::Rust);
+        // Step 1: fresh state
+        assert!(s.tree().is_none());
+        assert_eq!(s.parsed_version(), 0);
+
+        // Step 2: install first tree
+        s.set_tree(tree1, 1);
+        assert!(s.tree().is_some());
+        assert_eq!(s.parsed_version(), 1);
+
+        // Step 3: clear to force a full reparse next cycle
+        s.clear_tree();
+        assert!(s.tree().is_none());
+
+        // Step 4: install a new tree after full reparse
+        s.set_tree(tree2, 2);
+        assert!(s.tree().is_some());
+        assert_eq!(s.parsed_version(), 2);
+    }
+
+    // ── reparse() unit tests ──────────────────────────────────────────────────
+
     #[test]
     fn parses_a_rust_snippet() {
         let s = snap("fn main() { let x = 1; }");
