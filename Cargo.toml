@@ -29,6 +29,9 @@ criterion = "0.8"
 # watcher behaviour and gitignore walk.
 notify = "8.2"
 ignore = "0.4"
+# Trash (lini-fs T6): move-to-trash is the spec-D11 preferred remove strategy.
+# Pinned at 5 — the first edition with stable cross-platform freedesktop support.
+trash = "5"
 
 # GPUI (Zed's GPU UI framework) — pinned at ONE git rev for gpui + gpui_platform, >= the 120fps
 # frame-pacing work (zed.dev/blog/120fps: CADisplayLink + triple-buffering). crates.io 0.2.2 is

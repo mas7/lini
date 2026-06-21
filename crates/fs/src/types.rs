@@ -94,16 +94,40 @@ pub enum LineEnding {
 }
 
 impl LineEnding {
-    /// Detect the dominant line ending in `text`.
+    /// Detect the line ending used by `text`, based on the **first** line break.
     ///
-    /// Returns [`LineEnding::CrLf`] when the text contains at least one `\r\n`
-    /// sequence; otherwise [`LineEnding::Lf`].  This is a heuristic stub that
-    /// is finalized in Task 6 (the writer).
+    /// Returns [`LineEnding::CrLf`] when the first line-break character (`\n`)
+    /// is preceded by `\r`; otherwise returns [`LineEnding::Lf`].  For text
+    /// that contains no line break at all (including empty strings) the default
+    /// is [`LineEnding::Lf`].
+    ///
+    /// Using the *first* line break rather than a majority vote is a simple,
+    /// total heuristic that handles the common mixed-file edge case predictably:
+    /// the file's stated convention (however the first line ends) determines
+    /// the round-trip style.
     pub fn detect(text: &str) -> Self {
-        if text.contains("\r\n") {
-            LineEnding::CrLf
-        } else {
-            LineEnding::Lf
+        match text.find('\n') {
+            Some(0) => LineEnding::Lf,
+            Some(pos) => {
+                // Safety: `pos > 0` so `pos - 1` does not underflow.
+                if text.as_bytes()[pos - 1] == b'\r' {
+                    LineEnding::CrLf
+                } else {
+                    LineEnding::Lf
+                }
+            }
+            None => LineEnding::Lf,
+        }
+    }
+
+    /// The literal byte string for this line ending.
+    ///
+    /// Useful for Task 10 (buffer-store serialisation) where the buffer is
+    /// written with the original file's detected line ending.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LineEnding::Lf => "\n",
+            LineEnding::CrLf => "\r\n",
         }
     }
 }

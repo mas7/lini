@@ -30,14 +30,27 @@
 //! [`FileRead::Large { size }`] immediately without opening the file body.
 //! The chunked reader body is wired in Task 6.
 //!
-//! ## Unsupported mutation methods (temporary)
+//! ## Atomic write (spec D11)
 //!
-//! `write`, `create_file`, `create_dir`, `rename`, and `remove` all return
-//! `Err(FsError::Io { .. })` with a message of the form
-//! `"not yet implemented in LocalFs — see Task N"`.  These are **not**
-//! `unimplemented!()` or `todo!()` (which panic) — they return a typed error
-//! so callers can handle them gracefully during development.  Task 6
-//! replaces these with real implementations.
+//! `write` writes bytes to a hidden temp file in the **same directory** as
+//! `path` (same filesystem, so the subsequent `rename` is atomic on POSIX),
+//! calls `sync_all` for durability, then renames the temp over the target.
+//! On any error the temp file is cleaned up before the error is returned.
+//! Bytes are written **verbatim** — line-ending choice is the caller's (the
+//! buffer-store serialises its buffer with the detected [`LineEnding`] before
+//! calling `write`).
+//!
+//! Temp-name uniqueness uses a process-wide atomic counter
+//! (`WRITE_COUNTER.fetch_add`) so that two concurrent `write` calls to the
+//! same path cannot collide — even if both calls land in the same nanosecond.
+//! The counter is monotonically increasing and requires no external crate.
+//!
+//! ## `remove` — move to trash (spec D11)
+//!
+//! `remove` delegates to the [`trash`] crate (`trash::delete(path)`) so the
+//! user's file lands in the system trash rather than being permanently deleted.
+//! This matches spec D11's "safer UX" requirement.  `trash::Error` is mapped to
+//! the appropriate [`FsError`] variant at the boundary.
 //!
 //! ## `watch` — recursive notify watcher
 //!
@@ -52,22 +65,37 @@
 //! iterator are **skipped** (logged to stderr in debug builds) rather than
 //! aborting the whole listing.  This mirrors the behaviour of file managers
 //! and shells: a single unreadable entry should not hide all siblings.
+//!
+//! [`LineEnding`]: crate::LineEnding
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::{self, Write as _},
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use crate::{
     DirEntry, FileKind, FileRead, FileSystemProvider, FsError, Metadata, WatchEvent, WatchKind,
     WatchStream, MAX_OPEN_BYTES,
 };
 
+// ── Process-wide write counter (atomic-write temp names) ─────────────────────
+
+/// Monotonically increasing counter used to generate unique temp-file names for
+/// the atomic-write pattern.  A process-wide `u64` counter is sufficient: it
+/// never wraps within a single process lifetime and requires no external crate
+/// or system-clock call.
+static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 // ── Error-mapping helpers ─────────────────────────────────────────────────────
 
 /// Map a `std::io::Error` to the appropriate [`FsError`] variant for `path`.
-fn map_io(path: &Path, err: std::io::Error) -> FsError {
+fn map_io(path: &Path, err: io::Error) -> FsError {
     match err.kind() {
-        std::io::ErrorKind::NotFound => FsError::NotFound(path.to_path_buf()),
-        std::io::ErrorKind::PermissionDenied => FsError::PermissionDenied(path.to_path_buf()),
-        std::io::ErrorKind::AlreadyExists => FsError::AlreadyExists(path.to_path_buf()),
+        io::ErrorKind::NotFound => FsError::NotFound(path.to_path_buf()),
+        io::ErrorKind::PermissionDenied => FsError::PermissionDenied(path.to_path_buf()),
+        io::ErrorKind::AlreadyExists => FsError::AlreadyExists(path.to_path_buf()),
         _ => FsError::Io {
             path: path.to_path_buf(),
             message: err.to_string(),
@@ -75,12 +103,17 @@ fn map_io(path: &Path, err: std::io::Error) -> FsError {
     }
 }
 
-/// Build a "not yet implemented" [`FsError`] for mutation methods that
-/// will be filled in by later tasks.  Returns a typed error (never panics).
-fn not_yet_implemented(op: &str, path: &Path) -> FsError {
-    FsError::Io {
-        path: path.to_path_buf(),
-        message: format!("not yet implemented in LocalFs ({op}) — will be wired in Task 6"),
+/// Map a [`trash::Error`] to the appropriate [`FsError`] variant for `path`.
+fn map_trash(path: &Path, err: trash::Error) -> FsError {
+    match err {
+        trash::Error::CouldNotAccess { .. } => FsError::PermissionDenied(path.to_path_buf()),
+        trash::Error::TargetedRoot => FsError::PermissionDenied(path.to_path_buf()),
+        // `trash::Error` does not directly expose NotFound; treat unknown
+        // variants as generic IO errors.
+        other => FsError::Io {
+            path: path.to_path_buf(),
+            message: other.to_string(),
+        },
     }
 }
 
@@ -201,41 +234,107 @@ impl FileSystemProvider for LocalFs {
         Ok(FileRead::Text(text))
     }
 
-    /// Atomically write `bytes` to `path`.
+    /// Atomically write `bytes` to `path` (spec D11).
     ///
-    /// **Not yet implemented** — returns a typed error.  Task 6 replaces this
-    /// with the temp-file + rename pattern (spec D11).
-    fn write(&self, path: &Path, _bytes: &[u8]) -> Result<(), FsError> {
-        Err(not_yet_implemented("write", path))
+    /// Writes `bytes` verbatim to a hidden temp file in the **same directory**
+    /// as `path`, calls `sync_all` for durability, then renames the temp over
+    /// the target in a single atomic OS rename.  On any error the temp file is
+    /// removed before the error is returned.
+    ///
+    /// # Temp-name uniqueness
+    ///
+    /// The temp name is `.<stem>.<counter>.tmp` where `<counter>` is drawn from
+    /// a process-wide monotonic [`AtomicU64`].  This guarantees uniqueness even
+    /// for concurrent writes to the same path within the same process — with no
+    /// clock call and no external crate required in production code.
+    ///
+    /// # Bytes written verbatim
+    ///
+    /// Line-ending normalisation is the **caller's** responsibility.  The
+    /// buffer-store (Task 10) serialises its rope with the file's detected
+    /// [`LineEnding`] before calling `write`; `write` does not inspect or
+    /// transform the bytes.
+    ///
+    /// [`AtomicU64`]: std::sync::atomic::AtomicU64
+    /// [`LineEnding`]: crate::LineEnding
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+        // Derive the parent directory.  If `path` has no parent component
+        // (e.g. a bare filename with no directory) we use "."; the subsequent
+        // `create` call will produce a NotFound if "." does not exist, which
+        // is semantically correct.
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+
+        // Build a unique, hidden temp name: .<stem>.<counter>.tmp
+        let stem = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("file"));
+        let seq = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{stem}.{seq}.tmp");
+        let tmp_path = dir.join(&tmp_name);
+
+        // Write the temp file.
+        let result: Result<(), FsError> = (|| {
+            let mut f = fs::File::create(&tmp_path).map_err(|e| map_io(&tmp_path, e))?;
+            f.write_all(bytes).map_err(|e| map_io(&tmp_path, e))?;
+            f.sync_all().map_err(|e| map_io(&tmp_path, e))?;
+            Ok(())
+        })();
+
+        if let Err(e) = result {
+            // Best-effort cleanup: do not shadow the original error.
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        // Atomically rename temp over target.
+        fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            map_io(path, e)
+        })
     }
 
     /// Create an empty file at `path`.
     ///
-    /// **Not yet implemented** — returns a typed error.  Task 6 wires this.
+    /// Returns [`FsError::AlreadyExists`] when a file or directory already
+    /// occupies `path`.  Uses `OpenOptions::create_new` to guarantee the
+    /// "create or fail" semantic without a TOCTOU window.
     fn create_file(&self, path: &Path) -> Result<(), FsError> {
-        Err(not_yet_implemented("create_file", path))
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map(|_| ())
+            .map_err(|e| map_io(path, e))
     }
 
-    /// Create a directory at `path`.
+    /// Create a directory at `path` (single level).
     ///
-    /// **Not yet implemented** — returns a typed error.  Task 6 wires this.
+    /// Uses `std::fs::create_dir` (one level only — the parent must already
+    /// exist).  Returns [`FsError::AlreadyExists`] when the directory already
+    /// exists, consistent with `create_file`.
     fn create_dir(&self, path: &Path) -> Result<(), FsError> {
-        Err(not_yet_implemented("create_dir", path))
+        fs::create_dir(path).map_err(|e| map_io(path, e))
     }
 
     /// Rename (move) `from` to `to`.
     ///
-    /// **Not yet implemented** — returns a typed error.  Task 6 wires this.
-    fn rename(&self, from: &Path, _to: &Path) -> Result<(), FsError> {
-        Err(not_yet_implemented("rename", from))
+    /// Delegates to `std::fs::rename`, which is atomic on POSIX.  On POSIX,
+    /// renaming onto an existing file replaces it; the tree model's collision
+    /// guard handles the visual side.
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        fs::rename(from, to).map_err(|e| map_io(from, e))
     }
 
-    /// Remove the file or directory at `path`.
+    /// Remove the file or directory at `path` by moving it to the system trash
+    /// (spec D11).
     ///
-    /// **Not yet implemented** — returns a typed error.  Task 6 wires this
-    /// (move-to-trash on macOS, hard-delete behind a flag elsewhere).
+    /// Delegates to the [`trash`] crate (`trash::delete`), which uses the
+    /// platform's native trash mechanism (macOS Finder trash / Windows Recycle
+    /// Bin / freedesktop.org Trash on Linux).  Moving to trash is reversible by
+    /// the user, which is the spec D11 "safer UX" requirement.
     fn remove(&self, path: &Path) -> Result<(), FsError> {
-        Err(not_yet_implemented("remove", path))
+        trash::delete(path).map_err(|e| map_trash(path, e))
     }
 
     /// Return metadata for the entry at `path`.
@@ -614,21 +713,234 @@ mod tests {
         );
     }
 
-    // ── Unsupported mutation methods ──────────────────────────────────────────
+    // ── write (atomic) tests ──────────────────────────────────────────────────
 
     #[test]
-    fn mutation_methods_return_typed_error_not_panic() {
-        let fs = LocalFs::new();
-        let p = Path::new("/tmp/placeholder.txt");
-        let q = Path::new("/tmp/placeholder2.txt");
+    fn write_then_read_returns_exact_bytes() {
+        let tmp = TempDir::new("write_read");
+        let path = tmp.path().join("out.txt");
 
-        // None of these must panic; all return Err(FsError::Io { .. }).
-        assert!(matches!(fs.write(p, b"x").unwrap_err(), FsError::Io { .. }));
-        assert!(matches!(fs.create_file(p).unwrap_err(), FsError::Io { .. }));
-        assert!(matches!(fs.create_dir(p).unwrap_err(), FsError::Io { .. }));
-        assert!(matches!(fs.rename(p, q).unwrap_err(), FsError::Io { .. }));
-        assert!(matches!(fs.remove(p).unwrap_err(), FsError::Io { .. }));
-        // watch is now implemented — no assertion here.
+        let fs = LocalFs::new();
+        fs.write(&path, b"hello, world!").unwrap();
+
+        match fs.read(&path).unwrap() {
+            FileRead::Text(s) => assert_eq!(s, "hello, world!"),
+            FileRead::Large { .. } => panic!("expected Text"),
+        }
+    }
+
+    #[test]
+    fn write_overwrites_existing_file_with_full_content() {
+        let tmp = TempDir::new("write_overwrite");
+        let path = tmp.path().join("overwrite.txt");
+
+        let fs = LocalFs::new();
+        // First write
+        fs.write(&path, b"first write - longer content").unwrap();
+        // Second write with shorter content (tests no leftover bytes)
+        fs.write(&path, b"second").unwrap();
+
+        match fs.read(&path).unwrap() {
+            FileRead::Text(s) => assert_eq!(s, "second"),
+            FileRead::Large { .. } => panic!("expected Text"),
+        }
+    }
+
+    #[test]
+    fn write_leaves_no_tmp_files_in_directory() {
+        let tmp = TempDir::new("write_no_tmp");
+        let path = tmp.path().join("clean.txt");
+
+        let fs = LocalFs::new();
+        fs.write(&path, b"clean").unwrap();
+
+        let entries = std_fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+
+        // No .tmp files should remain
+        let tmp_files: Vec<_> = entries.iter().filter(|n| n.ends_with(".tmp")).collect();
+        assert!(
+            tmp_files.is_empty(),
+            "leftover .tmp files found: {tmp_files:?}"
+        );
+        // The target file must exist
+        assert!(entries.contains(&String::from("clean.txt")));
+    }
+
+    #[test]
+    fn write_missing_parent_dir_returns_fs_error() {
+        let fs = LocalFs::new();
+        let path = Path::new("/tmp/__lini_nonexistent_parent_xyzzy__/file.txt");
+        let err = fs.write(path, b"bytes").unwrap_err();
+        // Must be a typed FsError, not a panic.
+        assert!(
+            matches!(err, FsError::NotFound(_) | FsError::Io { .. }),
+            "expected NotFound or Io error, got {err:?}"
+        );
+    }
+
+    // ── create_file tests ─────────────────────────────────────────────────────
+
+    #[test]
+    fn create_file_makes_empty_file_visible_in_read_dir() {
+        let tmp = TempDir::new("create_file");
+        let path = tmp.path().join("new_file.txt");
+
+        let fs = LocalFs::new();
+        fs.create_file(&path).unwrap();
+
+        let entries = fs.read_dir(tmp.path()).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            names.contains(&"new_file.txt"),
+            "new_file.txt not found in {names:?}"
+        );
+
+        // File should be empty
+        match fs.read(&path).unwrap() {
+            FileRead::Text(s) => assert!(s.is_empty(), "expected empty file, got {s:?}"),
+            FileRead::Large { .. } => panic!("unexpected Large for empty file"),
+        }
+    }
+
+    #[test]
+    fn create_file_already_exists_returns_already_exists_error() {
+        let tmp = TempDir::new("create_file_exists");
+        let path = tmp.path().join("exists.txt");
+        std_fs::write(&path, b"content").unwrap();
+
+        let fs = LocalFs::new();
+        let err = fs.create_file(&path).unwrap_err();
+        assert!(
+            matches!(err, FsError::AlreadyExists(_)),
+            "expected AlreadyExists, got {err:?}"
+        );
+    }
+
+    // ── create_dir tests ──────────────────────────────────────────────────────
+
+    #[test]
+    fn create_dir_makes_dir_visible_as_dir_kind() {
+        let tmp = TempDir::new("create_dir");
+        let path = tmp.path().join("new_dir");
+
+        let fs = LocalFs::new();
+        fs.create_dir(&path).unwrap();
+
+        let entries = fs.read_dir(tmp.path()).unwrap();
+        let dir_entry = entries.iter().find(|e| e.name == "new_dir");
+        assert!(dir_entry.is_some(), "new_dir not found in read_dir output");
+        assert_eq!(dir_entry.unwrap().kind, FileKind::Dir);
+    }
+
+    #[test]
+    fn create_dir_already_exists_returns_error() {
+        let tmp = TempDir::new("create_dir_exists");
+        let path = tmp.path().join("existing_dir");
+        std_fs::create_dir(&path).unwrap();
+
+        let fs = LocalFs::new();
+        let err = fs.create_dir(&path).unwrap_err();
+        // OS returns AlreadyExists for creating an existing dir.
+        assert!(
+            matches!(err, FsError::AlreadyExists(_) | FsError::Io { .. }),
+            "expected AlreadyExists or Io, got {err:?}"
+        );
+    }
+
+    // ── rename tests ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn rename_moves_file_old_gone_new_present_with_content() {
+        let tmp = TempDir::new("rename");
+        let from = tmp.path().join("original.txt");
+        let to = tmp.path().join("renamed.txt");
+        std_fs::write(&from, b"content").unwrap();
+
+        let fs = LocalFs::new();
+        fs.rename(&from, &to).unwrap();
+
+        // Old path must not exist.
+        assert!(
+            !from.exists(),
+            "original path still exists after rename: {from:?}"
+        );
+        // New path must exist with the original content.
+        match fs.read(&to).unwrap() {
+            FileRead::Text(s) => assert_eq!(s, "content"),
+            FileRead::Large { .. } => panic!("expected Text"),
+        }
+    }
+
+    // ── remove tests ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn remove_file_subsequent_read_returns_not_found() {
+        let tmp = TempDir::new("remove_file");
+        let path = tmp.path().join("to_remove.txt");
+        std_fs::write(&path, b"bye").unwrap();
+
+        let fs = LocalFs::new();
+        fs.remove(&path).unwrap();
+
+        let err = fs.read(&path).unwrap_err();
+        assert!(
+            matches!(err, FsError::NotFound(_)),
+            "expected NotFound after remove, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn remove_dir_removes_it() {
+        let tmp = TempDir::new("remove_dir");
+        let dir = tmp.path().join("to_remove_dir");
+        std_fs::create_dir(&dir).unwrap();
+
+        let fs = LocalFs::new();
+        fs.remove(&dir).unwrap();
+
+        assert!(
+            !dir.exists(),
+            "directory still exists after remove: {dir:?}"
+        );
+    }
+
+    // ── LineEnding::detect tests ──────────────────────────────────────────────
+
+    #[test]
+    fn line_ending_detect_lf_text() {
+        use crate::LineEnding;
+        assert_eq!(LineEnding::detect("a\nb"), LineEnding::Lf);
+    }
+
+    #[test]
+    fn line_ending_detect_crlf_text() {
+        use crate::LineEnding;
+        assert_eq!(LineEnding::detect("a\r\nb"), LineEnding::CrLf);
+    }
+
+    #[test]
+    fn line_ending_detect_empty_returns_lf() {
+        use crate::LineEnding;
+        assert_eq!(LineEnding::detect(""), LineEnding::Lf);
+    }
+
+    #[test]
+    fn line_ending_detect_no_break_returns_lf() {
+        use crate::LineEnding;
+        assert_eq!(LineEnding::detect("no line break here"), LineEnding::Lf);
+    }
+
+    #[test]
+    fn line_ending_detect_mixed_uses_first_occurrence() {
+        use crate::LineEnding;
+        // \r\n appears before \n — CrLf wins
+        assert_eq!(LineEnding::detect("a\r\nb\nc"), LineEnding::CrLf);
+        // \n appears before \r\n — Lf wins
+        assert_eq!(LineEnding::detect("a\nb\r\nc"), LineEnding::Lf);
     }
 
     // ── Object-safety compile test ────────────────────────────────────────────
