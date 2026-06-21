@@ -2,6 +2,7 @@
 
 pub mod buffer_store;
 pub mod explorer;
+pub mod pane;
 
 pub use buffer_store::{BufferStore, WorkbenchError};
 pub use explorer::ExplorerElement;
@@ -10,6 +11,7 @@ pub use explorer::{
     ExplorerOpError, ExplorerView, NameError, Viewport, VisibleRows, FONT_SIZE_PX,
     INDENT_PER_DEPTH_PX, MAX_NAME_LEN, ROW_HEIGHT_PX,
 };
+pub use pane::{pane_keymap, Pane};
 
 #[cfg(any(test, feature = "perf-probe"))]
 pub use explorer::{rows_realized, rows_realized_reset};
