@@ -226,7 +226,18 @@ impl Splits {
     /// ```
     /// Focus moves to the newly minted pane.  Returns the new [`PaneId`].
     pub fn split(&mut self, axis: Axis) -> PaneId {
+        // The whole design rests on `focused` always being a present leaf. If a future
+        // change ever violates that, `replace_leaf` below returns `None` and the tree
+        // would silently collapse to a single leaf — so make the violation loud in dev.
+        debug_assert!(
+            self.root.contains(self.focused),
+            "focus invariant violated entering split: {:?} not in tree",
+            self.focused
+        );
         let new_id = PaneId(self.next_id);
+        // Monotonic and never reset, so a freshly minted id can never collide with a
+        // present one (every present id is < next_id). Overflow after 2^32 splits panics
+        // in debug builds — practically unreachable in an interactive session.
         self.next_id += 1;
 
         let focused = self.focused;
@@ -258,6 +269,11 @@ impl Splits {
     /// Returns `Some(new_focused_id)` on success, `None` when the tree has exactly
     /// one leaf — the last pane is never closed.
     pub fn close_focused(&mut self) -> Option<PaneId> {
+        debug_assert!(
+            self.root.contains(self.focused),
+            "focus invariant violated entering close_focused: {:?} not in tree",
+            self.focused
+        );
         // Guard: never close the last pane.
         let panes = self.panes();
         if panes.len() <= 1 {
@@ -642,8 +658,10 @@ mod tests {
         Split(Axis),
         /// Close the focused pane (no-op if last).
         CloseFocused,
-        /// Focus the pane at `index % panes.len()` (always valid).
-        Focus(usize),
+        /// Focus an ARBITRARY raw id — may or may not be present. A non-present id
+        /// must be rejected by `focus()`'s `contains` guard, leaving the prior focus
+        /// intact; this is what exercises the stale-focus path.
+        Focus(u32),
     }
 
     fn arb_axis() -> impl Strategy<Value = Axis> {
@@ -654,7 +672,11 @@ mod tests {
         prop_oneof![
             arb_axis().prop_map(Op::Split),
             Just(Op::CloseFocused),
-            any::<usize>().prop_map(Op::Focus),
+            // Small ids usually hit a present pane (real focus change); arbitrary ids
+            // usually miss (exercise the reject-non-present guard). Both must keep the
+            // focus-is-present invariant.
+            (0u32..16).prop_map(Op::Focus),
+            any::<u32>().prop_map(Op::Focus),
         ]
     }
 
@@ -689,10 +711,23 @@ mod tests {
                             prop_assert_eq!(s.panes().len(), 1);
                         }
                     }
-                    Op::Focus(idx) => {
-                        let panes = s.panes();
-                        let target = panes[idx % panes.len()];
-                        s.focus(target);
+                    Op::Focus(raw) => {
+                        // May target a non-present id; focus() must reject it (guard)
+                        // and leave the prior valid focus intact. Either way the
+                        // focus-is-present invariant below must hold.
+                        let present_before = s.contains(PaneId(raw));
+                        let focused_before = s.focused();
+                        let changed = s.focus(PaneId(raw));
+                        prop_assert_eq!(
+                            changed, present_before,
+                            "focus() must return whether the id was present"
+                        );
+                        if !present_before {
+                            prop_assert_eq!(
+                                s.focused(), focused_before,
+                                "rejecting a non-present focus must leave focus unchanged"
+                            );
+                        }
                     }
                 }
 
@@ -721,6 +756,9 @@ mod tests {
         fn split_then_close_is_identity(
             // Build a reachable state by applying 0..10 splits first.
             prefix_splits in prop::collection::vec(arb_axis(), 0..10),
+            // Re-focus to an arbitrary present pane so identity is tested from a
+            // general focus state, not just the most-recently-split leaf.
+            focus_pick in any::<usize>(),
             split_axis in arb_axis(),
         ) {
             let mut s = Splits::new(PaneId(0));
@@ -729,6 +767,8 @@ mod tests {
             }
 
             let panes_before = s.panes();
+            let target = panes_before[focus_pick % panes_before.len()];
+            s.focus(target);
             let focused_before = s.focused();
 
             s.split(split_axis);
