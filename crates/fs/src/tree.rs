@@ -792,6 +792,126 @@ impl Workspace {
             }
         }
     }
+
+    // ── Provider-backed mutation methods ──────────────────────────────────────
+
+    /// Resolve the absolute path for a child named `name` inside directory `parent`.
+    ///
+    /// Returns [`FsError::NotFound`] when `parent` is not in the arena, and
+    /// [`FsError::NotADirectory`] when `parent` is a file node.
+    ///
+    /// `name` is assumed pre-validated by the caller (e.g. via
+    /// `lini_workbench::explorer::mutations::validate_name`).
+    fn child_path(&self, parent: NodeId, name: &str) -> Result<PathBuf, FsError> {
+        let node = self
+            .get(parent)
+            .ok_or_else(|| FsError::NotFound(PathBuf::new()))?;
+        if node.kind != FileKind::Dir {
+            return Err(FsError::NotADirectory(node.path.clone()));
+        }
+        Ok(node.path.join(name))
+    }
+
+    /// Create a file named `name` inside directory `parent` via the provider, then
+    /// reflect the change into the tree via [`apply_events`].
+    ///
+    /// Returns the new node's [`NodeId`] when the parent's children are already
+    /// loaded (i.e. the directory is expanded) so the row is immediately visible.
+    /// Returns `None` when the parent has not yet been expanded — the file exists
+    /// on disk and will appear once the user expands that directory.
+    ///
+    /// # Dedup
+    ///
+    /// The inevitable OS-watcher echo (`WatchKind::Created` for the same path) is
+    /// deduped by `apply_events` idempotency: `apply_create` short-circuits on
+    /// `node_at_path(path).is_some()`, so the echo is a structural no-op.
+    ///
+    /// [`apply_events`]: Workspace::apply_events
+    pub fn create_file(&mut self, parent: NodeId, name: &str) -> Result<Option<NodeId>, FsError> {
+        let path = self.child_path(parent, name)?;
+        self.provider.create_file(&path)?;
+        self.apply_events(&[WatchEvent {
+            path: path.clone(),
+            kind: WatchKind::Created,
+        }]);
+        Ok(self.node_at_path(&path))
+    }
+
+    /// Create a directory named `name` inside directory `parent` via the provider,
+    /// then reflect the change into the tree via [`apply_events`].
+    ///
+    /// Returns the new node's [`NodeId`] when the parent's children are already
+    /// loaded; `None` when the parent is not yet expanded.
+    ///
+    /// # Dedup
+    ///
+    /// The OS-watcher echo (`WatchKind::Created`) is deduped by `apply_events`
+    /// idempotency — see [`create_file`](Workspace::create_file).
+    pub fn create_dir(&mut self, parent: NodeId, name: &str) -> Result<Option<NodeId>, FsError> {
+        let path = self.child_path(parent, name)?;
+        self.provider.create_dir(&path)?;
+        self.apply_events(&[WatchEvent {
+            path: path.clone(),
+            kind: WatchKind::Created,
+        }]);
+        Ok(self.node_at_path(&path))
+    }
+
+    /// Rename node `id` to `new_name` (same parent directory) via the provider,
+    /// then reflect the change into the tree via [`apply_events`].
+    ///
+    /// # Dedup
+    ///
+    /// The OS-watcher echo (`WatchKind::Renamed { from, to }`) is deduped by
+    /// `apply_events` idempotency: after `rename_node` the old path is absent from
+    /// `path_index`, so the echo's `node_at_path(from)` returns `None` and falls
+    /// through to the "unknown from" branch, which calls `apply_create(to)` — which
+    /// in turn short-circuits because `node_at_path(to).is_some()`. Net: no-op.
+    pub fn rename(&mut self, id: NodeId, new_name: &str) -> Result<(), FsError> {
+        let from = self
+            .get(id)
+            .ok_or_else(|| FsError::NotFound(PathBuf::new()))?
+            .path
+            .clone();
+        let to = from
+            .parent()
+            .map(|p| p.join(new_name))
+            .ok_or_else(|| FsError::InvalidPath(from.clone()))?;
+        self.provider.rename(&from, &to)?;
+        self.apply_events(&[WatchEvent {
+            path: from.clone(),
+            kind: WatchKind::Renamed {
+                from: from.clone(),
+                to,
+            },
+        }]);
+        Ok(())
+    }
+
+    /// Remove node `id` (file or entire subtree) via the provider — on
+    /// [`LocalFs`] this moves the entry to the OS trash (recoverable) — then
+    /// reflect the change via [`apply_events`].
+    ///
+    /// # Dedup
+    ///
+    /// The OS-watcher echo (`WatchKind::Removed`) is deduped by `apply_events`
+    /// idempotency: `node_at_path(path)` returns `None` after `remove_subtree`
+    /// has already tombstoned the node, so the echo is a structural no-op.
+    ///
+    /// [`LocalFs`]: crate::LocalFs
+    pub fn remove(&mut self, id: NodeId) -> Result<(), FsError> {
+        let path = self
+            .get(id)
+            .ok_or_else(|| FsError::NotFound(PathBuf::new()))?
+            .path
+            .clone();
+        self.provider.remove(&path)?;
+        self.apply_events(&[WatchEvent {
+            path: path.clone(),
+            kind: WatchKind::Removed,
+        }]);
+        Ok(())
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1754,6 +1874,208 @@ mod tests {
         let names: Vec<String> = ws.flatten().into_iter().map(|r| r.name).collect();
         assert!(names.contains(&"newsrc".to_string()));
     }
+
+    // ── Workspace mutation + dedup tests ─────────────────────────────────────────
+
+    /// Seed layout:
+    /// ```text
+    /// /r/
+    ///   src/        (dir, expanded)
+    ///     main.rs   (file)
+    ///   Cargo.toml  (file)
+    /// ```
+    fn mutation_workspace() -> (Workspace, InMemoryFs) {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.create_dir(Path::new("/r/src")).unwrap();
+        fs.write(Path::new("/r/src/main.rs"), b"fn main(){}")
+            .unwrap();
+        fs.write(Path::new("/r/Cargo.toml"), b"[package]").unwrap();
+        let mut ws = Workspace::open(
+            PathBuf::from("/r"),
+            Box::new(fs.clone()),
+            Box::new(NoIgnore),
+        );
+        ws.expand(ws.root_id()).unwrap();
+        let src_id = ws.node_at_path(Path::new("/r/src")).unwrap();
+        ws.expand(src_id).unwrap();
+        (ws, fs)
+    }
+
+    /// `create_file` inserts exactly one node; the echo `Created` is a no-op.
+    #[test]
+    fn create_file_idempotent_after_echo() {
+        let (mut ws, _fs) = mutation_workspace();
+        let src_id = ws.node_at_path(Path::new("/r/src")).unwrap();
+
+        let before = match ws.get(src_id).unwrap().children.clone() {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!("src not loaded"),
+        };
+
+        let new_id = ws.create_file(src_id, "lib.rs").unwrap();
+        assert!(new_id.is_some(), "must return NodeId for loaded parent");
+
+        let after_create = match ws.get(src_id).unwrap().children.clone() {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!(),
+        };
+        assert_eq!(after_create, before + 1);
+
+        // Simulate the OS-watcher echo — must be a no-op.
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/src/lib.rs"),
+            kind: crate::WatchKind::Created,
+        }]);
+
+        let after_echo = match ws.get(src_id).unwrap().children.clone() {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!(),
+        };
+        assert_eq!(after_echo, after_create, "echo Created must be a no-op");
+        assert_eq!(
+            ws.flatten().iter().filter(|r| r.name == "lib.rs").count(),
+            1,
+            "exactly one lib.rs row"
+        );
+    }
+
+    /// `create_dir` inserts exactly one dir node; the echo is a no-op.
+    #[test]
+    fn create_dir_idempotent_after_echo() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root_id = ws.root_id();
+
+        let before = match ws.get(root_id).unwrap().children.clone() {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!(),
+        };
+
+        let new_id = ws.create_dir(root_id, "tests").unwrap();
+        assert!(new_id.is_some());
+
+        let after_create = match ws.get(root_id).unwrap().children.clone() {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!(),
+        };
+        assert_eq!(after_create, before + 1);
+
+        // Echo — no-op.
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/tests"),
+            kind: crate::WatchKind::Created,
+        }]);
+
+        let after_echo = match ws.get(root_id).unwrap().children.clone() {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!(),
+        };
+        assert_eq!(after_echo, after_create, "echo Created is a no-op");
+    }
+
+    /// `rename` moves the node; both `Renamed` echo and `[Removed{from}, Created{to}]` are no-ops.
+    #[test]
+    fn rename_idempotent_after_echo() {
+        let (mut ws, _fs) = mutation_workspace();
+        let cargo_id = ws.node_at_path(Path::new("/r/Cargo.toml")).unwrap();
+
+        ws.rename(cargo_id, "Cargo2.toml").unwrap();
+
+        assert_eq!(ws.node_at_path(Path::new("/r/Cargo.toml")), None);
+        assert!(ws.node_at_path(Path::new("/r/Cargo2.toml")).is_some());
+
+        // Echo 1: Renamed{from,to} — no-op.
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/Cargo.toml"),
+            kind: crate::WatchKind::Renamed {
+                from: PathBuf::from("/r/Cargo.toml"),
+                to: PathBuf::from("/r/Cargo2.toml"),
+            },
+        }]);
+        assert_eq!(
+            ws.flatten()
+                .iter()
+                .filter(|r| r.name == "Cargo2.toml")
+                .count(),
+            1,
+            "exactly one Cargo2.toml after Renamed echo"
+        );
+        assert_eq!(
+            ws.flatten()
+                .iter()
+                .filter(|r| r.name == "Cargo.toml")
+                .count(),
+            0
+        );
+
+        // Echo 2: alternate OS shape [Removed{from}, Created{to}] — also no-op.
+        ws.apply_events(&[
+            crate::WatchEvent {
+                path: PathBuf::from("/r/Cargo.toml"),
+                kind: crate::WatchKind::Removed,
+            },
+            crate::WatchEvent {
+                path: PathBuf::from("/r/Cargo2.toml"),
+                kind: crate::WatchKind::Created,
+            },
+        ]);
+        assert_eq!(
+            ws.flatten()
+                .iter()
+                .filter(|r| r.name == "Cargo2.toml")
+                .count(),
+            1,
+            "exactly one Cargo2.toml after alt echo"
+        );
+    }
+
+    /// `remove` deletes the subtree; echo `Removed` leaves it absent (no panic, no resurrection).
+    #[test]
+    fn remove_idempotent_after_echo() {
+        let (mut ws, _fs) = mutation_workspace();
+        let src_id = ws.node_at_path(Path::new("/r/src")).unwrap();
+
+        ws.remove(src_id).unwrap();
+
+        assert_eq!(ws.node_at_path(Path::new("/r/src")), None);
+        assert!(!ws.flatten().iter().any(|r| r.name == "src"));
+
+        // Echo Removed — no panic, no resurrection.
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/src"),
+            kind: crate::WatchKind::Removed,
+        }]);
+        assert_eq!(ws.node_at_path(Path::new("/r/src")), None);
+        assert!(
+            !ws.flatten().iter().any(|r| r.name == "src"),
+            "src must stay absent after Removed echo"
+        );
+    }
+
+    /// An EXTERNAL `Created` event for a path no op created DOES add a node.
+    /// Proves genuine external changes still merge into the tree.
+    #[test]
+    fn external_create_merges_into_tree() {
+        let (mut ws, fs) = mutation_workspace();
+
+        // Seed the file in the underlying provider so metadata() works.
+        fs.write(Path::new("/r/external.rs"), b"// external")
+            .unwrap();
+
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/external.rs"),
+            kind: crate::WatchKind::Created,
+        }]);
+
+        assert!(
+            ws.node_at_path(Path::new("/r/external.rs")).is_some(),
+            "external Created must add node to tree"
+        );
+        assert!(
+            ws.flatten().iter().any(|r| r.name == "external.rs"),
+            "external.rs must appear in flatten"
+        );
+    }
 }
 
 // ── Proptests ─────────────────────────────────────────────────────────────────
@@ -2178,5 +2500,221 @@ mod proptests {
                 "incremental apply_events must equal fresh rebuild (full tuple compare)"
             );
         }
+    }
+
+    // ── Workspace mutation + dedup tests ─────────────────────────────────────────
+
+    /// Helper: workspace with an expanded root and a `src/` dir (loaded), plus `Cargo.toml`.
+    /// Layout:
+    /// ```text
+    /// /r/
+    ///   src/        (dir, expanded)
+    ///     main.rs   (file)
+    ///   Cargo.toml  (file)
+    /// ```
+    fn mutation_workspace() -> (Workspace, InMemoryFs) {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.create_dir(Path::new("/r/src")).unwrap();
+        fs.write(Path::new("/r/src/main.rs"), b"fn main(){}")
+            .unwrap();
+        fs.write(Path::new("/r/Cargo.toml"), b"[package]").unwrap();
+        let mut ws = Workspace::open(
+            PathBuf::from("/r"),
+            Box::new(fs.clone()),
+            Box::new(NoIgnore),
+        );
+        ws.expand(ws.root_id()).unwrap();
+        let src_id = ws.node_at_path(Path::new("/r/src")).unwrap();
+        ws.expand(src_id).unwrap();
+        (ws, fs)
+    }
+
+    /// `create_file` inserts exactly one node; the echo `Created` is a no-op (count unchanged).
+    #[test]
+    fn create_file_idempotent_after_echo() {
+        let (mut ws, _fs) = mutation_workspace();
+        let src_id = ws.node_at_path(Path::new("/r/src")).unwrap();
+
+        // Count children of src before.
+        let before = match ws.get(src_id).unwrap().children.clone() {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!("src not loaded"),
+        };
+
+        // Perform the mutation.
+        let new_id = ws.create_file(src_id, "lib.rs").unwrap();
+        assert!(new_id.is_some(), "should return NodeId for loaded parent");
+
+        // Children grew by exactly 1.
+        let after_create = match ws.get(src_id).unwrap().children.clone() {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!(),
+        };
+        assert_eq!(after_create, before + 1);
+
+        // Simulate the OS-watcher echo — must be a no-op.
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/src/lib.rs"),
+            kind: crate::WatchKind::Created,
+        }]);
+
+        let after_echo = match ws.get(src_id).unwrap().children.clone() {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!(),
+        };
+        assert_eq!(
+            after_echo, after_create,
+            "echo Created must be a no-op (idempotent)"
+        );
+        // Exactly one node for the path.
+        assert_eq!(
+            ws.flatten().iter().filter(|r| r.name == "lib.rs").count(),
+            1,
+            "exactly one lib.rs row"
+        );
+    }
+
+    /// `create_dir` inserts exactly one dir node; the echo is a no-op.
+    #[test]
+    fn create_dir_idempotent_after_echo() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root_id = ws.root_id();
+
+        let before = match ws.get(root_id).unwrap().children.clone() {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!(),
+        };
+
+        let new_id = ws.create_dir(root_id, "tests").unwrap();
+        assert!(new_id.is_some());
+
+        let after_create = match ws.get(root_id).unwrap().children.clone() {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!(),
+        };
+        assert_eq!(after_create, before + 1);
+
+        // Echo — no-op.
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/tests"),
+            kind: crate::WatchKind::Created,
+        }]);
+
+        let after_echo = match ws.get(root_id).unwrap().children.clone() {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!(),
+        };
+        assert_eq!(after_echo, after_create, "echo Created is a no-op");
+    }
+
+    /// `rename` moves the node; a `Renamed` echo is a no-op; the alternate OS echo
+    /// (`[Removed{from}, Created{to}]`) is also a no-op.
+    #[test]
+    fn rename_idempotent_after_echo() {
+        let (mut ws, _fs) = mutation_workspace();
+        let cargo_id = ws.node_at_path(Path::new("/r/Cargo.toml")).unwrap();
+
+        ws.rename(cargo_id, "Cargo2.toml").unwrap();
+
+        // Node is at new path, absent at old path.
+        assert_eq!(ws.node_at_path(Path::new("/r/Cargo.toml")), None);
+        assert!(ws.node_at_path(Path::new("/r/Cargo2.toml")).is_some());
+
+        // Echo 1: Renamed{from,to} — no-op.
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/Cargo.toml"),
+            kind: crate::WatchKind::Renamed {
+                from: PathBuf::from("/r/Cargo.toml"),
+                to: PathBuf::from("/r/Cargo2.toml"),
+            },
+        }]);
+        assert_eq!(
+            ws.flatten()
+                .iter()
+                .filter(|r| r.name == "Cargo2.toml")
+                .count(),
+            1,
+            "exactly one Cargo2.toml after Renamed echo"
+        );
+        assert_eq!(
+            ws.flatten()
+                .iter()
+                .filter(|r| r.name == "Cargo.toml")
+                .count(),
+            0
+        );
+
+        // Echo 2: alternate [Removed{from}, Created{to}] shape — also no-op.
+        ws.apply_events(&[
+            crate::WatchEvent {
+                path: PathBuf::from("/r/Cargo.toml"),
+                kind: crate::WatchKind::Removed,
+            },
+            crate::WatchEvent {
+                path: PathBuf::from("/r/Cargo2.toml"),
+                kind: crate::WatchKind::Created,
+            },
+        ]);
+        assert_eq!(
+            ws.flatten()
+                .iter()
+                .filter(|r| r.name == "Cargo2.toml")
+                .count(),
+            1,
+            "exactly one Cargo2.toml after alt echo"
+        );
+    }
+
+    /// `remove` deletes the subtree; the echo `Removed` leaves it absent (no panic, no resurrection).
+    #[test]
+    fn remove_idempotent_after_echo() {
+        let (mut ws, _fs) = mutation_workspace();
+        let src_id = ws.node_at_path(Path::new("/r/src")).unwrap();
+
+        ws.remove(src_id).unwrap();
+
+        assert_eq!(ws.node_at_path(Path::new("/r/src")), None);
+        assert!(
+            !ws.flatten().iter().any(|r| r.name == "src"),
+            "src must be gone after remove"
+        );
+
+        // Echo Removed — no panic, no resurrection.
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/src"),
+            kind: crate::WatchKind::Removed,
+        }]);
+        assert_eq!(ws.node_at_path(Path::new("/r/src")), None);
+        assert!(
+            !ws.flatten().iter().any(|r| r.name == "src"),
+            "src must stay absent after Removed echo"
+        );
+    }
+
+    /// An EXTERNAL `Created` event for a path NO op created DOES add a node.
+    /// Proves genuine external changes still merge into the tree.
+    #[test]
+    fn external_create_merges_into_tree() {
+        let (mut ws, fs) = mutation_workspace();
+
+        // Write the file to the underlying fs so metadata() works.
+        fs.write(Path::new("/r/external.rs"), b"// external")
+            .unwrap();
+
+        // No op created this path — it arrives purely from outside (another process).
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/external.rs"),
+            kind: crate::WatchKind::Created,
+        }]);
+
+        assert!(
+            ws.node_at_path(Path::new("/r/external.rs")).is_some(),
+            "external Created must add node to tree"
+        );
+        assert!(
+            ws.flatten().iter().any(|r| r.name == "external.rs"),
+            "external.rs must appear in flatten"
+        );
     }
 }

@@ -59,6 +59,13 @@ Planned surface — items land in Tasks 2–6 (see the Phase-4 implementation pl
 - `diff(tree: Tree, events: &[WatchEvent]) -> (Tree, RowDelta)` — pure function; keyed by stable
   `NodeId`; produces a minimal correct row delta (spec D6/D7/D8).
 - `RowDelta` — the set of insertions/removals applied to the flattened view.
+- **Provider-backed mutation methods** on `Workspace` — each calls the provider then reflects via
+  `apply_events`; the OS-watcher echo is deduped by `apply_events` idempotency (no separate
+  suppression mechanism):
+  - `create_file(parent: NodeId, name: &str) -> Result<Option<NodeId>, FsError>`
+  - `create_dir(parent: NodeId, name: &str) -> Result<Option<NodeId>, FsError>`
+  - `rename(id: NodeId, new_name: &str) -> Result<(), FsError>`
+  - `remove(id: NodeId) -> Result<(), FsError>` (OS trash on `LocalFs`; recoverable)
 
 **Adapters**
 - `LocalFs` — implements `FileSystemProvider` over `std::fs` + `notify` + `ignore`.
@@ -150,5 +157,9 @@ layering law), **no** `lini-syntax`, **no** `lini-config`, **no** `lini-editor`,
   expanded state.
 - **Watcher integration** (`tests/`): a real `LocalFs::watch` on a `tempfile` directory receives an
   event when a file is created/modified/removed.
+- **Workspace mutation + dedup proofs** (`src/tree.rs`): `create_file`/`create_dir`/`rename`/`remove`
+  insert/move/delete exactly one node; feeding the OS-watcher echo (and the alternate
+  `[Removed{from}, Created{to}]` shape for rename) leaves the count unchanged; an external
+  `Created` event for a path no op touched still merges into the tree.
 - **Coverage target: ≥90% line coverage** — `lini-fs` joins the `PURE_CRATES` set in the CI
   coverage gate. No unseeded clock or random is used in any test.

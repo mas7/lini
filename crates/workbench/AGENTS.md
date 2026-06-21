@@ -43,8 +43,17 @@ empty lib. The planned surface is documented here so the charter is complete on 
   `rows_realized_reset()` (exposed only under `#[cfg(any(test, feature = "perf-probe"))]`).
   - `explorer::view` — [`ExplorerView`] (the `Render` view: owns `Workspace`, drives keyboard nav,
     maintains the filtered row cache, emits [`ExplorerEvent::OpenPath`]);
-    [`ExplorerEvent`] (the event enum); [`explorer_keymap`] (the hardcoded Phase-4 keymap for
-    the `"Explorer"` key context: up/down/left/right/enter bindings).
+    [`ExplorerEvent`] (the event enum); [`ExplorerOpError`] (wraps `NameError` + `FsError`);
+    [`explorer_keymap`] (the hardcoded Phase-4 keymap for the `"Explorer"` key context:
+    up/down/left/right/enter/delete/backspace bindings).
+  - `ExplorerView` mutation methods: `create_file(name, cx)`, `create_folder(name, cx)`,
+    `rename_selected(new_name, cx)`, `delete_selected(cx)` (moves to OS trash; no confirm dialog
+    in v1), `reveal(path, cx)` (expands ancestors and selects the node).
+  - `ExplorerView::apply_watch_events(events, cx)` — the seam the live watcher-event pump
+    (Task 16) will drive; also used in tests to inject synthetic echo / external events.
+  - `explorer::mutations` — [`validate_name`] (pure name validation, no fs dependency);
+    [`NameError`] enum (Empty / Whitespace / Separator / Reserved / NulByte / TooLong);
+    `MAX_NAME_LEN = 255`.
 - `Pane` + `SplitTree` — `Pane` (tab strip + active `EditorView`; add/close/activate tab),
   `SplitTree` (recursive H/V split node tree; insert/close/focus operations; pure geometry,
   gpui-free, proptestable).
@@ -219,6 +228,14 @@ This deviation is intentional, documented, and bounded. No Constitution edit is 
 - **Integration harness (headless):** the umbrella's `open-folder → open-file → edit → split →
   save` flow, using `InMemoryFs` as the provider. Asserts dirty bit, dedup, split geometry, and
   that `mark_saved` clears the dirty flag only if the document version hasn't advanced.
+- **Name validation** (`src/explorer/mutations.rs`): each `NameError` variant is triggered by the
+  corresponding bad input; valid names (`"main.rs"`, `"sub dir"`, `".hidden"`) return `Ok(())`.
+- **Explorer mutations** (`src/explorer/view.rs`): `create_file`/`create_folder` add a row and
+  select the new node; parent resolution is correct for file-selected vs expanded-dir-selected;
+  `rename_selected` changes the name in `rows_cache`; `delete_selected` removes the row;
+  `create_file` followed by an OS-watcher echo via `apply_watch_events` yields exactly one row
+  (dedup proof); an external `Created` event merges into the view via `apply_watch_events`;
+  `reveal` expands ancestors and selects the target node.
 - Coverage expectation: pure modules (`SplitTree`, `BufferStore` pure logic) ≥ 90%; GPUI glue
   is covered by the state-transition + gate tests; pixel draw is excluded from the coverage bar
   (documented exception, mirroring `lini-editor`).
