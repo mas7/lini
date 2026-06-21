@@ -3111,6 +3111,8 @@ dependencies = [
  "lini-editor",
  "lini-fs",
  "lini-syntax",
+ "lini-text",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

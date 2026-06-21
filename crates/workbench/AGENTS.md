@@ -68,6 +68,7 @@ Currently wired (Phase 4):
 - `lini-syntax` (L2 — `language_for_path`, `LanguageId`; used at open-file to pick the language
   for the new `EditorView` — D13)
 - `lini-config` (L1 — `Theme`, `default_dark_theme`; the workbench renders themed chrome)
+- `lini-text` (L1 — `Transaction`, `Origin`; dev-dependency only, used in buffer-store tests)
 - `gpui` (the GPU framework; pinned at workspace rev)
 - `gpui_platform` (platform abstractions; pinned at workspace rev)
 
