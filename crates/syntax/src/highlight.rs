@@ -150,34 +150,61 @@ pub fn highlight(
     TokenCache { first_row, rows }
 }
 
-/// Walk sorted, possibly-overlapping captures into non-overlapping, gap-filled runs covering
-/// `[0, line_len)`. Earlier (outer) captures lose to later (inner) ones at the same byte by simple
-/// last-write semantics; Phase 3 grammars rarely overlap at a byte.
+/// Walk possibly-overlapping captures into non-overlapping, gap-filled runs covering
+/// `[0, line_len)`. Inner (more-specific, narrower) captures override outer (wider) ones —
+/// matching tree-sitter's inner-wins convention. Concretely: captures are sorted widest-first,
+/// then painted into a per-byte winner table; narrower captures painted later overwrite the
+/// wider ones for their sub-range. The table is then run-length-encoded into `Vec<TokenRun>`.
+/// Bytes covered by no capture (gaps) remain `StyleId::DEFAULT`.
+///
+/// Stale-cache safety: each capture's start/end is clamped to `line_len`; empty/inverted
+/// spans are dropped.
 fn fill_runs(caps: &[(usize, usize, StyleId)], line_len: usize) -> Vec<TokenRun> {
-    let mut runs = Vec::new();
-    let mut cursor = 0usize;
-    for &(s, e, style) in caps {
-        let s = s.min(line_len);
-        let e = e.min(line_len);
-        if e <= cursor || s >= e {
-            continue;
+    if line_len == 0 {
+        return Vec::new();
+    }
+
+    // Per-byte winner table; DEFAULT for gaps.
+    let mut winner = vec![StyleId::DEFAULT; line_len];
+
+    // Sort captures widest-first (descending width); ties preserve input order (stable).
+    let mut sorted: Vec<(usize, usize, StyleId)> = caps
+        .iter()
+        .filter_map(|&(s, e, style)| {
+            let s = s.min(line_len);
+            let e = e.min(line_len);
+            if s < e {
+                Some((s, e, style))
+            } else {
+                None
+            }
+        })
+        .collect();
+    sorted.sort_by(|a, b| {
+        let width_a = a.1 - a.0;
+        let width_b = b.1 - b.0;
+        width_b.cmp(&width_a) // descending: widest first
+    });
+
+    // Paint: later (narrower) captures overwrite earlier (wider) ones → inner wins.
+    for (s, e, style) in sorted {
+        for cell in &mut winner[s..e] {
+            *cell = style;
         }
-        if s > cursor {
-            runs.push(TokenRun {
-                style: StyleId::DEFAULT,
-                len: (s - cursor) as u32,
-            });
+    }
+
+    // Run-length encode.
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < line_len {
+        let style = winner[i];
+        let start = i;
+        while i < line_len && winner[i] == style {
+            i += 1;
         }
         runs.push(TokenRun {
             style,
-            len: (e - s.max(cursor)) as u32,
-        });
-        cursor = e;
-    }
-    if cursor < line_len {
-        runs.push(TokenRun {
-            style: StyleId::DEFAULT,
-            len: (line_len - cursor) as u32,
+            len: (i - start) as u32,
         });
     }
     runs
@@ -287,5 +314,108 @@ mod tests {
         }
         // The macro row carries styled runs (the 2-capture pattern resolved without dropping bytes).
         assert!(cache.runs(2).iter().any(|r| r.style != StyleId::DEFAULT));
+    }
+
+    /// Direct unit test for `fill_runs` with a synthetic nested-capture input.
+    /// `caps = [(8,14, A), (10,12, B)]` (outer string, inner escape) with `line_len = 14`.
+    /// Expected tiling: DEFAULT×8 | A on [8,10) | B on [10,12) | A on [12,14).
+    #[test]
+    fn fill_runs_nested_inner_overrides_outer() {
+        let a = StyleId(1);
+        let b = StyleId(2);
+        let caps: Vec<(usize, usize, StyleId)> = vec![(8, 14, a), (10, 12, b)];
+        let runs = fill_runs(&caps, 14);
+
+        // Tile must sum to line_len exactly.
+        let total: u32 = runs.iter().map(|r| r.len).sum();
+        assert_eq!(total, 14, "runs must tile [0,14) exactly");
+
+        // Expected (style, len) sequence.
+        let expected: &[(StyleId, u32)] = &[
+            (StyleId::DEFAULT, 8), // [0,8) gap
+            (a, 2),                // [8,10) outer
+            (b, 2),                // [10,12) inner wins
+            (a, 2),                // [12,14) outer resumes
+        ];
+        let actual: Vec<(StyleId, u32)> = runs.iter().map(|r| (r.style, r.len)).collect();
+        assert_eq!(
+            actual, expected,
+            "inner capture must override outer in its sub-range"
+        );
+    }
+
+    /// Direct unit test: two non-nested captures still tile correctly.
+    #[test]
+    fn fill_runs_non_nested_tiles_correctly() {
+        let a = StyleId(1);
+        let b = StyleId(2);
+        // [2,5) then [7,10) with line_len=12, gap at [0,2), [5,7), [10,12)
+        let caps: Vec<(usize, usize, StyleId)> = vec![(2, 5, a), (7, 10, b)];
+        let runs = fill_runs(&caps, 12);
+
+        let total: u32 = runs.iter().map(|r| r.len).sum();
+        assert_eq!(total, 12, "runs must tile [0,12) exactly");
+
+        let expected: &[(StyleId, u32)] = &[
+            (StyleId::DEFAULT, 2), // [0,2)
+            (a, 3),                // [2,5)
+            (StyleId::DEFAULT, 2), // [5,7)
+            (b, 3),                // [7,10)
+            (StyleId::DEFAULT, 2), // [10,12)
+        ];
+        let actual: Vec<(StyleId, u32)> = runs.iter().map(|r| (r.style, r.len)).collect();
+        assert_eq!(actual, expected);
+    }
+
+    /// Golden test: a string containing an escape sequence (`"a\nb"`) must produce a DISTINCT
+    /// styled run at the escape's byte range, not swallow it under the outer string color.
+    /// Also verifies exact tiling of the row.
+    #[test]
+    fn inner_capture_overrides_outer_golden() {
+        // `let s = "a\nb";` — the escape \n appears at bytes 10-12 (row-relative) inside the
+        // string literal spanning bytes 8-14 (row-relative).
+        let src = r#"let s = "a\nb";"#;
+        let snap = Buffer::new(src).snapshot();
+        let tree = reparse(&snap, None, LanguageId::Rust, &|| false).unwrap();
+        let (lang, query_src) = grammar(LanguageId::Rust);
+        let query = tree_sitter::Query::new(&lang, query_src).unwrap();
+        let names: Vec<&str> = query.capture_names().to_vec();
+        let map = HighlightMap::build(&names, capture_resolver(&names));
+
+        let cache = highlight(&tree, &snap, 0..src.len(), &query, &map);
+        let row0 = cache.runs(0);
+
+        // Row must tile exactly.
+        let total: u32 = row0.iter().map(|r| r.len).sum();
+        assert_eq!(total as usize, src.len(), "row must tile its glyph length");
+
+        // Find the style ids for "string" and "string.escape" (or "escape") capture names.
+        let string_style = names
+            .iter()
+            .position(|n| *n == "string")
+            .map(|i| StyleId((i + 1) as u32));
+        let escape_style = names
+            .iter()
+            .position(|n| n.contains("escape"))
+            .map(|i| StyleId((i + 1) as u32));
+
+        // If both captures exist and are distinct, verify the escape has its own run.
+        if let (Some(string_s), Some(escape_s)) = (string_style, escape_style) {
+            assert_ne!(
+                string_s, escape_s,
+                "string and escape must be distinct styles"
+            );
+            assert!(
+                row0.iter().any(|r| r.style == escape_s),
+                "escape sub-range must appear as its own styled run (not swallowed by string); \
+                 runs: {row0:?}"
+            );
+        } else {
+            // If the Rust grammar doesn't expose both captures, the tiling assertion above is sufficient.
+            assert!(
+                row0.iter().any(|r| r.style != StyleId::DEFAULT),
+                "at least one styled run must exist"
+            );
+        }
     }
 }

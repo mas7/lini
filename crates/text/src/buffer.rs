@@ -36,6 +36,14 @@ impl Snapshot {
         crate::rope_ops::line(&self.rope, row)
     }
 
+    /// An iterator yielding the byte length of each line in document order. O(1) amortized per
+    /// line (ropey's linear B-tree walk), making a full scan O(n) — not O(n·log n). The iterator
+    /// includes the trailing newline byte(s) in each line's length, exactly as `line(row).len_bytes()`
+    /// would, but without an O(log n) per-row descent.
+    pub fn line_byte_lens(&self) -> impl Iterator<Item = usize> + '_ {
+        self.rope.lines().map(|s| s.len_bytes())
+    }
+
     /// The text of a byte range, zero-copy. `range` ends must be on char boundaries.
     pub fn byte_slice(&self, range: std::ops::Range<usize>) -> crate::TextSlice<'_> {
         crate::rope_ops::byte_slice(&self.rope, range)
@@ -481,6 +489,30 @@ mod tests {
         assert_eq!(b.text(), "hello");
         assert!(b.redo());
         assert_eq!(b.text(), "hello world");
+    }
+
+    #[test]
+    fn line_byte_lens_matches_per_line_byte_spans() {
+        // Each line's length includes its trailing break; the lengths partition the document, so
+        // their sum is always len_bytes(). Covers empty/single/trailing-newline/multibyte.
+        let cases: &[(&str, &[usize])] = &[
+            ("", &[0]),
+            ("a", &[1]),
+            ("a\n", &[2, 0]),
+            ("a\nbb\n", &[2, 3, 0]),
+            ("é€😀", &[9]),    // 2 + 3 + 4 bytes, single line
+            ("é\n€", &[3, 3]), // "é\n" = 3, "€" = 3
+        ];
+        for &(doc, expected) in cases {
+            let s = Buffer::new(doc).snapshot();
+            let got: Vec<usize> = s.line_byte_lens().collect();
+            assert_eq!(got, expected, "line_byte_lens mismatch for {doc:?}");
+            assert_eq!(
+                got.iter().sum::<usize>(),
+                s.len_bytes(),
+                "line byte lengths must sum to len_bytes for {doc:?}"
+            );
+        }
     }
 
     proptest::proptest! {

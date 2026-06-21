@@ -41,6 +41,7 @@ pub fn check(root: &Path) -> Vec<Violation> {
     check_crate_charters(root, &mut v);
     check_root_index(root, &mut v);
     check_layering(root, &mut v);
+    check_package_names(root, &mut v);
     v.sort();
     v
 }
@@ -491,6 +492,76 @@ fn collect_internal_deps(
     }
 }
 
+/// Assert that every `crates/<dir>` whose `Cargo.toml` exists declares
+/// `[package].name == "lini-<dir>"`.
+///
+/// The layering engine identifies internal dependencies via
+/// `pkg.strip_prefix("lini-")` while looking up allowed deps/layers by
+/// directory name.  If a crate's package name diverges from `lini-<dir>` the
+/// inbound edges are invisible to the layering law, letting any crate depend
+/// on it without governance scrutiny.  This check closes that gap by
+/// mechanically enforcing the naming convention stated in AGENTS.md.
+fn check_package_names(root: &Path, out: &mut Vec<Violation>) {
+    let Ok(entries) = std::fs::read_dir(root.join("crates")) else {
+        return; // no crates yet — vacuously fine
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let cargo_toml = dir.join("Cargo.toml");
+        if !cargo_toml.is_file() {
+            continue; // not a crate
+        }
+        // read_dir entries always have a final path component.
+        #[allow(
+            clippy::expect_used,
+            reason = "read_dir entries always have a final path component"
+        )]
+        let dir_name = dir
+            .file_name()
+            .expect("read_dir entries always have a final component")
+            .to_string_lossy()
+            .to_string();
+        let expected = format!("lini-{dir_name}");
+        let Ok(text) = std::fs::read_to_string(&cargo_toml) else {
+            // Unreadable Cargo.toml — the layering check already handles this.
+            continue;
+        };
+        let Ok(manifest) = text.parse::<toml::Table>() else {
+            // Invalid TOML — the layering check already flags this.
+            continue;
+        };
+        let pkg_name = manifest
+            .get("package")
+            .and_then(|p| p.as_table())
+            .and_then(|t| t.get("name"))
+            .and_then(|n| n.as_str());
+        // Binary-crate exception: a crate that is a pure `[[bin]]` (no `[lib]`) is allowed
+        // to carry `name = "<dir_name>"` instead of `"lini-<dir_name>"`.  The product binary
+        // `crates/lini` is the canonical example: its package name is `lini`, not `lini-lini`.
+        let is_pure_bin = manifest.get("bin").is_some() && manifest.get("lib").is_none();
+        let name_matches = match pkg_name {
+            Some(found) => found == expected || (is_pure_bin && found == dir_name),
+            None => false,
+        };
+        if name_matches {
+            // Correct — no violation.
+        } else {
+            match pkg_name {
+                Some(found) => {
+                    out.push(Violation(format!(
+                        "crate `{dir_name}` package name mismatch: found `{found}`, expected `{expected}` (crates/<dir> must be named lini-<dir>)"
+                    )));
+                }
+                None => {
+                    out.push(Violation(format!(
+                        "crate `{dir_name}` Cargo.toml is missing `[package].name` (expected `{expected}`)"
+                    )));
+                }
+            }
+        }
+    }
+}
+
 /// Test/helper entry point: run only the layering check.
 #[cfg(test)]
 pub(crate) fn check_layering_only(root: &Path) -> Vec<Violation> {
@@ -553,7 +624,11 @@ mod tests {
         for (name, charter) in crates {
             let cdir = root.join("crates").join(name);
             fs::create_dir_all(&cdir).unwrap();
-            fs::write(cdir.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+            fs::write(
+                cdir.join("Cargo.toml"),
+                format!("[package]\nname = \"lini-{name}\"\n"),
+            )
+            .unwrap();
             if let Some(body) = charter {
                 fs::write(cdir.join("AGENTS.md"), body).unwrap();
             }
@@ -1160,6 +1235,60 @@ mod tests {
                 && v.0.contains("config")
                 && v.0.contains("not allowed")),
             "syntax->config must be forbidden, got {vs2:?}"
+        );
+    }
+
+    // ── package-name convention tests ─────────────────────────────────────────
+
+    fn write_cargo_toml(root: &std::path::Path, dir: &str, pkg_name: &str) {
+        let cdir = root.join("crates").join(dir);
+        fs::create_dir_all(&cdir).unwrap();
+        fs::write(
+            cdir.join("Cargo.toml"),
+            format!("[package]\nname = \"{pkg_name}\"\nversion = \"0.0.0\"\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn correctly_named_crate_passes_package_name_check() {
+        let d = TempDir::new().unwrap();
+        write_cargo_toml(d.path(), "foo", "lini-foo");
+        let mut v = Vec::new();
+        check_package_names(d.path(), &mut v);
+        assert!(
+            v.is_empty(),
+            "correctly named crate should not trigger a violation, got {v:?}"
+        );
+    }
+
+    #[test]
+    fn crate_missing_lini_prefix_is_flagged() {
+        let d = TempDir::new().unwrap();
+        write_cargo_toml(d.path(), "foo", "foo"); // name="foo", expected "lini-foo"
+        let mut v = Vec::new();
+        check_package_names(d.path(), &mut v);
+        assert!(
+            v.iter().any(|viol| viol.0.contains("foo")
+                && viol.0.contains("lini-foo")
+                && viol.0.contains("mismatch")),
+            "missing lini- prefix should be flagged, got {v:?}"
+        );
+    }
+
+    #[test]
+    fn crate_with_wrong_dir_in_name_is_flagged() {
+        let d = TempDir::new().unwrap();
+        // dir is "foo" but package name is "lini-bar"
+        write_cargo_toml(d.path(), "foo", "lini-bar");
+        let mut v = Vec::new();
+        check_package_names(d.path(), &mut v);
+        assert!(
+            v.iter().any(|viol| viol.0.contains("foo")
+                && viol.0.contains("lini-bar")
+                && viol.0.contains("lini-foo")
+                && viol.0.contains("mismatch")),
+            "wrong dir suffix in name should be flagged, got {v:?}"
         );
     }
 }
