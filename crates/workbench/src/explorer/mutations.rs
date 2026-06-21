@@ -44,6 +44,14 @@ pub enum NameError {
 /// [`Workspace::create_file`], [`Workspace::create_dir`], or
 /// [`Workspace::rename`].
 ///
+/// The rejected set is the POSIX-invalid one (Lini targets macOS first). Names that
+/// are legal on APFS/HFS+ but problematic on other platforms — trailing dots/spaces,
+/// all-dot names like `...`, control characters, and Windows-reserved names (`CON`,
+/// `NUL`, …) — are intentionally NOT rejected here; cross-platform hardening is a
+/// future concern. An OS-level rejection still surfaces as a propagated [`FsError`].
+///
+/// [`FsError`]: lini_fs::FsError
+///
 /// [`Workspace::create_file`]: lini_fs::Workspace::create_file
 /// [`Workspace::create_dir`]: lini_fs::Workspace::create_dir
 /// [`Workspace::rename`]: lini_fs::Workspace::rename

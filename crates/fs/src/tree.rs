@@ -514,9 +514,10 @@ impl Workspace {
     /// the arena based on what the events report.
     ///
     /// Per-event behavior:
-    /// - `Created { path }`: if the path's parent is in the tree and its children
-    ///   are `Loaded`, insert a new child at the sorted position (respecting the
-    ///   ignore matcher). If the parent is `Unloaded` or unknown, ignore.
+    /// - `Created { path }`: if the parent is a known, loaded *directory* and the
+    ///   path can be `stat`ed, insert a new child at the sorted position (respecting
+    ///   the ignore matcher). If the parent is unknown/unloaded/not a directory, or
+    ///   the path cannot be `stat`ed (a stale/racing event), ignore.
     /// - `Removed { path }`: `node_at_path(path)` → `remove_subtree`.
     /// - `Renamed { from, to }`: `node_at_path(from)` → `rename_node(to)` + re-sort
     ///   parent's children. If `from` is unknown but `to`'s parent is loaded, treat
@@ -578,23 +579,24 @@ impl Workspace {
             None => return false,
         };
 
-        // Check whether parent's children are Loaded.
-        let is_loaded = match self.get(parent_id) {
-            Some(n) => n.children.is_loaded(),
+        // Parent must be a *directory* whose children are loaded. A file node is stored as
+        // `Children::Loaded(empty)`, so the loaded-check alone would let a malformed
+        // `Created{/file/child}` event push a child into a file; the `Dir` guard rejects it.
+        let parent_ready = match self.get(parent_id) {
+            Some(n) => n.kind == FileKind::Dir && n.children.is_loaded(),
             None => false,
         };
-        if !is_loaded {
+        if !parent_ready {
             return false;
         }
 
-        // Check ignore.
-        // Probe kind via metadata; fall back to File if unavailable.
-        let kind = self
-            .provider
-            .metadata(path)
-            .ok()
-            .map(|m| m.kind)
-            .unwrap_or(FileKind::File);
+        // Probe the kind via metadata. A `Created` event whose path we cannot stat is a stale
+        // or racing event (e.g. the entry already vanished); do NOT guess a kind and insert a
+        // phantom node that doesn't exist on disk — skip and let a later event reconcile.
+        let kind = match self.provider.metadata(path) {
+            Ok(m) => m.kind,
+            Err(_) => return false,
+        };
         let is_dir = kind == FileKind::Dir;
 
         if self.ignore.is_ignored(path, is_dir) {
@@ -2075,6 +2077,55 @@ mod tests {
             ws.flatten().iter().any(|r| r.name == "external.rs"),
             "external.rs must appear in flatten"
         );
+    }
+
+    /// A `Created` event for a path that cannot be `stat`ed (stale/racing — never written
+    /// to the provider) must NOT insert a phantom node. Guards `apply_create` against
+    /// inserting an entry that doesn't exist on disk.
+    #[test]
+    fn created_event_for_unstattable_path_inserts_nothing() {
+        let (mut ws, _fs) = mutation_workspace();
+
+        // Note: `/r/ghost.rs` is NEVER written to the provider, so metadata() errors.
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/ghost.rs"),
+            kind: crate::WatchKind::Created,
+        }]);
+
+        assert!(
+            ws.node_at_path(Path::new("/r/ghost.rs")).is_none(),
+            "a Created event for an unstattable path must not insert a phantom node"
+        );
+        assert!(
+            !ws.flatten().iter().any(|r| r.name == "ghost.rs"),
+            "phantom node must not appear in flatten"
+        );
+    }
+
+    /// A malformed `Created` event whose parent is a *file* (not a directory) must NOT
+    /// push a child into the file node. `apply_create` requires the parent to be a `Dir`.
+    #[test]
+    fn created_event_under_a_file_parent_inserts_nothing() {
+        let (mut ws, _fs) = mutation_workspace();
+        // `/r/Cargo.toml` is a file in `mutation_workspace`.
+        let file_id = ws.node_at_path(Path::new("/r/Cargo.toml")).unwrap();
+
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/Cargo.toml/child.rs"),
+            kind: crate::WatchKind::Created,
+        }]);
+
+        assert!(
+            ws.node_at_path(Path::new("/r/Cargo.toml/child.rs"))
+                .is_none(),
+            "must not insert a child under a file-kind parent"
+        );
+        match ws.get(file_id).map(|n| &n.children) {
+            Some(Children::Loaded(ids)) => {
+                assert!(ids.is_empty(), "file node must keep zero children")
+            }
+            other => panic!("expected Loaded(empty) children for a file, got {other:?}"),
+        }
     }
 }
 
