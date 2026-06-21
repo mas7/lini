@@ -25,7 +25,7 @@ use std::{
     time::SystemTime,
 };
 
-use gpui::{Entity, WeakEntity};
+use gpui::{App, AppContext as _, Entity, WeakEntity};
 use lini_editor::Document;
 use lini_fs::{FileRead, FileSystemProvider, FsError, LineEnding};
 use lini_syntax::{language_for_path, LanguageId};
@@ -297,35 +297,34 @@ impl BufferStore {
     /// 3. If the document is not dirty, return [`SaveOutcome::NotDirty`] early.
     /// 4. Serialize `snapshot.text()` with the entry's detected [`LineEnding`] — LF
     ///    internal → CRLF on disk for Windows files, LF on disk for Unix files.
-    /// 5. **Write + post-write UI update**: call `provider.write` then, on success,
-    ///    call `doc.mark_saved(saved_at_version)` and update `disk_baseline` to `None`
-    ///    so the next save skips the conflict check (we just wrote the content ourselves).
+    /// 5. **Dispatch the write off-thread**: spawn `provider.write` on the background
+    ///    executor, then hop back to the UI thread to call `doc.mark_saved(saved_at_version)`
+    ///    and clear `disk_baseline` (we just wrote the content ourselves).
     ///
-    /// # Off-thread design note (v1)
+    /// # Off-thread design (cornerstone: the 8.33 ms frame budget)
     ///
-    /// `BufferStore` is a plain struct, not a GPUI `Entity`.  Truly off-thread I/O
-    /// (write on the background executor, mark_saved on the UI thread) requires either
-    /// promoting the store to an `Entity` or passing an `AsyncApp` handle.  This v1
-    /// drives the write synchronously via `cx.background_spawn().detach_and_wait()`
-    /// — acceptable because `InMemoryFs::write` is O(1) (HashMap insert) and
-    /// `LocalFs::write` is an atomic temp-file+rename.  A future `Entity`-based store
-    /// will unblock the UI thread for large files.
+    /// `BufferStore` is a plain struct, not a GPUI `Entity`, but it does not need to be:
+    /// `App::spawn` gives the same capability as `Context::spawn` without a `this`.  Only
+    /// the genuinely blocking step — `provider.write` (`LocalFs` does an atomic temp-file +
+    /// `fsync` + rename) — runs on the background executor, so a slow disk never stalls a
+    /// frame.  The prep work that must read the entity (snapshot + serialize) and decide a
+    /// conflict (a cheap `stat`) stays on the UI thread, where it is pure-CPU and fast.
+    /// `disk_baseline` is `Arc<Mutex<…>>` and the document is an `Entity`, so both cross the
+    /// thread boundary cleanly; the post-write `mark_saved` runs back on the UI thread.
     ///
-    /// The **supersede invariant** ("edit during write keeps dirty") still holds: after
-    /// `mark_saved(v1)` the user may have applied a second edit bumping the version to
-    /// v2 > v1, so `is_dirty()` stays true.  Because `mark_saved` is called with the
-    /// snapshot version captured at save time, not the current version, the invariant
-    /// is automatic.
+    /// The **supersede invariant** ("edit during write keeps dirty") holds automatically:
+    /// `mark_saved` is called with the version captured at *dispatch* time, not the current
+    /// version.  If a newer edit arrived while the write was in flight, the current version
+    /// is greater, so `is_dirty()` stays true.
+    ///
+    /// `save` returns `SaveOutcome::Saved` as soon as the write is *dispatched*; the dirty
+    /// flag clears only after the background write completes (observable in tests by the
+    /// gap between the return and `run_until_parked`).
     ///
     /// # Errors
     ///
     /// Returns [`WorkbenchError::NotOpen`] when `path` is not open.
-    /// Returns [`WorkbenchError::Fs`] when the provider write fails.
-    pub fn save<C: gpui::AppContext>(
-        &mut self,
-        path: &Path,
-        cx: &mut C,
-    ) -> Result<SaveOutcome, WorkbenchError> {
+    pub fn save(&mut self, path: &Path, cx: &mut App) -> Result<SaveOutcome, WorkbenchError> {
         // Step 1: resolve canonical key and look up the live entry.
         let key = self
             .provider
@@ -343,47 +342,31 @@ impl BufferStore {
             .ok_or_else(|| WorkbenchError::NotOpen(key.clone()))?;
 
         // Step 2: conflict check — compare current on-disk metadata to the baseline.
+        // A missing current metadata (file deleted) or an absent baseline both mean
+        // "nothing to compare against" → proceed to write.
         let current_meta = self.provider.metadata(&key).ok();
-        let has_conflict = if let Some(meta) = &current_meta {
-            if let Ok(guard) = entry.disk_baseline.lock() {
-                if let Some(baseline) = *guard {
-                    let len_changed = meta.len != baseline.len;
-                    // Compare modified times: if both are None treat as unchanged.
-                    let mtime_changed = meta.modified != baseline.modified;
-                    len_changed || mtime_changed
-                } else {
-                    // No baseline captured — skip conflict check.
-                    false
-                }
-            } else {
-                false
+        let baseline_now = entry.disk_baseline.lock().ok().and_then(|g| *g);
+        let has_conflict = match (&current_meta, baseline_now) {
+            (Some(meta), Some(baseline)) => {
+                meta.len != baseline.len || meta.modified != baseline.modified
             }
-        } else {
-            // Cannot read metadata (e.g. file was deleted) — proceed to write.
-            false
+            _ => false,
         };
-
         if has_conflict {
             return Ok(SaveOutcome::Conflict);
         }
 
         // Step 3: early-return when not dirty.
-        let is_dirty = cx.read_entity(&doc_entity, |d, _| d.is_dirty());
-        if !is_dirty {
+        if !cx.read_entity(&doc_entity, |d, _| d.is_dirty()) {
             return Ok(SaveOutcome::NotDirty);
         }
 
-        // Step 4: snapshot + serialize with the file's original line-ending.
-        let (snapshot, saved_at_version, line_ending) = {
-            let entry = self
-                .open
-                .get(&key)
-                .ok_or_else(|| WorkbenchError::NotOpen(key.clone()))?;
-            let line_ending = entry.line_ending;
-            let (snap, ver) = cx.read_entity(&doc_entity, |d, _| (d.snapshot(), d.version()));
-            (snap, ver, line_ending)
-        };
-
+        // Step 4: snapshot + serialize with the file's original line-ending. This
+        // reads the entity, so it MUST run on the UI thread; it is pure CPU
+        // (rope → String) and fast. Only the disk write in step 5 goes off-thread.
+        let line_ending = entry.line_ending;
+        let (snapshot, saved_at_version) =
+            cx.read_entity(&doc_entity, |d, _| (d.snapshot(), d.version()));
         let lf_text = snapshot.text();
         let bytes: Vec<u8> = if line_ending == LineEnding::CrLf {
             lf_text.replace('\n', "\r\n").into_bytes()
@@ -391,34 +374,33 @@ impl BufferStore {
             lf_text.into_bytes()
         };
 
-        // Step 5: write via the provider.
-        // v1: synchronous on the calling thread (BufferStore is not a GPUI Entity,
-        // so we cannot hand off to the background executor and callback to the UI
-        // thread without promoting the store or passing an AsyncApp handle).
-        // For InMemoryFs this is O(1); for LocalFs it is an atomic temp-file+rename.
-        self.provider.write(&key, &bytes)?;
-
-        // Post-write: mark the document as saved at the version we snapshotted.
-        // If another edit was applied between `snapshot` and here, version is now
-        // greater than saved_at_version, so is_dirty() stays true (supersede is
-        // automatic — we do NOT mark_saved at the CURRENT version).
-        cx.update_entity(&doc_entity, |d, _| {
-            d.mark_saved(saved_at_version);
-        });
-
-        // Update baseline to None so the next save skips the conflict check
-        // (our write just updated the file; the old baseline is now stale).
-        //
-        // DESIGN CHOICE: setting to None rather than the post-write metadata avoids
-        // a second metadata() call.  The next `open` re-captures the baseline from
-        // the actual on-disk state.  If an external edit happens between this save
-        // and the next save WITHOUT a re-open, the conflict check is a false-negative —
-        // but the narrow window is acceptable for v1.
-        if let Some(entry) = self.open.get(&key) {
-            if let Ok(mut guard) = entry.disk_baseline.lock() {
-                *guard = None;
+        // Step 5: dispatch the write OFF the UI thread (mirrors editor::spawn_reparse).
+        // Everything captured is owned/`'static`: the provider (`Arc<dyn …>`), the key,
+        // the serialized bytes, a weak document handle, the shared baseline, and the
+        // dispatch-time version. The blocking `provider.write` runs on the background
+        // executor; on success we hop back to the UI thread to clear dirty + baseline.
+        let provider = Arc::clone(&self.provider);
+        let baseline = Arc::clone(&entry.disk_baseline);
+        let doc = doc_entity.downgrade();
+        let write_key = key.clone();
+        cx.spawn(async move |cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { provider.write(&write_key, &bytes) })
+                .await;
+            if result.is_ok() {
+                // Our write just changed the file, so the pre-save baseline is stale;
+                // clearing it means the next save skips the conflict check until the
+                // next `open` re-captures a fresh baseline from disk.
+                if let Ok(mut guard) = baseline.lock() {
+                    *guard = None;
+                }
+                // mark_saved at the DISPATCH-time version, not the current one: a newer
+                // edit (version > saved_at_version) correctly keeps the buffer dirty.
+                let _ = doc.update(cx, |d, _| d.mark_saved(saved_at_version));
             }
-        }
+        })
+        .detach();
 
         Ok(SaveOutcome::Saved)
     }
@@ -887,17 +869,26 @@ mod tests {
             "after edit must be dirty"
         );
 
-        let outcome = store.save(Path::new("/r/a.txt"), cx).unwrap();
+        let outcome = cx
+            .update(|app| store.save(Path::new("/r/a.txt"), app))
+            .unwrap();
         assert!(
             matches!(outcome, SaveOutcome::Saved),
             "expected Saved, got {outcome:?}"
+        );
+
+        // Off-thread: `save` returns once the write is DISPATCHED. The dirty flag
+        // clears only after the background write completes — so it is still set here.
+        assert!(
+            entity.read_with(cx, |d, _| d.is_dirty()),
+            "dirty must persist until the background write completes"
         );
 
         cx.run_until_parked();
 
         assert!(
             !entity.read_with(cx, |d, _| d.is_dirty()),
-            "after save must not be dirty"
+            "after the background write, dirty must be cleared"
         );
 
         // The provider must now hold the edited bytes.
@@ -929,7 +920,9 @@ mod tests {
 
         make_dirty(&entity, cx);
 
-        let outcome = store.save(Path::new("/r/win.txt"), cx).unwrap();
+        let outcome = cx
+            .update(|app| store.save(Path::new("/r/win.txt"), app))
+            .unwrap();
         assert!(matches!(outcome, SaveOutcome::Saved));
         cx.run_until_parked();
 
@@ -959,7 +952,9 @@ mod tests {
         make_dirty(&entity, cx);
 
         // Kick off the save (write task is spawned but NOT yet parked).
-        let outcome = store.save(Path::new("/r/a.txt"), cx).unwrap();
+        let outcome = cx
+            .update(|app| store.save(Path::new("/r/a.txt"), app))
+            .unwrap();
         assert!(matches!(outcome, SaveOutcome::Saved));
 
         // Before the background write completes, make ANOTHER edit.
@@ -993,7 +988,9 @@ mod tests {
             .unwrap();
 
         // Now attempt to save — must return Conflict, NOT clobber.
-        let outcome = store.save(Path::new("/r/a.txt"), cx).unwrap();
+        let outcome = cx
+            .update(|app| store.save(Path::new("/r/a.txt"), app))
+            .unwrap();
         assert!(
             matches!(outcome, SaveOutcome::Conflict),
             "expected Conflict when file changed externally, got {outcome:?}"
@@ -1016,8 +1013,8 @@ mod tests {
         let fs = Arc::new(InMemoryFs::new());
         let mut store = make_store(fs);
 
-        let err = store
-            .save(Path::new("/r/not-open.txt"), cx)
+        let err = cx
+            .update(|app| store.save(Path::new("/r/not-open.txt"), app))
             .expect_err("saving a non-open path must return an error");
 
         // We just need some error — check it is not the FileTooLarge variant.
