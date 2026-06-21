@@ -1,28 +1,35 @@
-//! File-explorer tree for `lini-workbench` (Task 11, Phase 4).
+//! File-explorer tree for `lini-workbench` (Tasks 11–12, Phase 4).
 //!
-//! This module is the **rendering layer** of the explorer: a virtualizing GPUI `Element`
-//! ([`ExplorerElement`]) that draws only the rows inside the current viewport — O(visible)
-//! realization regardless of tree depth. The pure geometry lives in [`projection`].
+//! This module is the **rendering and view layer** of the explorer:
 //!
-//! The view (Task 12) owns the [`lini_fs::Workspace`], calls `flatten()`, and hands the resulting
-//! `Vec<lini_fs::VisibleRow>` into [`ExplorerElement`]. Keyboard nav, file opening, and tree
-//! mutations arrive in Tasks 12–13 and are NOT part of this module.
+//! - [`ExplorerElement`] — a virtualizing GPUI `Element` that draws only the rows inside the
+//!   current viewport — O(visible) realization regardless of tree depth. The pure geometry lives
+//!   in [`projection`].
+//! - [`ExplorerView`] — the GPUI `Render` view that owns the [`lini_fs::Workspace`], drives
+//!   keyboard navigation, maintains an optional live filter, and emits [`ExplorerEvent::OpenPath`].
+//! - [`explorer_keymap`] — the hardcoded Phase-4 keymap for the `"Explorer"` key context.
 //!
 //! ## Public surface
 //!
 //! - [`ExplorerElement`] — the custom `Element` impl; construct via [`ExplorerElement::new`].
+//! - [`ExplorerView`] — the GPUI view; construct via [`ExplorerView::new`].
+//! - [`ExplorerEvent`] — events emitted by [`ExplorerView`].
+//! - [`explorer_keymap`] — hardcoded Phase-4 keybindings for the explorer panel.
+//! - [`explorer::view`] — view module containing the above types.
 //! - [`projection`] — pure geometry (no GPUI); headlessly testable and proptested.
 //! - `rows_realized()` / `rows_realized_reset()` — perf probe (gated by `#[cfg(any(test,
 //!   feature = "perf-probe"))]`; not a release surface).
 
 pub mod element;
 pub mod projection;
+pub mod view;
 
 pub use element::ExplorerElement;
 pub use projection::{
     indent_x, row_top, visible_rows, Viewport, VisibleRows, FONT_SIZE_PX, INDENT_PER_DEPTH_PX,
     ROW_HEIGHT_PX,
 };
+pub use view::{explorer_keymap, ExplorerEvent, ExplorerView};
 
 #[cfg(any(test, feature = "perf-probe"))]
 pub use element::{rows_realized, rows_realized_reset};

@@ -41,6 +41,10 @@ empty lib. The planned surface is documented here so the charter is complete on 
 - `Explorer` — the explorer GPUI view (`impl Render`), its tree `Element` (`ExplorerElement`
   implementing the three-method GPUI element lifecycle), and `rows_realized()` /
   `rows_realized_reset()` (exposed only under `#[cfg(any(test, feature = "perf-probe"))]`).
+  - `explorer::view` — [`ExplorerView`] (the `Render` view: owns `Workspace`, drives keyboard nav,
+    maintains the filtered row cache, emits [`ExplorerEvent::OpenPath`]);
+    [`ExplorerEvent`] (the event enum); [`explorer_keymap`] (the hardcoded Phase-4 keymap for
+    the `"Explorer"` key context: up/down/left/right/enter bindings).
 - `Pane` + `SplitTree` — `Pane` (tab strip + active `EditorView`; add/close/activate tab),
   `SplitTree` (recursive H/V split node tree; insert/close/focus operations; pure geometry,
   gpui-free, proptestable).
