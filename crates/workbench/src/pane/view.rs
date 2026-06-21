@@ -146,8 +146,13 @@ impl Pane {
     /// Close the tab at `index`.
     ///
     /// The removed [`TabItem`] is dropped, releasing the strong `Entity<Document>`
-    /// handle.  If no tabs remain, `active` is set to `None`; otherwise it is
-    /// clamped to `min(index, len - 1)` so it always points to a valid tab.
+    /// handle.  The active selection follows standard editor semantics:
+    /// - closing a tab **before** the active one shifts the active index down by one
+    ///   (the same file stays in view);
+    /// - closing a tab **after** the active one leaves the active index untouched;
+    /// - closing the **active** tab falls back to the nearest survivor
+    ///   (`min(index, len - 1)`);
+    /// - closing the last remaining tab sets `active` to `None`.
     pub fn close(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
@@ -156,7 +161,12 @@ impl Pane {
         self.active = if self.tabs.is_empty() {
             None
         } else {
-            Some(index.min(self.tabs.len() - 1))
+            Some(match self.active {
+                Some(a) if a > index => a - 1, // closed before active → it shifted left
+                Some(a) if a < index => a,     // closed after active → unchanged
+                // closed the active tab (or there was none) → nearest survivor
+                _ => index.min(self.tabs.len() - 1),
+            })
         };
         cx.notify();
     }
@@ -379,6 +389,34 @@ mod tests {
         assert_eq!(
             pane.read_with(vcx, |p, _| p.tab_path(0).map(|p| p.to_path_buf())),
             Some(std::path::PathBuf::from("/r/b.rs"))
+        );
+    }
+
+    /// Closing a *background* tab keeps the user on the tab they were viewing
+    /// (the active index follows the file, not the closed slot).
+    #[gpui::test]
+    fn close_background_tab_preserves_active(cx: &mut gpui::TestAppContext) {
+        let fs = seed_fs();
+        let store = make_store_cx(fs, cx);
+
+        // Open a, b, c — active is index 2 (c).
+        let (pane, vcx) = cx.add_window_view(|window, cx| {
+            let mut p = Pane::new(store.clone(), cx);
+            p.open(Path::new("/r/a.rs"), window, cx).unwrap();
+            p.open(Path::new("/r/b.rs"), window, cx).unwrap();
+            p.open(Path::new("/r/c.rs"), window, cx).unwrap();
+            p
+        });
+        assert_eq!(pane.read_with(vcx, |p, _| p.active_index()), Some(2));
+
+        // Close a background tab (a, index 0) — the viewed file (c) must stay active,
+        // now at index 1 after the shift.
+        pane.update(vcx, |p, cx| p.close(0, cx));
+        assert_eq!(pane.read_with(vcx, |p, _| p.active_index()), Some(1));
+        assert_eq!(
+            pane.read_with(vcx, |p, _| p.tab_path(1).map(|p| p.to_path_buf())),
+            Some(std::path::PathBuf::from("/r/c.rs")),
+            "the file under the cursor before the close must remain active"
         );
     }
 
