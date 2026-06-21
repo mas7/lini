@@ -27,7 +27,8 @@ pub use local::LocalFs;
 pub use memory::InMemoryFs;
 pub use provider::FileSystemProvider;
 pub use tree::{
-    Children, GitignoreMatcher, IgnoreMatcher, NoIgnore, Node, NodeId, VisibleRow, Workspace,
+    Children, GitignoreMatcher, IgnoreMatcher, NoIgnore, Node, NodeId, RowDelta, VisibleRow,
+    Workspace,
 };
 pub use types::{
     DirEntry, FileKind, FileRead, LineEnding, Metadata, WatchEvent, WatchKind, WatchStream,

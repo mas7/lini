@@ -173,6 +173,14 @@ impl WatchStream {
     pub fn try_recv(&self) -> Option<WatchEvent> {
         self.rx.try_recv().ok()
     }
+
+    /// Blocking receive with a timeout.
+    ///
+    /// Returns `Some(event)` if an event arrives within `timeout`, or `None`
+    /// if the timeout elapses or the sender has been dropped.
+    pub fn recv_timeout(&self, timeout: std::time::Duration) -> Option<WatchEvent> {
+        self.rx.recv_timeout(timeout).ok()
+    }
 }
 
 impl std::fmt::Debug for WatchStream {

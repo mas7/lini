@@ -9,23 +9,24 @@
 //! - [`NodeId`] — a stable interned identifier (arena index). Survives rename/move (spec D8).
 //! - [`Node`] — arena entry: `{ id, parent, name, kind, path, children: Children }`.
 //! - [`Children`] — either `Unloaded` (dir not yet read) or `Loaded(Vec<NodeId>)` (read and cached).
-//! - [`Workspace`] — holds the arena, a provider, the expanded set, and an ignore matcher.
-//!   `expand` is the only call that touches the provider.
+//! - [`Workspace`] — holds the arena, a provider, the expanded set, an ignore matcher,
+//!   and a path→[`NodeId`] index for O(1) lookup by path.
 //! - [`IgnoreMatcher`] — a pluggable `Send + Sync` trait. [`NoIgnore`] allows everything;
 //!   [`GitignoreMatcher`] wraps the `ignore` crate for real-path gitignore (used with [`LocalFs`]).
 //! - [`VisibleRow`] — one row emitted by `flatten`.
-//! - [`Workspace::flatten`] — O(visible) walk: root children → each expanded dir's children.
+//! - [`RowDelta`] — coarse changed/unchanged signal returned by [`Workspace::apply_events`].
+//! - [`Workspace::flatten`] — O(visible) walk: root children → each expanded dir children.
 //! - Keyboard-nav helpers: [`Workspace::nav_down`], [`Workspace::nav_up`],
 //!   [`Workspace::expand_target`], [`Workspace::collapse_target`].
 //!
 //! [`LocalFs`]: crate::LocalFs
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
-use crate::{FileKind, FileSystemProvider, FsError};
+use crate::{FileKind, FileSystemProvider, FsError, WatchEvent, WatchKind};
 
 // ── NodeId ────────────────────────────────────────────────────────────────────
 
@@ -35,7 +36,7 @@ use crate::{FileKind, FileSystemProvider, FsError};
 /// NEVER changes, even if the node is renamed or moved. Explorer state (expanded
 /// dirs, selected nodes) is keyed by `NodeId` so a rename does not lose it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct NodeId(u32);
+pub struct NodeId(pub(crate) u32);
 
 // ── Children ──────────────────────────────────────────────────────────────────
 
@@ -172,25 +173,44 @@ pub struct VisibleRow {
     pub expanded: bool,
 }
 
+// ── RowDelta ──────────────────────────────────────────────────────────────────
+
+/// A coarse delta returned by [`Workspace::apply_events`].
+///
+/// When `changed` is `true`, callers should re-invoke [`Workspace::flatten`]
+/// to rebuild their display list. A coarse signal is sufficient for v1; a
+/// precise per-row delta can be derived from before/after `flatten` by the
+/// explorer if needed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RowDelta {
+    /// `true` when the tree changed structurally (nodes added or removed).
+    pub changed: bool,
+}
+
 // ── Workspace ─────────────────────────────────────────────────────────────────
 
 /// A single-root, lazy file tree over a [`FileSystemProvider`] (spec D9).
 ///
 /// `Workspace` owns:
-/// - an arena (`Vec<Node>`) mapping [`NodeId`] → `Node`;
+/// - an arena (`Vec<Option<Node>>`) mapping [`NodeId`] → `Node` (tombstone slots are `None`);
 /// - the [`FileSystemProvider`] (the only disk seam);
 /// - the set of currently expanded directories;
-/// - an [`IgnoreMatcher`] consulted when loading children.
+/// - an [`IgnoreMatcher`] consulted when loading children;
+/// - a path→[`NodeId`] index for O(1) lookup by absolute path.
 ///
 /// All public methods are synchronous. Off-thread-ness is the workbench's
 /// responsibility (spec D6).
 pub struct Workspace {
-    arena: Vec<Node>,
+    /// Arena of nodes. Slots can be `None` (tombstoned by `remove_subtree`).
+    /// The `NodeId(i).0` maps directly to `arena[i]`. Indices are NEVER reused.
+    arena: Vec<Option<Node>>,
     /// All expanded directory [`NodeId`]s.
     pub expanded: HashSet<NodeId>,
     provider: Box<dyn FileSystemProvider>,
     ignore: Box<dyn IgnoreMatcher>,
     root: NodeId,
+    /// Reverse map: absolute path → [`NodeId`].
+    path_index: HashMap<PathBuf, NodeId>,
 }
 
 impl Workspace {
@@ -213,18 +233,20 @@ impl Workspace {
             parent: None,
             name: root_name,
             kind: FileKind::Dir,
-            path: root_path,
+            path: root_path.clone(),
             children: Children::Unloaded,
         };
 
-        let arena = vec![root];
+        let mut path_index = HashMap::new();
+        path_index.insert(root_path, NodeId(0));
 
         Workspace {
-            arena,
+            arena: vec![Some(root)],
             expanded: HashSet::new(),
             provider,
             ignore,
             root: NodeId(0),
+            path_index,
         }
     }
 
@@ -235,22 +257,33 @@ impl Workspace {
 
     /// Retrieve a node by [`NodeId`].
     ///
-    /// Returns `None` if the id is out of range (this should not happen in
-    /// correct usage — all ids come from the arena).
+    /// Returns `None` if the id is out of range or the slot is tombstoned.
     pub fn get(&self, id: NodeId) -> Option<&Node> {
-        self.arena.get(id.0 as usize)
+        self.arena.get(id.0 as usize).and_then(|slot| slot.as_ref())
     }
 
     /// Retrieve a mutable reference to a node by [`NodeId`].
     fn get_mut(&mut self, id: NodeId) -> Option<&mut Node> {
-        self.arena.get_mut(id.0 as usize)
+        self.arena
+            .get_mut(id.0 as usize)
+            .and_then(|slot| slot.as_mut())
     }
 
     /// Allocate a new node in the arena and return its [`NodeId`].
     fn alloc(&mut self, node: Node) -> NodeId {
         let id = NodeId(self.arena.len() as u32);
-        self.arena.push(node);
+        self.arena.push(Some(node));
         id
+    }
+
+    // ── path_index ────────────────────────────────────────────────────────────
+
+    /// Look up a [`NodeId`] by its absolute path.
+    ///
+    /// Returns `None` if the path is not in the tree (never loaded, removed, or
+    /// not yet seen).
+    pub fn node_at_path(&self, path: &Path) -> Option<NodeId> {
+        self.path_index.get(path).copied()
     }
 
     // ── Expand / collapse / toggle ────────────────────────────────────────────
@@ -346,10 +379,12 @@ impl Workspace {
                     parent: Some(id),
                     name: e.name,
                     kind: e.kind,
-                    path: child_path,
+                    path: child_path.clone(),
                     children: child_children,
                 };
-                self.alloc(child)
+                let allocated_id = self.alloc(child);
+                self.path_index.insert(child_path, allocated_id);
+                allocated_id
             })
             .collect();
 
@@ -365,9 +400,9 @@ impl Workspace {
 
     /// Update a node's path and name in the arena, preserving its [`NodeId`] (spec D8).
     ///
-    /// Also re-keys all descendant paths so the subtree stays consistent. The
-    /// expanded set and any external selection are unaffected (they key by
-    /// `NodeId`).
+    /// Also re-keys all descendant paths and the path index so the subtree stays
+    /// consistent. The expanded set and any external selection are unaffected
+    /// (they key by `NodeId`).
     ///
     /// Does NOT call the provider's `rename` — that is the workbench's job.
     pub fn rename_node(&mut self, id: NodeId, new_path: PathBuf) {
@@ -381,6 +416,10 @@ impl Workspace {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| new_path.to_string_lossy().into_owned());
 
+        // Update path_index: remove old, insert new for renamed node.
+        self.path_index.remove(&old_path);
+        self.path_index.insert(new_path.clone(), id);
+
         // Update this node.
         if let Some(node) = self.get_mut(id) {
             node.path = new_path.clone();
@@ -390,14 +429,229 @@ impl Workspace {
         // Re-key all descendant paths.
         let n = self.arena.len();
         for i in 0..n {
-            if self.arena[i].id != id {
-                if let Ok(suffix) = self.arena[i]
-                    .path
-                    .strip_prefix(&old_path)
-                    .map(|s| s.to_path_buf())
-                {
-                    self.arena[i].path = new_path.join(suffix);
+            if let Some(ref mut node) = self.arena[i] {
+                if node.id != id {
+                    if let Ok(suffix) = node.path.strip_prefix(&old_path).map(|s| s.to_path_buf()) {
+                        let new_descendant_path = new_path.join(&suffix);
+                        self.path_index.remove(&node.path);
+                        self.path_index.insert(new_descendant_path.clone(), node.id);
+                        node.path = new_descendant_path;
+                    }
                 }
+            }
+        }
+    }
+
+    // ── Remove subtree ────────────────────────────────────────────────────────
+
+    /// Remove the node at `id` and its entire subtree using tombstones.
+    ///
+    /// - Tombstones the arena slots (sets `None`)
+    /// - Removes ids from parent's `children` vec
+    /// - Removes all affected ids from `expanded`
+    /// - Removes all affected paths from `path_index`
+    ///
+    /// Other `NodeId`s are NOT affected (no index shifting).
+    pub fn remove_subtree(&mut self, id: NodeId) {
+        // Collect all nodes in the subtree via DFS.
+        let mut stack = vec![id];
+        let mut to_remove = vec![];
+        while let Some(cur) = stack.pop() {
+            to_remove.push(cur);
+            if let Some(node) = self.get(cur) {
+                if let Children::Loaded(ref children) = node.children {
+                    stack.extend_from_slice(children);
+                }
+            }
+        }
+
+        // Find parent before tombstoning.
+        let parent_id = self.get(id).and_then(|n| n.parent);
+
+        // Tombstone each node: remove from path_index, expanded, and arena slot.
+        for cur in &to_remove {
+            if let Some(node) = self.get(*cur) {
+                self.path_index.remove(&node.path.clone());
+            }
+            self.expanded.remove(cur);
+            if let Some(slot) = self.arena.get_mut(cur.0 as usize) {
+                *slot = None;
+            }
+        }
+
+        // Remove from parent's children vec.
+        if let Some(pid) = parent_id {
+            if let Some(parent) = self.get_mut(pid) {
+                if let Children::Loaded(ref mut ch) = parent.children {
+                    ch.retain(|&c| c != id);
+                }
+            }
+        }
+    }
+
+    // ── apply_events ─────────────────────────────────────────────────────────
+
+    /// Apply a batch of filesystem watch events to the tree, returning a [`RowDelta`].
+    ///
+    /// This is the **pure diff** (spec D6/D8): it is deterministic given the tree
+    /// state and the event list. It does NOT call the provider — it only mutates
+    /// the arena based on what the events report.
+    ///
+    /// Per-event behavior:
+    /// - `Created { path }`: if the path's parent is in the tree and its children
+    ///   are `Loaded`, insert a new child at the sorted position (respecting the
+    ///   ignore matcher). If the parent is `Unloaded` or unknown, ignore.
+    /// - `Removed { path }`: `node_at_path(path)` → `remove_subtree`.
+    /// - `Renamed { from, to }`: `node_at_path(from)` → `rename_node(to)` + re-sort
+    ///   parent's children. If `from` is unknown but `to`'s parent is loaded, treat
+    ///   as `Created { path: to }`.
+    /// - `Modified { path }`: no-op for the tree.
+    pub fn apply_events(&mut self, events: &[WatchEvent]) -> RowDelta {
+        let mut delta = RowDelta { changed: false };
+
+        for event in events {
+            match &event.kind {
+                WatchKind::Created => {
+                    if self.apply_create(&event.path) {
+                        delta.changed = true;
+                    }
+                }
+                WatchKind::Removed => {
+                    if let Some(node_id) = self.node_at_path(&event.path) {
+                        self.remove_subtree(node_id);
+                        delta.changed = true;
+                    }
+                }
+                WatchKind::Renamed { from, to } => {
+                    if let Some(node_id) = self.node_at_path(from) {
+                        self.rename_node(node_id, to.clone());
+                        // Re-sort parent's children after rename.
+                        let parent_id = self.get(node_id).and_then(|n| n.parent);
+                        if let Some(pid) = parent_id {
+                            self.sort_children(pid);
+                        }
+                        delta.changed = true;
+                    } else {
+                        // from is unknown — treat as Created{to} if parent is loaded.
+                        if self.apply_create(to) {
+                            delta.changed = true;
+                        }
+                    }
+                }
+                WatchKind::Modified => {
+                    // No-op: content changes don't affect tree structure.
+                }
+            }
+        }
+
+        delta
+    }
+
+    /// Internal helper: insert a newly created path into the tree.
+    ///
+    /// Returns `true` if the tree changed.
+    fn apply_create(&mut self, path: &Path) -> bool {
+        let parent_path = match path.parent() {
+            Some(p) => p.to_path_buf(),
+            None => return false,
+        };
+
+        // Parent must be known and loaded.
+        let parent_id = match self.node_at_path(&parent_path) {
+            Some(id) => id,
+            None => return false,
+        };
+
+        // Check whether parent's children are Loaded.
+        let is_loaded = match self.get(parent_id) {
+            Some(n) => n.children.is_loaded(),
+            None => false,
+        };
+        if !is_loaded {
+            return false;
+        }
+
+        // Check ignore.
+        // Probe kind via metadata; fall back to File if unavailable.
+        let kind = self
+            .provider
+            .metadata(path)
+            .ok()
+            .map(|m| m.kind)
+            .unwrap_or(FileKind::File);
+        let is_dir = kind == FileKind::Dir;
+
+        if self.ignore.is_ignored(path, is_dir) {
+            return false;
+        }
+
+        // If the path is already in the tree, skip.
+        if self.node_at_path(path).is_some() {
+            return false;
+        }
+
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+
+        let child_children = match kind {
+            FileKind::Dir => Children::Unloaded,
+            FileKind::File => Children::Loaded(Vec::new()),
+        };
+
+        let next_id = NodeId(self.arena.len() as u32);
+        let child = Node {
+            id: next_id,
+            parent: Some(parent_id),
+            name,
+            kind,
+            path: path.to_path_buf(),
+            children: child_children,
+        };
+        let new_id = self.alloc(child);
+        self.path_index.insert(path.to_path_buf(), new_id);
+
+        // Insert into parent's children vec.
+        if let Some(parent_node) = self.get_mut(parent_id) {
+            if let Children::Loaded(ref mut ch) = parent_node.children {
+                ch.push(new_id);
+            }
+        }
+
+        // Sort parent's children.
+        self.sort_children(parent_id);
+        true
+    }
+
+    /// Sort a parent node's children vec (dirs-first, case-insensitive name).
+    fn sort_children(&mut self, parent_id: NodeId) {
+        // Extract children ids.
+        let children = match self.get(parent_id) {
+            Some(n) => match &n.children {
+                Children::Loaded(ids) => ids.clone(),
+                Children::Unloaded => return,
+            },
+            None => return,
+        };
+
+        let mut sorted = children;
+        sorted.sort_by(|&a, &b| {
+            let a_entry = self.arena.get(a.0 as usize).and_then(|s| s.as_ref());
+            let b_entry = self.arena.get(b.0 as usize).and_then(|s| s.as_ref());
+            match (a_entry, b_entry) {
+                (Some(an), Some(bn)) => match (an.kind, bn.kind) {
+                    (FileKind::Dir, FileKind::File) => std::cmp::Ordering::Less,
+                    (FileKind::File, FileKind::Dir) => std::cmp::Ordering::Greater,
+                    _ => an.name.to_lowercase().cmp(&bn.name.to_lowercase()),
+                },
+                _ => std::cmp::Ordering::Equal,
+            }
+        });
+
+        if let Some(parent) = self.get_mut(parent_id) {
+            if let Children::Loaded(ref mut ch) = parent.children {
+                *ch = sorted;
             }
         }
     }
@@ -536,7 +790,7 @@ mod tests {
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     /// Seed a simple tree:
-    /// ```
+    /// ```text
     /// /root/
     ///   src/      (dir)
     ///     main.rs (file)
@@ -1083,6 +1337,350 @@ mod tests {
             names
         );
     }
+
+    // ── remove_subtree tests ──────────────────────────────────────────────────
+
+    /// Build: /r/src/ (dir), /r/Cargo.toml (file)
+    fn two_child_workspace() -> Workspace {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.create_dir(Path::new("/r/src")).unwrap();
+        fs.write(Path::new("/r/Cargo.toml"), b"[package]").unwrap();
+        Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore))
+    }
+
+    fn get_src_id(ws: &Workspace) -> NodeId {
+        match ws.get(ws.root_id()).unwrap().children.clone() {
+            Children::Loaded(ids) => ids[0], // dirs-first: src comes before Cargo.toml
+            Children::Unloaded => panic!("root not loaded"),
+        }
+    }
+
+    #[test]
+    fn remove_subtree_tombstones_node_and_removes_from_parent() {
+        let mut ws = two_child_workspace();
+        ws.expand(ws.root_id()).unwrap();
+        let src_id = get_src_id(&ws);
+
+        ws.remove_subtree(src_id);
+
+        // Arena slot is tombstoned.
+        assert!(
+            ws.arena[src_id.0 as usize].is_none(),
+            "src arena slot should be None"
+        );
+        // Parent's children no longer contain src_id.
+        let root_children = match ws.get(ws.root_id()).unwrap().children.clone() {
+            Children::Loaded(ids) => ids,
+            _ => panic!(),
+        };
+        assert!(!root_children.contains(&src_id));
+    }
+
+    #[test]
+    fn remove_subtree_removes_from_expanded_and_path_index() {
+        let mut ws = two_child_workspace();
+        ws.expand(ws.root_id()).unwrap();
+        let src_id = get_src_id(&ws);
+        ws.expand(src_id).unwrap();
+        assert!(ws.expanded.contains(&src_id));
+        assert!(ws.path_index.contains_key(Path::new("/r/src")));
+
+        ws.remove_subtree(src_id);
+
+        assert!(
+            !ws.expanded.contains(&src_id),
+            "src should be removed from expanded"
+        );
+        assert!(
+            !ws.path_index.contains_key(Path::new("/r/src")),
+            "src should be removed from path_index"
+        );
+    }
+
+    #[test]
+    fn flatten_skips_tombstoned_nodes() {
+        let mut ws = two_child_workspace();
+        ws.expand(ws.root_id()).unwrap();
+        let src_id = get_src_id(&ws);
+
+        ws.remove_subtree(src_id);
+
+        let rows = ws.flatten();
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert!(
+            !names.contains(&"src"),
+            "src should not appear in flatten after removal"
+        );
+        // Cargo.toml should still be there.
+        assert!(names.contains(&"Cargo.toml"));
+    }
+
+    #[test]
+    fn node_at_path_returns_none_after_removal() {
+        let mut ws = two_child_workspace();
+        ws.expand(ws.root_id()).unwrap();
+        let src_id = get_src_id(&ws);
+
+        ws.remove_subtree(src_id);
+
+        assert_eq!(ws.node_at_path(Path::new("/r/src")), None);
+    }
+
+    #[test]
+    fn node_ids_of_other_nodes_unchanged_after_removal() {
+        let mut ws = two_child_workspace();
+        ws.expand(ws.root_id()).unwrap();
+        let src_id = get_src_id(&ws);
+
+        // Get Cargo.toml id before removal.
+        let cargo_id = match ws.get(ws.root_id()).unwrap().children.clone() {
+            Children::Loaded(ids) => ids[1],
+            _ => panic!(),
+        };
+        let cargo_id_before = cargo_id;
+
+        ws.remove_subtree(src_id);
+
+        // Cargo.toml still has the same NodeId.
+        let rows = ws.flatten();
+        let cargo_row = rows.iter().find(|r| r.name == "Cargo.toml").unwrap();
+        assert_eq!(cargo_row.id, cargo_id_before);
+    }
+
+    // ── path_index tests ──────────────────────────────────────────────────────
+
+    #[test]
+    fn node_at_path_round_trips_after_load() {
+        let mut ws = simple_workspace();
+        ws.expand(ws.root_id()).unwrap();
+
+        let src_id_from_children = match ws.get(ws.root_id()).unwrap().children.clone() {
+            Children::Loaded(ids) => ids[0],
+            _ => panic!(),
+        };
+
+        let src_id_from_index = ws.node_at_path(Path::new("/root/src"));
+        assert_eq!(src_id_from_index, Some(src_id_from_children));
+    }
+
+    #[test]
+    fn node_at_path_updated_after_rename() {
+        let mut ws = simple_workspace();
+        ws.expand(ws.root_id()).unwrap();
+
+        let src_id = match ws.get(ws.root_id()).unwrap().children.clone() {
+            Children::Loaded(ids) => ids[0],
+            _ => panic!(),
+        };
+
+        ws.rename_node(src_id, PathBuf::from("/root/source"));
+
+        assert_eq!(ws.node_at_path(Path::new("/root/src")), None);
+        assert_eq!(ws.node_at_path(Path::new("/root/source")), Some(src_id));
+    }
+
+    #[test]
+    fn node_at_path_updates_descendants_after_rename() {
+        let mut ws = simple_workspace();
+        ws.expand(ws.root_id()).unwrap();
+
+        let src_id = match ws.get(ws.root_id()).unwrap().children.clone() {
+            Children::Loaded(ids) => ids[0],
+            _ => panic!(),
+        };
+        ws.expand(src_id).unwrap();
+
+        // Get main.rs id before rename.
+        let main_id = ws.node_at_path(Path::new("/root/src/main.rs")).unwrap();
+
+        ws.rename_node(src_id, PathBuf::from("/root/source"));
+
+        // Old path gone.
+        assert_eq!(ws.node_at_path(Path::new("/root/src/main.rs")), None);
+        // New path works.
+        assert_eq!(
+            ws.node_at_path(Path::new("/root/source/main.rs")),
+            Some(main_id)
+        );
+    }
+
+    // ── apply_events tests ────────────────────────────────────────────────────
+
+    fn events_workspace() -> Workspace {
+        // /r/  (expanded)
+        //   Cargo.toml  (file)
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.write(Path::new("/r/Cargo.toml"), b"[package]").unwrap();
+        let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore));
+        ws.expand(ws.root_id()).unwrap();
+        ws
+    }
+
+    #[test]
+    fn apply_events_created_inserts_into_loaded_parent() {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.write(Path::new("/r/Cargo.toml"), b"[package]").unwrap();
+
+        // Expand before the new file exists in the fs.
+        let mut ws = Workspace::open(
+            PathBuf::from("/r"),
+            Box::new(fs.clone()),
+            Box::new(NoIgnore),
+        );
+        ws.expand(ws.root_id()).unwrap();
+
+        // Simulate the file being created on disk (add to InMemoryFs so metadata works).
+        fs.write(Path::new("/r/new.rs"), b"").unwrap();
+
+        let delta = ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/new.rs"),
+            kind: crate::WatchKind::Created,
+        }]);
+
+        assert!(delta.changed, "expected changed=true after Created");
+        let names: Vec<String> = ws.flatten().into_iter().map(|r| r.name).collect();
+        assert!(
+            names.contains(&"new.rs".to_string()),
+            "new.rs should appear in flatten; got {names:?}"
+        );
+    }
+
+    #[test]
+    fn apply_events_removed_removes_node() {
+        let mut ws = events_workspace();
+
+        let delta = ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/Cargo.toml"),
+            kind: crate::WatchKind::Removed,
+        }]);
+
+        assert!(delta.changed, "expected changed=true after Removed");
+        let names: Vec<String> = ws.flatten().into_iter().map(|r| r.name).collect();
+        assert!(
+            !names.contains(&"Cargo.toml".to_string()),
+            "Cargo.toml should be gone; got {names:?}"
+        );
+    }
+
+    #[test]
+    fn apply_events_renamed_updates_node_keeps_id() {
+        let mut ws = events_workspace();
+
+        let cargo_id = ws.node_at_path(Path::new("/r/Cargo.toml")).unwrap();
+
+        let delta = ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/Cargo.toml"),
+            kind: crate::WatchKind::Renamed {
+                from: PathBuf::from("/r/Cargo.toml"),
+                to: PathBuf::from("/r/Cargo2.toml"),
+            },
+        }]);
+
+        assert!(delta.changed, "expected changed=true after Renamed");
+        // Old path gone, new path present.
+        assert_eq!(ws.node_at_path(Path::new("/r/Cargo.toml")), None);
+        assert_eq!(ws.node_at_path(Path::new("/r/Cargo2.toml")), Some(cargo_id));
+        // Node has updated name.
+        assert_eq!(ws.get(cargo_id).unwrap().name, "Cargo2.toml");
+    }
+
+    #[test]
+    fn apply_events_renamed_unknown_from_treats_as_created() {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/r")).unwrap();
+
+        // Start with an empty dir — expand before the file exists.
+        let mut ws = Workspace::open(
+            PathBuf::from("/r"),
+            Box::new(fs.clone()),
+            Box::new(NoIgnore),
+        );
+        ws.expand(ws.root_id()).unwrap();
+
+        // Simulate the rename target arriving on disk.
+        fs.write(Path::new("/r/new.txt"), b"").unwrap();
+
+        // ghost.txt is not in the tree, so Renamed{from=ghost.txt, to=new.txt}
+        // is treated as Created{new.txt}.
+        let delta = ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/ghost.txt"),
+            kind: crate::WatchKind::Renamed {
+                from: PathBuf::from("/r/ghost.txt"),
+                to: PathBuf::from("/r/new.txt"),
+            },
+        }]);
+
+        // Should treat as Created{/r/new.txt}.
+        assert!(delta.changed, "expected changed=true (treated as Created)");
+        let names: Vec<String> = ws.flatten().into_iter().map(|r| r.name).collect();
+        assert!(
+            names.contains(&"new.txt".to_string()),
+            "new.txt should appear; got {names:?}"
+        );
+    }
+
+    #[test]
+    fn apply_events_modified_is_noop() {
+        let mut ws = events_workspace();
+
+        let before = ws.flatten();
+        let delta = ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/Cargo.toml"),
+            kind: crate::WatchKind::Modified,
+        }]);
+
+        assert!(!delta.changed, "Modified should not change the tree");
+        assert_eq!(ws.flatten(), before);
+    }
+
+    #[test]
+    fn apply_events_unknown_parent_ignores_created() {
+        let mut ws = events_workspace();
+
+        let delta = ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/unknown_parent/new.rs"),
+            kind: crate::WatchKind::Created,
+        }]);
+
+        assert!(
+            !delta.changed,
+            "Created with unknown parent should be ignored"
+        );
+    }
+
+    #[test]
+    fn remove_then_create_same_path_works() {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.create_dir(Path::new("/r/src")).unwrap();
+
+        // Expand before newsrc exists — so only src is in the tree.
+        let mut ws = Workspace::open(
+            PathBuf::from("/r"),
+            Box::new(fs.clone()),
+            Box::new(NoIgnore),
+        );
+        ws.expand(ws.root_id()).unwrap();
+
+        let src_id = ws.node_at_path(Path::new("/r/src")).unwrap();
+        ws.remove_subtree(src_id);
+
+        // Simulate newsrc appearing on disk.
+        fs.write(Path::new("/r/newsrc"), b"").unwrap();
+
+        // Apply a Created event for newsrc — should not panic.
+        let delta = ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/newsrc"),
+            kind: crate::WatchKind::Created,
+        }]);
+
+        assert!(delta.changed);
+        let names: Vec<String> = ws.flatten().into_iter().map(|r| r.name).collect();
+        assert!(names.contains(&"newsrc".to_string()));
+    }
 }
 
 // ── Proptests ─────────────────────────────────────────────────────────────────
@@ -1095,7 +1693,7 @@ mod proptests {
     use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::InMemoryFs;
+    use crate::{InMemoryFs, WatchEvent, WatchKind};
 
     // ── Proptest strategy: a seeded InMemoryFs tree ───────────────────────────
 
@@ -1275,7 +1873,7 @@ mod proptests {
 
             let fs = build_fs("/r", &names);
 
-            // Collect names that will be ignored (every name at positions 0, 2, 4, …
+            // Collect names that will be ignored (every name at positions 0, 2, 4, ...
             // based on seed parity determines which half).
             let ignored: std::collections::HashSet<String> = names
                 .iter()
@@ -1320,6 +1918,80 @@ mod proptests {
             assert_eq!(first_id.0, first_id.0); // tautology as type-level proof
             let node = ws.get(first_id).unwrap();
             assert_eq!(node.name, "renamed_node");
+        }
+
+        // ── apply_events oracle: incremental must match fresh rebuild ─────────
+
+        #[test]
+        fn apply_events_matches_fresh_rebuild(
+            seed_names in prop::collection::vec("[a-z][a-z0-9]{0,4}", 2..8usize),
+            mutations in prop::collection::vec(0u8..2u8, 1..5usize),
+        ) {
+            let root = PathBuf::from("/r");
+            let fs = InMemoryFs::new();
+            fs.create_dir(&root).unwrap_or(());
+
+            // Deduplicate seed names.
+            let mut unique_names: Vec<String> = Vec::new();
+            for name in &seed_names {
+                if !name.is_empty() && !name.contains('/') && !unique_names.contains(name) {
+                    unique_names.push(name.clone());
+                }
+            }
+
+            // Seed files at /r/<name>.
+            for name in &unique_names {
+                let path = root.join(name);
+                let _ = fs.write(&path, b"data");
+            }
+
+            // Build workspace and expand root.
+            let mut ws = Workspace::open(root.clone(), Box::new(fs.clone()), Box::new(NoIgnore));
+            let _ = ws.expand(ws.root_id());
+
+            // Track current file names for mutations.
+            let mut current_names: Vec<String> = unique_names.clone();
+            let mut extra_counter = 0usize;
+
+            for mutation in &mutations {
+                match mutation {
+                    0 => {
+                        // Remove first file if any.
+                        if let Some(name) = current_names.first().cloned() {
+                            let path = root.join(&name);
+                            let _ = fs.remove(&path);
+                            ws.apply_events(&[WatchEvent {
+                                path: path.clone(),
+                                kind: WatchKind::Removed,
+                            }]);
+                            current_names.retain(|n| n != &name);
+                        }
+                    }
+                    1 => {
+                        // Create new file.
+                        let name = format!("extra{extra_counter}");
+                        extra_counter += 1;
+                        let path = root.join(&name);
+                        let _ = fs.write(&path, b"new");
+                        ws.apply_events(&[WatchEvent {
+                            path: path.clone(),
+                            kind: WatchKind::Created,
+                        }]);
+                        current_names.push(name);
+                    }
+                    _ => {}
+                }
+            }
+
+            // Fresh rebuild from same fs.
+            let mut ws2 = Workspace::open(root.clone(), Box::new(fs.clone()), Box::new(NoIgnore));
+            let _ = ws2.expand(ws2.root_id());
+
+            // Compare flattened names (order must match — both sort dirs-first, then alphabetically).
+            let names1: Vec<String> = ws.flatten().into_iter().map(|r| r.name).collect();
+            let names2: Vec<String> = ws2.flatten().into_iter().map(|r| r.name).collect();
+
+            prop_assert_eq!(names1, names2, "incremental apply_events must match fresh rebuild");
         }
     }
 }
