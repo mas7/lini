@@ -9,9 +9,12 @@ impl Buffer {
     pub fn next_grapheme_boundary(&self, byte: usize) -> usize {
         let rope = self.rope();
         let len = rope.len_bytes();
+        let byte = byte.min(len);
         if byte >= len {
             return len;
         }
+        // Snap to a char boundary so byte_slice(byte..) is always valid.
+        let byte = rope.char_to_byte(rope.byte_to_char(byte));
         let c0 = rope.byte_to_char(byte);
         let total = rope.len_chars();
         let mut win = 32usize;
@@ -34,6 +37,12 @@ impl Buffer {
     /// The previous grapheme-cluster boundary strictly before `byte` (clamped to 0).
     pub fn prev_grapheme_boundary(&self, byte: usize) -> usize {
         let rope = self.rope();
+        let byte = byte.min(rope.len_bytes());
+        if byte == 0 {
+            return 0;
+        }
+        // Snap to a char boundary so byte_slice(start..byte) is always valid.
+        let byte = rope.char_to_byte(rope.byte_to_char(byte));
         if byte == 0 {
             return 0;
         }
@@ -95,12 +104,17 @@ impl Buffer {
     /// Byte offset of the start of the line containing `byte`.
     pub fn line_start(&self, byte: usize) -> usize {
         let rope = self.rope();
+        let byte = byte.min(rope.len_bytes());
         rope.line_to_byte(rope.byte_to_line(byte))
     }
 
-    /// Byte offset of the end of the line containing `byte` (before any trailing `\n`/`\r\n`).
+    /// Byte offset of the end of the line containing `byte`, before any trailing Unicode line
+    /// terminator. Strips the full set recognised by ropey's `unicode_lines` feature: `\n`,
+    /// `\r\n`, VT (`\u{000B}`), FF (`\u{000C}`), NEL (`\u{0085}`), LINE SEPARATOR (`\u{2028}`),
+    /// and PARAGRAPH SEPARATOR (`\u{2029}`).
     pub fn line_end(&self, byte: usize) -> usize {
         let rope = self.rope();
+        let byte = byte.min(rope.len_bytes());
         let line = rope.byte_to_line(byte);
         let next = if line + 1 < rope.len_lines() {
             rope.line_to_byte(line + 1)
@@ -109,7 +123,11 @@ impl Buffer {
         };
         let start = self.line_start(byte);
         let s: String = rope.byte_slice(start..next).chunks().collect();
-        next - (s.len() - s.trim_end_matches(['\n', '\r']).len())
+        next - (s.len()
+            - s.trim_end_matches([
+                '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
+            ])
+            .len())
     }
 }
 
@@ -177,5 +195,60 @@ mod tests {
         let len = b.len_bytes();
         assert_eq!(b.line_end(len), len); // last line has no trailing newline
         assert_eq!(b.line_start(len), len - 2); // "ef"
+    }
+
+    proptest! {
+        /// All public motion primitives must be total: no panics for any byte offset, including
+        /// values well past `len_bytes()`. Mirrors `buffer.rs::conversions_are_total_no_panic`.
+        #[test]
+        fn motion_fns_are_total_no_panic(
+            doc in "[a-zé€😀\u{0301}\u{200d}\r\n]{0,40}",
+            probe in 0usize..90,
+        ) {
+            let b = Buffer::new(&doc);
+            let len = b.len_bytes();
+            // Probe values: in-range, at boundary, and well past the end.
+            for &p in &[probe, len, len.saturating_add(1), len.saturating_add(50)] {
+                let v = b.prev_grapheme_boundary(p);
+                prop_assert!(v <= len, "prev_grapheme_boundary({p}) = {v} > len={len}");
+                let v = b.next_grapheme_boundary(p);
+                prop_assert!(v <= len, "next_grapheme_boundary({p}) = {v} > len={len}");
+                let v = b.clip_to_grapheme(p);
+                prop_assert!(v <= len, "clip_to_grapheme({p}) = {v} > len={len}");
+                let v = b.line_start(p);
+                prop_assert!(v <= len, "line_start({p}) = {v} > len={len}");
+                let v = b.line_end(p);
+                prop_assert!(v <= len, "line_end({p}) = {v} > len={len}");
+            }
+        }
+    }
+
+    /// `line_end` must return the byte BEFORE each Unicode line terminator recognised by ropey's
+    /// `unicode_lines` feature (i.e. the content length, not including the break character(s)).
+    #[test]
+    fn line_end_strips_all_unicode_line_terminators() {
+        // Each entry is (description, terminator bytes).  The content is "ab" (2 bytes).
+        let cases: &[(&str, &[u8])] = &[
+            ("LF", b"\n"),
+            ("CRLF", b"\r\n"),
+            ("VT", b"\x0B"),
+            ("FF", b"\x0C"),
+            ("NEL", b"\xC2\x85"),                // U+0085 in UTF-8
+            ("LINE SEPARATOR", b"\xE2\x80\xA8"), // U+2028
+            ("PARAGRAPH SEP", b"\xE2\x80\xA9"),  // U+2029
+        ];
+        for &(name, term) in cases {
+            let mut text = b"ab".to_vec();
+            text.extend_from_slice(term);
+            let s = std::str::from_utf8(&text).expect("UTF-8");
+            let b = Buffer::new(s);
+            // line_end(0) should be 2 (byte length of "ab"), not include the terminator.
+            assert_eq!(
+                b.line_end(0),
+                2,
+                "line_end(0) for terminator {name} should be 2 (content bytes), got {}",
+                b.line_end(0)
+            );
+        }
     }
 }
