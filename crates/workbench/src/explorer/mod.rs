@@ -15,14 +15,16 @@
 //! - [`ExplorerView`] — the GPUI view; construct via [`ExplorerView::new`].
 //! - [`ExplorerEvent`] — events emitted by [`ExplorerView`].
 //! - [`explorer_keymap`] — hardcoded Phase-4 keybindings for the explorer panel.
-//! - [`explorer::view`] — view module containing the above types.
 //! - [`projection`] — pure geometry (no GPUI); headlessly testable and proptested.
 //! - `rows_realized()` / `rows_realized_reset()` — perf probe (gated by `#[cfg(any(test,
 //!   feature = "perf-probe"))]`; not a release surface).
 
 pub mod element;
 pub mod projection;
-pub mod view;
+// Private like the editor's `input` module: the `actions!`-generated unit structs are `pub` but
+// must NOT enter the crate's public surface (they carry no docs the macro can emit). The view's
+// documented public types are re-exported below.
+mod view;
 
 pub use element::ExplorerElement;
 pub use projection::{

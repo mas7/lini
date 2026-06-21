@@ -1,7 +1,4 @@
 //! `ExplorerView` — the GPUI `Render` view for the file-explorer tree (Task 12, Phase 4).
-// The `actions!` macro generates public unit structs without doc comments. We suppress
-// `missing_docs` here rather than writing trivial `/// Action.` comments for every action.
-#![allow(missing_docs)]
 //!
 //! This view owns the [`lini_fs::Workspace`], drives keyboard navigation via action handlers,
 //! maintains an optional `filter` for live substring search, and emits [`ExplorerEvent::OpenPath`]
