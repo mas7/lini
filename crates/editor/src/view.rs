@@ -56,6 +56,12 @@ pub struct EditorView {
     /// Rows currently visible in the viewport; written by `EditorElement::prepaint` each frame.
     /// Initialized to 1.0 so page-up/down have a safe fallback before the first frame.
     viewport_rows: Rc<Cell<f32>>,
+    /// The document version this view last scheduled a parse for (M8). In a split, several
+    /// `EditorView`s share one `Document` but each owns its own syntax; the document-observe
+    /// callback re-highlights only when the document advances PAST this marker — i.e. a sibling
+    /// view edited the buffer. Local edits/undo bump this in [`Self::spawn_reparse`], and pure
+    /// selection changes don't move the document version, so neither re-triggers.
+    last_synced_version: u64,
     /// Drag anchor: `Some(byte)` while a left-button text drag is in progress (the fixed end of the
     /// selection); `None` otherwise. Shared with the element's mouse handler via the render closure.
     drag_anchor: Rc<Cell<Option<usize>>>,
@@ -97,8 +103,11 @@ impl EditorView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&document, |_this, _doc, cx| cx.notify())
-            .detach();
+        cx.observe(&document, |this, doc, cx| {
+            this.resync_if_externally_edited(&doc, cx);
+            cx.notify();
+        })
+        .detach();
         let theme = Rc::new(theme);
         let syntax = language.and_then(|l| match EditorSyntax::new(l, &theme) {
             Ok(s) => Some(s),
@@ -112,6 +121,7 @@ impl EditorView {
             scroll: ScrollState::default(),
             focus: cx.focus_handle(),
             viewport_rows: Rc::new(Cell::new(1.0)),
+            last_synced_version: 0,
             drag_anchor: Rc::new(Cell::new(None)),
             syntax,
             theme,
@@ -179,6 +189,26 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Re-highlight after a content edit this view did NOT make — i.e. an edit applied through a
+    /// sibling [`EditorView`] sharing this buffer in a split (M8). The shared `Document` carries one
+    /// version counter; when it advances past the version we last scheduled a parse for, the edit
+    /// came from elsewhere and our tree/cache are stale. We have no `ChangeSet` to interpolate, so we
+    /// invalidate (forcing a full reparse) and re-parse. Local edits/undo bump `last_synced_version`
+    /// in `spawn_reparse` (so they no-op here), and pure selection changes don't move the version.
+    fn resync_if_externally_edited(&mut self, doc: &Entity<Document>, cx: &mut Context<Self>) {
+        if self.syntax.is_none() {
+            return;
+        }
+        let snap = doc.read(cx).snapshot();
+        if snap.version() <= self.last_synced_version {
+            return;
+        }
+        if let Some(s) = self.syntax.as_mut() {
+            s.invalidate();
+        }
+        self.spawn_reparse(snap, cx);
+    }
+
     /// Interpolation already done by the caller via `syntax.on_edit`; this spawns an off-thread
     /// reparse over `after` and installs it on the main thread IF still current (spec §10).
     ///
@@ -195,6 +225,10 @@ impl EditorView {
         let lang = syntax.language();
         let old_tree = syntax.tree_for_reparse();
         let gen_handle = syntax.generation_handle();
+        // Record the version we're parsing so the document-observe callback can tell a local edit
+        // (this) from a sibling view's edit (M8) and avoid re-parsing what we already scheduled.
+        // (The immutable `syntax` borrow above has ended, so this mutation is fine.)
+        self.last_synced_version = after.version();
         let task = cx.spawn(async move |this, cx| {
             let snapshot = after;
             // Run the degraded-mode check and the parse entirely in the background — the UI
@@ -1382,6 +1416,63 @@ mod tests {
         assert!(
             styled,
             "growing the viewport must re-highlight the newly-visible row {target} (m8)"
+        );
+    }
+
+    /// M8: in a split, each `EditorView` owns its own syntax over a SHARED `Document`. An edit made
+    /// through a sibling view (simulated here by editing the shared document directly — exactly what
+    /// a sibling's edit path does: apply + notify) must re-highlight this view's now-stale cache,
+    /// not leave wrong colors until it is scrolled or edited.
+    #[gpui::test]
+    fn sibling_edit_resyncs_this_views_syntax(cx: &mut gpui::TestAppContext) {
+        use lini_text::{Origin, Transaction};
+
+        let doc = cx.new(|_cx| Document::from_str("fn main() {}\n"));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.run_until_parked(); // initial parse of "fn main() {}"
+
+        // Before the sibling edit, the new row 1 does not exist yet.
+        assert!(
+            view.read_with(vcx, |v, _| v
+                .syntax
+                .as_ref()
+                .map(|s| s.runs(1).is_empty())
+                .unwrap_or(true)),
+            "sanity: row 1 has no styled runs before the sibling edit"
+        );
+
+        // A sibling view edits the SHARED document: append a second function. This view never goes
+        // through its own edit path, so only the document-observe callback can keep it in sync.
+        doc.update(vcx, |d, cx| {
+            let end = d.snapshot().len_bytes();
+            let tx = Transaction::edit(end, end..end, "fn other() {}\n", Origin::Type).unwrap();
+            d.apply(tx).unwrap();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        // This view must have re-highlighted: row 1 ("fn other() {}") now carries a styled `fn`.
+        let row1_styled = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| {
+                    s.runs(1)
+                        .iter()
+                        .any(|r| r.style != lini_core::StyleId::DEFAULT)
+                })
+                .unwrap_or(false)
+        });
+        assert!(
+            row1_styled,
+            "a sibling edit to the shared buffer must resync this view's syntax (M8)"
         );
     }
 }
