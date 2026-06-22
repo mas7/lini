@@ -123,6 +123,74 @@ impl Workbench {
         }
     }
 
+    /// Spawn the live filesystem-watcher pump. Call this ONCE, after construction — the
+    /// binary does (see `crates/lini/src/main.rs`); the gpui tests deliberately do not.
+    ///
+    /// It watches `root` through `provider` and forwards each [`WatchEvent`] to the
+    /// [`ExplorerView`] on the UI thread, where [`Workspace::apply_events`] reconciles it.
+    /// The echo of the explorer's own create/rename/delete is deduped there by
+    /// `apply_events` idempotency, so no separate echo-suppression is needed.
+    ///
+    /// # Why event-driven, and why bin-only / not gpui-tested
+    ///
+    /// The pump blocks on [`WatchStream::recv`] on a background-executor thread, so an idle
+    /// app does **zero** polling wakeups (frame-budget cornerstone). gpui's *deterministic*
+    /// test executor cannot drive a blocking `recv` — it would hang `run_until_parked` — so
+    /// the pump is only started by the binary, and the reconciliation it feeds
+    /// ([`ExplorerView::apply_watch_events`] → [`Workspace::apply_events`]) is what carries
+    /// unit-test coverage. The forward loop below is a thin, inspectable shim.
+    ///
+    /// [`WatchEvent`]: lini_fs::WatchEvent
+    /// [`WatchStream::recv`]: lini_fs::WatchStream::recv
+    /// [`Workspace::apply_events`]: lini_fs::Workspace::apply_events
+    /// [`ExplorerView::apply_watch_events`]: crate::explorer::ExplorerView::apply_watch_events
+    pub fn start_file_watcher(
+        &mut self,
+        provider: Arc<dyn FileSystemProvider>,
+        root: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let mut stream = match provider.watch(&root) {
+            Ok(stream) => stream,
+            Err(e) => {
+                eprintln!("[lini-workbench] filesystem watch failed for {root:?}: {e}");
+                return;
+            }
+        };
+        let explorer = self.explorer.downgrade();
+        cx.spawn(async move |_this, cx| {
+            loop {
+                // Block for the next event on a background thread, handing the stream in and
+                // getting it back so it survives across iterations (the std mpsc receiver is
+                // neither `Clone` nor `Sync`). The UI thread is never blocked.
+                let (returned, event) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let event = stream.recv();
+                        (stream, event)
+                    })
+                    .await;
+                stream = returned;
+                match event {
+                    // Forward to the explorer; bail out if it has been dropped.
+                    Some(event) => {
+                        if explorer
+                            .update(cx, |explorer, cx| {
+                                explorer.apply_watch_events(&[event], cx);
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    // The sender was dropped (watcher shut down) — stop the pump.
+                    None => break,
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Toggle the sidebar visibility.
     ///
     /// Flips [`Workbench::sidebar_open`] and calls `cx.notify()` to trigger a re-render.
