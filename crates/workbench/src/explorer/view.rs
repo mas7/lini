@@ -338,6 +338,18 @@ impl ExplorerView {
     /// same paths is deduped by `apply_events` idempotency — no separate
     /// echo-suppression mechanism is needed or used.
     pub fn apply_watch_events(&mut self, events: &[WatchEvent], cx: &mut Context<Self>) {
+        // Self-heal an empty explorer (m12). The root is never a selectable row, so
+        // it can never be deliberately collapsed — an unexpanded root can only mean
+        // the open-time `expand` failed (a transient read error, a permission since
+        // granted). Without this retry the explorer would stay permanently empty,
+        // because `apply_events` can't load children into a root it never expanded.
+        // Any watcher activity now re-attempts the expand.
+        let root = self.workspace.root_id();
+        if !self.workspace.is_expanded(root) {
+            if let Err(e) = self.workspace.expand(root) {
+                eprintln!("explorer: root re-expand on watch event failed: {e}");
+            }
+        }
         self.workspace.apply_events(events);
         self.rebuild_rows();
         cx.notify();
@@ -1227,6 +1239,44 @@ mod tests {
             v.rows().iter().filter(|r| r.name == "z.rs").count()
         });
         assert_eq!(count, 1, "exactly one z.rs row after echo");
+    }
+
+    /// m12: when the open-time root expand fails (here `/root` doesn't exist yet),
+    /// the explorer starts empty but must self-heal — once the directory becomes
+    /// readable and any watch event arrives, the retry in `apply_watch_events`
+    /// re-expands the root and the tree populates instead of staying empty forever.
+    #[gpui::test]
+    fn empty_root_self_heals_on_watch_event(cx: &mut gpui::TestAppContext) {
+        let fs = InMemoryFs::new();
+        let fs_clone = fs.clone();
+        // `/root` deliberately does not exist yet → the initial expand fails.
+        let ws = Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore));
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        assert_eq!(
+            view.read_with(cx, |v, _| v.rows().len()),
+            0,
+            "explorer must start empty when the open-time expand fails"
+        );
+
+        // The directory becomes readable and a file appears.
+        fs_clone.create_dir(Path::new("/root")).unwrap();
+        fs_clone.write(Path::new("/root/a.rs"), b"").unwrap();
+
+        view.update(cx, |v, cx| {
+            v.apply_watch_events(
+                &[WatchEvent {
+                    path: std::path::PathBuf::from("/root/a.rs"),
+                    kind: WatchKind::Created,
+                }],
+                cx,
+            );
+        });
+
+        assert!(
+            view.read_with(cx, |v, _| v.rows().iter().any(|r| r.name == "a.rs")),
+            "explorer must self-heal and show a.rs after the watch event"
+        );
     }
 
     /// An external event (path not created by any op) merges into the tree.
