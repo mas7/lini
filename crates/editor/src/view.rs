@@ -56,6 +56,9 @@ pub struct EditorView {
     /// Rows currently visible in the viewport; written by `EditorElement::prepaint` each frame.
     /// Initialized to 1.0 so page-up/down have a safe fallback before the first frame.
     viewport_rows: Rc<Cell<f32>>,
+    /// Drag anchor: `Some(byte)` while a left-button text drag is in progress (the fixed end of the
+    /// selection); `None` otherwise. Shared with the element's mouse handler via the render closure.
+    drag_anchor: Rc<Cell<Option<usize>>>,
     /// The per-buffer syntax state: compiled query, highlight map, token cache, and generation
     /// counter. `None` for plain-text mode (unknown language or failed query compile).
     syntax: Option<EditorSyntax>,
@@ -109,6 +112,7 @@ impl EditorView {
             scroll: ScrollState::default(),
             focus: cx.focus_handle(),
             viewport_rows: Rc::new(Cell::new(1.0)),
+            drag_anchor: Rc::new(Cell::new(None)),
             syntax,
             theme,
             #[cfg(feature = "dev-hud")]
@@ -555,19 +559,50 @@ impl Render for EditorView {
                 Rc::new(move |row: usize| cache.runs(row).to_vec()) as crate::element::SyntaxRuns
             });
 
-        // Click handler: focus the editor and place the caret at the clicked byte offset. Captures
-        // cheap clones (the document entity + focus handle) so the element can call it without
-        // borrowing the view. The byte is clamped to a grapheme boundary before becoming the caret.
-        let on_click: Option<crate::element::EditorClick> = {
+        // Mouse handler: focus the editor and translate clicks/drags into caret + selection changes.
+        // Captures cheap clones (document entity, focus handle, drag anchor) so the element can call
+        // it without borrowing the view. Single-click → caret + begin drag; double-click → select the
+        // word; drag → extend from the anchor; up → end the drag. Bytes are grapheme-clamped.
+        let on_mouse: Option<crate::element::EditorMouseHandler> = {
+            use crate::element::EditorMouse;
             let document = self.document.clone();
             let focus = self.focus.clone();
+            let drag_anchor = Rc::clone(&self.drag_anchor);
             Some(Rc::new(
-                move |byte: usize, window: &mut Window, app: &mut gpui::App| {
-                    focus.focus(window, app);
-                    document.update(app, |doc, _| {
-                        let clamped = doc.buffer_ref().clip_to_grapheme(byte);
-                        doc.set_selection(lini_text::Selection::cursor(clamped));
-                    });
+                move |action: EditorMouse, window: &mut Window, app: &mut gpui::App| match action {
+                    EditorMouse::Down { byte, click_count } => {
+                        focus.focus(window, app);
+                        document.update(app, |doc, _| {
+                            let b = doc.buffer_ref().clip_to_grapheme(byte);
+                            if click_count >= 2 {
+                                let snap = doc.snapshot();
+                                let (start, end) = word_range(&snap, b);
+                                doc.set_selection(lini_text::Selection::new(
+                                    vec![lini_text::SelectionRange {
+                                        anchor: start,
+                                        head: end,
+                                    }],
+                                    0,
+                                ));
+                                drag_anchor.set(None); // a word-select is not a drag
+                            } else {
+                                doc.set_selection(lini_text::Selection::cursor(b));
+                                drag_anchor.set(Some(b)); // begin a drag from this anchor
+                            }
+                        });
+                    }
+                    EditorMouse::Drag { byte } => {
+                        if let Some(anchor) = drag_anchor.get() {
+                            document.update(app, |doc, _| {
+                                let head = doc.buffer_ref().clip_to_grapheme(byte);
+                                doc.set_selection(lini_text::Selection::new(
+                                    vec![lini_text::SelectionRange { anchor, head }],
+                                    0,
+                                ));
+                            });
+                        }
+                    }
+                    EditorMouse::Up => drag_anchor.set(None),
                 },
             ))
         };
@@ -608,7 +643,7 @@ impl Render for EditorView {
                 Rc::clone(&self.viewport_rows),
                 syntax_runs,
                 theme,
-                on_click,
+                on_mouse,
             ));
         // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
         // shipped in normal builds). The HUD reads `frame_hist` which is fed above.
@@ -618,6 +653,40 @@ impl Render for EditorView {
         }
         el
     }
+}
+
+/// The byte range `[start, end)` of the word (a run of alphanumeric / `_` characters) at `byte`,
+/// for double-click word selection. Returns `(byte, byte)` (a collapsed caret) when `byte` is not
+/// on a word character. Word runs never cross a line. Uses `char::is_alphanumeric` (Unicode-aware);
+/// full grapheme/word segmentation is a later refinement.
+fn word_range(snap: &Snapshot, byte: usize) -> (usize, usize) {
+    let point = snap.byte_to_point(byte);
+    let line_start = snap.point_to_byte(lini_core::Point {
+        row: point.row,
+        col: 0,
+    });
+    let line: String = snap.line(point.row).chunks().collect();
+    let off = byte.saturating_sub(line_start).min(line.len());
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+
+    let mut run_start: Option<usize> = None;
+    for (i, c) in line.char_indices() {
+        if is_word(c) {
+            run_start.get_or_insert(i);
+        } else if let Some(s) = run_start.take() {
+            if (s..i).contains(&off) {
+                return (line_start + s, line_start + i);
+            }
+        }
+    }
+    // A word run that extends to the end of the line.
+    if let Some(s) = run_start {
+        let e = line.len();
+        if (s..=e).contains(&off) {
+            return (line_start + s, line_start + e);
+        }
+    }
+    (byte, byte)
 }
 
 #[cfg(test)]
@@ -660,6 +729,77 @@ mod tests {
         assert_eq!(
             head, 4,
             "clicking the start of row 1 places the caret at byte 4 (line-1 start)"
+        );
+    }
+
+    /// A left-button drag selects a range: anchor at the press byte, head following the cursor.
+    #[gpui::test]
+    fn drag_selects_a_range(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, Modifiers, MouseButton};
+
+        let doc = cx.new(|_cx| Document::from_str("hello world\n"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        view.update(vcx, |_v, cx| cx.notify());
+        vcx.run_until_parked();
+
+        // Press at the very start of row 0 (byte 0), then drag right across the line.
+        vcx.simulate_mouse_down(
+            point(px(1.0), px(2.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.simulate_mouse_move(
+            point(px(60.0), px(2.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.simulate_mouse_up(
+            point(px(60.0), px(2.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.run_until_parked();
+
+        let (anchor, head) = doc.read_with(vcx, |d, _| {
+            let r = d.selection().primary();
+            (r.anchor, r.head)
+        });
+        assert_eq!(anchor, 0, "the drag anchor is the press byte (0)");
+        assert!(
+            head > anchor,
+            "the drag extends the selection rightward, head={head}"
+        );
+    }
+
+    /// A double-click selects the word under the cursor.
+    #[gpui::test]
+    fn double_click_selects_word(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, Modifiers, MouseButton, MouseDownEvent};
+
+        let doc = cx.new(|_cx| Document::from_str("hello world\n"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        view.update(vcx, |_v, cx| cx.notify());
+        vcx.run_until_parked();
+
+        // Double-click at the very start (byte 0, inside "hello").
+        vcx.simulate_event(MouseDownEvent {
+            position: point(px(1.0), px(2.0)),
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+
+        let (min, max) = doc.read_with(vcx, |d, _| {
+            let r = d.selection().primary();
+            (r.anchor.min(r.head), r.anchor.max(r.head))
+        });
+        let text = doc.read_with(vcx, |d, _| d.snapshot().text());
+        assert_eq!(
+            &text[min..max],
+            "hello",
+            "double-click selects the word under the cursor"
         );
     }
 
