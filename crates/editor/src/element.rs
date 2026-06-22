@@ -134,29 +134,83 @@ pub struct EditorElement {
     syntax_runs: Option<SyntaxRuns>,
     /// The active theme for resolving `StyleId → Hsla` during run building.
     theme: std::rc::Rc<lini_config::Theme>,
-    /// Click handler: receives the document byte offset under a left-click (the view uses it to
-    /// place the caret). `None` disables click handling (e.g. in headless element tests).
-    on_click: Option<EditorClick>,
+    /// Mouse handler: receives [`EditorMouse`] events with the document byte offset under the cursor
+    /// (the view turns them into caret/selection changes). `None` disables mouse handling (e.g. in
+    /// headless element tests).
+    on_mouse: Option<EditorMouseHandler>,
 }
 
-/// A cheaply-cloned left-click handler: maps the document byte offset under the click to an action.
-/// The view supplies one that focuses the editor and moves the caret; the element computes the byte
-/// offset by hit-testing the click against the shaped visible lines.
-pub type EditorClick = std::rc::Rc<dyn Fn(usize, &mut Window, &mut App)>;
+/// A mouse interaction the editor element reports to the view, carrying the document byte offset
+/// under the cursor (hit-tested against the shaped visible lines).
+pub enum EditorMouse {
+    /// Left button pressed at `byte`. `click_count` is 1 for a single click, 2 for a double-click.
+    Down {
+        /// Document byte offset under the press.
+        byte: usize,
+        /// Consecutive-click count (1 = single, 2 = double, …).
+        click_count: usize,
+    },
+    /// Left button held and dragged to `byte` (extends the selection from the press anchor).
+    Drag {
+        /// Document byte offset under the cursor while dragging.
+        byte: usize,
+    },
+    /// Left button released (ends a drag).
+    Up,
+}
+
+/// A cheaply-cloned mouse handler supplied by the view; called with each [`EditorMouse`] event.
+pub type EditorMouseHandler = std::rc::Rc<dyn Fn(EditorMouse, &mut Window, &mut App)>;
+
+/// Per-frame hit-test data for mapping a window position to a document byte offset. Built in `paint`
+/// and shared (via `Rc`) into the mouse listeners, which outlive the frame's borrow of `prepaint`.
+struct EditorHit {
+    /// `(shaped line, line-start byte)` for each visible row.
+    rows: Vec<(ShapedLine, usize)>,
+    /// Line height in logical px.
+    line_height: f32,
+    /// Scroll offset in fractional lines.
+    scroll_top: f32,
+    /// Document row index of the first visible row.
+    visible_start: usize,
+    /// The element's painted bounds.
+    bounds: Bounds<Pixels>,
+}
+
+impl EditorHit {
+    /// Map a window position to the document byte offset under it, or `None` when the position is
+    /// outside the bounds or below the last shaped row.
+    fn byte_at(&self, pos: gpui::Point<Pixels>) -> Option<usize> {
+        if !self.bounds.contains(&pos) {
+            return None;
+        }
+        let local_y = f32::from(pos.y - self.bounds.origin.y);
+        let absolute_row = (self.scroll_top + local_y / self.line_height).floor();
+        if absolute_row < self.visible_start as f32 {
+            return None;
+        }
+        let i = absolute_row as usize - self.visible_start;
+        let (line, line_start) = self.rows.get(i)?;
+        let local_x = pos.x - self.bounds.origin.x;
+        // `index_for_x` returns the byte index within the row; past the end → line end.
+        let col = line.index_for_x(local_x).unwrap_or_else(|| line.len());
+        Some(line_start + col)
+    }
+}
 
 impl EditorElement {
     /// Build an element for `document` at scroll offset `scroll_top_lines` (fractional rows).
     /// `viewport_rows` is a shared cell written by `prepaint` so the view can read it.
     /// `syntax_runs` is `Some` when syntax is active (see [`SyntaxRuns`]); `None` for plain text.
     /// `theme` is used to resolve token style IDs to colors each frame.
-    /// `on_click` (optional) places the caret at the clicked byte offset.
+    /// `on_mouse` (optional) reports clicks/drags so the view can move the caret / extend selection.
     pub fn new(
         document: Entity<Document>,
         scroll_top_lines: f32,
         viewport_rows: std::rc::Rc<std::cell::Cell<f32>>,
         syntax_runs: Option<SyntaxRuns>,
         theme: std::rc::Rc<lini_config::Theme>,
-        on_click: Option<EditorClick>,
+        on_mouse: Option<EditorMouseHandler>,
     ) -> Self {
         Self {
             document,
@@ -164,7 +218,7 @@ impl EditorElement {
             viewport_rows,
             syntax_runs,
             theme,
-            on_click,
+            on_mouse,
         }
     }
 
@@ -372,40 +426,57 @@ impl Element for EditorElement {
             }
         }
 
-        // Left-click → place the caret at the clicked byte offset (when a handler is wired).
-        // The 'static mouse listener owns the per-visible-row hit-test data (each `ShapedLine`
-        // is a cheap `Arc` clone). It maps the click to a row via `y`, then to a byte column via
-        // the shaped line's `index_for_x`, and reports `line_start + col` to the view.
-        if let Some(on_click) = self.on_click.clone() {
-            let rows: Vec<(ShapedLine, usize)> = prepaint
-                .shaped
-                .iter()
-                .cloned()
-                .zip(prepaint.row_line_starts.iter().copied())
-                .collect();
-            let line_height_f = prepaint.viewport.line_height;
-            let scroll_top = prepaint.viewport.scroll_top_lines;
-            let visible_start = prepaint.visible.start;
-            window.on_mouse_event(move |ev: &gpui::MouseDownEvent, phase, window, cx| {
-                if phase != gpui::DispatchPhase::Bubble
-                    || ev.button != gpui::MouseButton::Left
-                    || !bounds.contains(&ev.position)
-                {
-                    return;
+        // Mouse → caret / selection (when a handler is wired). The 'static listeners own the
+        // per-frame hit-test data (each `ShapedLine` is a cheap `Arc` clone) via a shared `Rc`,
+        // mapping a window position to a document byte offset. Down (with click-count) anchors the
+        // caret / selects a word; Drag (left held) extends the selection; Up ends the drag.
+        if let Some(on_mouse) = self.on_mouse.clone() {
+            let hit = std::rc::Rc::new(EditorHit {
+                rows: prepaint
+                    .shaped
+                    .iter()
+                    .cloned()
+                    .zip(prepaint.row_line_starts.iter().copied())
+                    .collect(),
+                line_height: prepaint.viewport.line_height,
+                scroll_top: prepaint.viewport.scroll_top_lines,
+                visible_start: prepaint.visible.start,
+                bounds,
+            });
+            {
+                let (hit, on_mouse) = (hit.clone(), on_mouse.clone());
+                window.on_mouse_event(move |ev: &gpui::MouseDownEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Bubble && ev.button == gpui::MouseButton::Left
+                    {
+                        if let Some(byte) = hit.byte_at(ev.position) {
+                            on_mouse(
+                                EditorMouse::Down {
+                                    byte,
+                                    click_count: ev.click_count,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                });
+            }
+            {
+                let (hit, on_mouse) = (hit.clone(), on_mouse.clone());
+                window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Bubble
+                        && ev.pressed_button == Some(gpui::MouseButton::Left)
+                    {
+                        if let Some(byte) = hit.byte_at(ev.position) {
+                            on_mouse(EditorMouse::Drag { byte }, window, cx);
+                        }
+                    }
+                });
+            }
+            window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Bubble && ev.button == gpui::MouseButton::Left {
+                    on_mouse(EditorMouse::Up, window, cx);
                 }
-                let local_y = f32::from(ev.position.y - bounds.origin.y);
-                let absolute_row = (scroll_top + local_y / line_height_f).floor();
-                if absolute_row < visible_start as f32 {
-                    return;
-                }
-                let i = absolute_row as usize - visible_start;
-                let Some((line, line_start)) = rows.get(i) else {
-                    return; // click below the last shaped row
-                };
-                let local_x = ev.position.x - bounds.origin.x;
-                // `index_for_x` returns the byte index within the row; past the end → line end.
-                let col = line.index_for_x(local_x).unwrap_or_else(|| line.len());
-                on_click(line_start + col, window, cx);
             });
         }
     }

@@ -24,7 +24,7 @@ use std::rc::Rc;
 
 use gpui::{
     actions, div, prelude::*, App, Context, FocusHandle, Focusable, IntoElement, KeyBinding,
-    MouseButton, MouseDownEvent, Render, Window,
+    MouseButton, MouseDownEvent, Render, ScrollWheelEvent, Window,
 };
 use lini_fs::{FileKind, FsError, NodeId, VisibleRow, WatchEvent, Workspace};
 
@@ -400,6 +400,7 @@ impl ExplorerView {
         };
         if next.is_some() {
             self.selected = next;
+            self.ensure_selected_visible();
             cx.notify();
         }
     }
@@ -423,6 +424,51 @@ impl ExplorerView {
         };
         if prev.is_some() {
             self.selected = prev;
+            self.ensure_selected_visible();
+            cx.notify();
+        }
+    }
+
+    // ── Scrolling ───────────────────────────────────────────────────────────────
+
+    /// Clamp a candidate scroll offset to `[0, max(0, rows - viewport_rows)]` so the view never
+    /// scrolls above the first row or past the last.
+    fn clamp_scroll(&self, top: f32) -> f32 {
+        let rows = self.rows_cache.len() as f32;
+        let view = self.viewport_rows.get().max(1.0);
+        top.clamp(0.0, (rows - view).max(0.0))
+    }
+
+    /// Scroll the minimum amount so the selected row sits inside the visible window.
+    fn ensure_selected_visible(&mut self) {
+        let Some(sel) = self.selected else { return };
+        let Some(idx) = self.rows_cache.iter().position(|r| r.id == sel) else {
+            return;
+        };
+        let idx = idx as f32;
+        let view = self.viewport_rows.get().max(1.0);
+        if idx < self.scroll_top_rows {
+            self.scroll_top_rows = idx;
+        } else if idx > self.scroll_top_rows + view - 1.0 {
+            self.scroll_top_rows = idx - view + 1.0;
+        }
+        self.scroll_top_rows = self.clamp_scroll(self.scroll_top_rows);
+    }
+
+    /// Mouse-wheel handler: scroll the tree vertically (one notch ≈ one row), clamped to the tree.
+    fn on_scroll_wheel(
+        &mut self,
+        ev: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let row_height = gpui::Pixels::from(crate::explorer::projection::ROW_HEIGHT_PX);
+        // Negative y delta = scrolling down (content moves up → scroll_top increases).
+        let dy = f32::from(ev.delta.pixel_delta(row_height).y);
+        let delta_rows = -(dy / crate::explorer::projection::ROW_HEIGHT_PX);
+        let next = self.clamp_scroll(self.scroll_top_rows + delta_rows);
+        if (next - self.scroll_top_rows).abs() > f32::EPSILON {
+            self.scroll_top_rows = next;
             cx.notify();
         }
     }
@@ -561,7 +607,9 @@ impl ExplorerView {
     }
 
     /// Left mouse-button click on a row: select it, give the explorer keyboard focus, then act —
-    /// a directory toggles expand/collapse, a file opens (single-click, like the keyboard `Enter`).
+    /// **Double-click semantics:** a single click selects the row (and toggles a directory); a file
+    /// opens only on a double-click (`click_count >= 2`). Keyboard `Enter` still opens the selected
+    /// file. A click always takes keyboard focus.
     ///
     /// The clicked row is derived from the click's window `y`: `(y - content_top) / ROW_HEIGHT +
     /// scroll_top_rows`, where `content_top` is the row area's absolute top written by the element's
@@ -578,11 +626,26 @@ impl ExplorerView {
         let Some(visible) = self.rows_cache.get(row) else {
             return; // click landed in the empty area below the last row
         };
+        let id = visible.id;
+        self.selected = Some(id);
 
-        self.selected = Some(visible.id);
+        match self.workspace.get(id).map(|n| n.kind) {
+            // A directory toggles on a single click (standard tree behavior).
+            Some(FileKind::Dir) => {
+                if let Err(e) = self.workspace.toggle(id) {
+                    eprintln!("explorer: toggle failed: {e}");
+                }
+                self.rebuild_rows();
+            }
+            // A file opens only on a double-click; a single click just selects.
+            Some(FileKind::File) if ev.click_count >= 2 => {
+                if let Some(path) = self.workspace.get(id).map(|n| n.path.clone()) {
+                    cx.emit(ExplorerEvent::OpenPath(path));
+                }
+            }
+            _ => {}
+        }
         cx.notify();
-        // Reuse the keyboard activation path: dir → toggle, file → emit `OpenPath`.
-        self.do_open_selected(cx);
     }
 }
 
@@ -605,6 +668,7 @@ impl Render for ExplorerView {
             .on_action(cx.listener(Self::on_open_selected))
             .on_action(cx.listener(Self::on_delete))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .child(ExplorerElement::new(
                 self.rows_cache.clone(),
                 self.scroll_top_rows,
@@ -689,6 +753,78 @@ mod tests {
             view.read_with(vcx, |v, _| v.selected()),
             Some(ids[2]),
             "clicking row 2's y must select row 2"
+        );
+    }
+
+    /// A single click on a file selects it but does NOT open; a double-click opens it.
+    #[gpui::test]
+    fn double_click_opens_file_single_does_not(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, Modifiers, MouseButton, MouseDownEvent};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let ws = make_workspace();
+        let (view, vcx) = cx.add_window_view(|_w, cx| ExplorerView::new(ws, cx));
+
+        let opens = Rc::new(RefCell::new(0usize));
+        {
+            let opens = opens.clone();
+            vcx.update(|_window, app| {
+                // `ExplorerEvent` has a single variant (`OpenPath`), so every event is an open.
+                app.subscribe(&view, move |_e, _ev: &ExplorerEvent, _app| {
+                    *opens.borrow_mut() += 1;
+                })
+                .detach();
+            });
+        }
+
+        // Row 1 is a file (`a.rs`); row 0 is the `sub` directory (dirs-first sort).
+        let file_y = crate::explorer::projection::ROW_HEIGHT_PX + 4.0;
+        let event = |clicks| MouseDownEvent {
+            position: point(px(8.0), px(file_y)),
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: clicks,
+            first_mouse: false,
+        };
+
+        view.update_in(vcx, |v, w, cx| v.on_mouse_down(&event(1), w, cx));
+        vcx.run_until_parked();
+        assert_eq!(
+            *opens.borrow(),
+            0,
+            "single click selects but does not open a file"
+        );
+
+        view.update_in(vcx, |v, w, cx| v.on_mouse_down(&event(2), w, cx));
+        vcx.run_until_parked();
+        assert_eq!(*opens.borrow(), 1, "double click opens the file");
+    }
+
+    /// Navigating past the visible window scrolls so the selection stays visible.
+    #[gpui::test]
+    fn nav_scrolls_selection_into_view(cx: &mut gpui::TestAppContext) {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/root")).unwrap();
+        for i in 0..20 {
+            fs.write(Path::new(&format!("/root/f{i:02}.rs")), b"")
+                .unwrap();
+        }
+        let ws = Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore));
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        view.update(cx, |v, cx| {
+            v.viewport_rows.set(5.0); // pretend the viewport shows 5 rows
+            assert_eq!(v.scroll_top_rows, 0.0, "starts at the top");
+            for _ in 0..10 {
+                v.do_select_down(cx); // move selection to row 10, past the 5-row window
+            }
+        });
+
+        let top = view.read_with(cx, |v, _| v.scroll_top_rows);
+        assert!(
+            top > 0.0,
+            "scroll must follow the selection past the viewport, got {top}"
         );
     }
 
