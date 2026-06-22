@@ -182,6 +182,17 @@ impl Pane {
         cx.notify();
     }
 
+    /// Give keyboard focus to the active tab's editor surface (a no-op if no tab is open).
+    ///
+    /// Called when a file is opened so the user can type immediately, instead of focus
+    /// staying on the explorer.
+    pub fn focus_active_editor(&self, window: &mut Window, cx: &mut App) {
+        if let Some(tab) = self.active.and_then(|i| self.tabs.get(i)) {
+            let handle = tab.editor.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+        }
+    }
+
     // ── Test accessors ─────────────────────────────────────────────────────────
 
     /// Return the number of open tabs.

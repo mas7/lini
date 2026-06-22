@@ -132,6 +132,9 @@ pub struct ExplorerElement {
     /// Shared cell: `prepaint` writes `height / row_height` here so the view can clamp scroll
     /// and drive page-motion without duplicating the math. Mirrors the editor's pattern.
     viewport_rows: std::rc::Rc<std::cell::Cell<f32>>,
+    /// Shared cell: `prepaint` writes the row area's absolute top `y` (logical px) here so the
+    /// view's mouse handler can map a click's window `y` back to a row index.
+    content_top: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
 impl ExplorerElement {
@@ -143,12 +146,14 @@ impl ExplorerElement {
         scroll_top_rows: f32,
         selected: Option<NodeId>,
         viewport_rows: std::rc::Rc<std::cell::Cell<f32>>,
+        content_top: std::rc::Rc<std::cell::Cell<f32>>,
     ) -> Self {
         Self {
             rows,
             scroll_top_rows,
             selected,
             viewport_rows,
+            content_top,
         }
     }
 
@@ -227,6 +232,8 @@ impl Element for ExplorerElement {
         };
         // Share computed rows-in-view with the view so it can clamp scroll and drive page motion.
         self.viewport_rows.set(height / projection::ROW_HEIGHT_PX);
+        // Share the row area's absolute top so the view can map click-y → row index.
+        self.content_top.set(f32::from(bounds.origin.y));
 
         let row_count = self.rows.len();
         let visible = projection::visible_rows(&viewport, row_count);
@@ -420,6 +427,7 @@ mod tests {
                 0.0,
                 None,
                 std::rc::Rc::new(std::cell::Cell::new(1.0)),
+                std::rc::Rc::new(std::cell::Cell::new(0.0)),
             )
         });
         rows_realized()
