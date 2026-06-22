@@ -555,6 +555,23 @@ impl Render for EditorView {
                 Rc::new(move |row: usize| cache.runs(row).to_vec()) as crate::element::SyntaxRuns
             });
 
+        // Click handler: focus the editor and place the caret at the clicked byte offset. Captures
+        // cheap clones (the document entity + focus handle) so the element can call it without
+        // borrowing the view. The byte is clamped to a grapheme boundary before becoming the caret.
+        let on_click: Option<crate::element::EditorClick> = {
+            let document = self.document.clone();
+            let focus = self.focus.clone();
+            Some(Rc::new(
+                move |byte: usize, window: &mut Window, app: &mut gpui::App| {
+                    focus.focus(window, app);
+                    document.update(app, |doc, _| {
+                        let clamped = doc.buffer_ref().clip_to_grapheme(byte);
+                        doc.set_selection(lini_text::Selection::cursor(clamped));
+                    });
+                },
+            ))
+        };
+
         // `mut` is needed only when `dev-hud` is active (to append the HUD child); suppress the
         // lint when the feature is off so `-D warnings` stays clean.
         #[cfg_attr(not(feature = "dev-hud"), allow(unused_mut))]
@@ -591,6 +608,7 @@ impl Render for EditorView {
                 Rc::clone(&self.viewport_rows),
                 syntax_runs,
                 theme,
+                on_click,
             ));
         // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
         // shipped in normal builds). The HUD reads `frame_hist` which is fed above.
@@ -616,6 +634,33 @@ mod tests {
         // Draw once: must not panic. (Headless smoke — no pixel assertion.)
         view.update(vcx, |_v, cx| cx.notify());
         vcx.run_until_parked();
+    }
+
+    /// A left-click in the editor places the caret at the clicked byte offset. Clicking the start
+    /// of row 1 ("def", whose line starts at byte 4) moves the caret to byte 4.
+    #[gpui::test]
+    fn click_places_caret_at_clicked_byte(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, Modifiers, MouseButton};
+
+        let doc = cx.new(|_cx| Document::from_str("abc\ndef\n"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        // Force a paint so the element registers its click hit-test for the current frame.
+        view.update(vcx, |_v, cx| cx.notify());
+        vcx.run_until_parked();
+
+        let lh = crate::element::line_height_px();
+        vcx.simulate_mouse_down(
+            point(px(1.0), px(lh + 2.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.run_until_parked();
+
+        let head = doc.read_with(vcx, |d, _| d.selection().primary().head);
+        assert_eq!(
+            head, 4,
+            "clicking the start of row 1 places the caret at byte 4 (line-1 start)"
+        );
     }
 
     #[gpui::test]

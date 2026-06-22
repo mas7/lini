@@ -472,6 +472,15 @@ impl SplitView {
         pane.update(cx, |p, cx| p.open(path, window, cx))
     }
 
+    /// Give keyboard focus to the focused pane's active editor (a no-op if there is none).
+    ///
+    /// Called after opening a file so the editor — not the explorer — receives keystrokes.
+    pub fn focus_active_editor(&self, window: &mut Window, cx: &mut App) {
+        if let Some(pane) = self.panes.get(&self.splits.focused()).cloned() {
+            pane.update(cx, |p, pcx| p.focus_active_editor(window, pcx));
+        }
+    }
+
     /// Focus the pane identified by `id`.
     ///
     /// Delegates to [`Splits::focus`]; calls `cx.notify()` unconditionally so

@@ -110,7 +110,10 @@ impl Workbench {
                     this.splits.update(cx, |sv, cx| {
                         if let Err(e) = sv.open_in_focused(&path, window, cx) {
                             eprintln!("[lini-workbench] open_in_focused failed: {e}");
+                            return;
                         }
+                        // Move focus to the editor so the user can type immediately.
+                        sv.focus_active_editor(window, cx);
                     });
                 }
             },
@@ -260,8 +263,12 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), WorkbenchError> {
-        self.splits
-            .update(cx, |sv, cx| sv.open_in_focused(path, window, cx))
+        self.splits.update(cx, |sv, cx| {
+            sv.open_in_focused(path, window, cx)?;
+            // Focus the editor so the opened file is immediately editable.
+            sv.focus_active_editor(window, cx);
+            Ok(())
+        })
     }
 
     // ── Test accessors ─────────────────────────────────────────────────────────
@@ -293,13 +300,20 @@ impl Focusable for Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Focus the explorer on the first frame: a freshly-opened window has no focused element,
-        // so the `"Explorer"`-context key bindings would otherwise reach nothing until the user
-        // clicked into the tree. One-shot, so it never fights a later user focus change.
+        // Set initial keyboard focus on the first frame: a freshly-opened window has no focused
+        // element, so context-scoped key bindings would otherwise reach nothing. If a file is
+        // already open (launched with a file arg) focus the editor so it is immediately editable;
+        // otherwise focus the explorer so tree navigation works. One-shot — never fights a later
+        // user focus change.
         if !self.initial_focus_done {
             self.initial_focus_done = true;
-            let handle = self.explorer.focus_handle(cx);
-            handle.focus(window, cx);
+            if self.splits.read(cx).focused_active_path(cx).is_some() {
+                self.splits
+                    .update(cx, |sv, cx| sv.focus_active_editor(window, cx));
+            } else {
+                let handle = self.explorer.focus_handle(cx);
+                handle.focus(window, cx);
+            }
         }
 
         let sidebar = if self.sidebar_open {
@@ -410,6 +424,40 @@ mod tests {
             explorer.read_with(vcx, |e, _| e.selected()),
             ids.get(1).copied(),
             "arrow-down on open moved selection — keyboard reaches the auto-focused explorer"
+        );
+    }
+
+    /// Opening a file moves focus to the editor, so typing immediately edits the document
+    /// (not the explorer). End-to-end: emit OpenPath, then a real keystroke must change the doc.
+    #[gpui::test]
+    fn opening_a_file_focuses_the_editor_so_typing_edits_it(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(crate::keymap::default_keymap()));
+
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+        vcx.run_until_parked();
+
+        // Open a.rs the same way Enter / a click does (the explorer emits OpenPath).
+        let explorer = wb.read_with(vcx, |w, _| w.explorer().clone());
+        explorer.update(vcx, |_, cx| {
+            cx.emit(ExplorerEvent::OpenPath(PathBuf::from("/root/a.rs")));
+        });
+        vcx.run_until_parked();
+
+        let store = wb.read_with(vcx, |w, _| w.store().clone());
+        let doc = store.update(vcx, |s, cx| s.open(Path::new("/root/a.rs"), cx).unwrap());
+        let before = doc.read_with(vcx, |d, _| d.snapshot().text());
+
+        // Type a printable char — it must land in the editor's document.
+        vcx.simulate_keystrokes("x");
+
+        let after = doc.read_with(vcx, |d, _| d.snapshot().text());
+        assert_ne!(
+            after, before,
+            "typing after opening a file must edit the document — the editor must be focused"
         );
     }
 

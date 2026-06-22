@@ -134,19 +134,29 @@ pub struct EditorElement {
     syntax_runs: Option<SyntaxRuns>,
     /// The active theme for resolving `StyleId → Hsla` during run building.
     theme: std::rc::Rc<lini_config::Theme>,
+    /// Click handler: receives the document byte offset under a left-click (the view uses it to
+    /// place the caret). `None` disables click handling (e.g. in headless element tests).
+    on_click: Option<EditorClick>,
 }
+
+/// A cheaply-cloned left-click handler: maps the document byte offset under the click to an action.
+/// The view supplies one that focuses the editor and moves the caret; the element computes the byte
+/// offset by hit-testing the click against the shaped visible lines.
+pub type EditorClick = std::rc::Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 impl EditorElement {
     /// Build an element for `document` at scroll offset `scroll_top_lines` (fractional rows).
     /// `viewport_rows` is a shared cell written by `prepaint` so the view can read it.
     /// `syntax_runs` is `Some` when syntax is active (see [`SyntaxRuns`]); `None` for plain text.
     /// `theme` is used to resolve token style IDs to colors each frame.
+    /// `on_click` (optional) places the caret at the clicked byte offset.
     pub fn new(
         document: Entity<Document>,
         scroll_top_lines: f32,
         viewport_rows: std::rc::Rc<std::cell::Cell<f32>>,
         syntax_runs: Option<SyntaxRuns>,
         theme: std::rc::Rc<lini_config::Theme>,
+        on_click: Option<EditorClick>,
     ) -> Self {
         Self {
             document,
@@ -154,6 +164,7 @@ impl EditorElement {
             viewport_rows,
             syntax_runs,
             theme,
+            on_click,
         }
     }
 
@@ -360,6 +371,43 @@ impl Element for EditorElement {
                 window.paint_quad(gpui::fill(caret_bounds, CARET_COLOR));
             }
         }
+
+        // Left-click → place the caret at the clicked byte offset (when a handler is wired).
+        // The 'static mouse listener owns the per-visible-row hit-test data (each `ShapedLine`
+        // is a cheap `Arc` clone). It maps the click to a row via `y`, then to a byte column via
+        // the shaped line's `index_for_x`, and reports `line_start + col` to the view.
+        if let Some(on_click) = self.on_click.clone() {
+            let rows: Vec<(ShapedLine, usize)> = prepaint
+                .shaped
+                .iter()
+                .cloned()
+                .zip(prepaint.row_line_starts.iter().copied())
+                .collect();
+            let line_height_f = prepaint.viewport.line_height;
+            let scroll_top = prepaint.viewport.scroll_top_lines;
+            let visible_start = prepaint.visible.start;
+            window.on_mouse_event(move |ev: &gpui::MouseDownEvent, phase, window, cx| {
+                if phase != gpui::DispatchPhase::Bubble
+                    || ev.button != gpui::MouseButton::Left
+                    || !bounds.contains(&ev.position)
+                {
+                    return;
+                }
+                let local_y = f32::from(ev.position.y - bounds.origin.y);
+                let absolute_row = (scroll_top + local_y / line_height_f).floor();
+                if absolute_row < visible_start as f32 {
+                    return;
+                }
+                let i = absolute_row as usize - visible_start;
+                let Some((line, line_start)) = rows.get(i) else {
+                    return; // click below the last shaped row
+                };
+                let local_x = ev.position.x - bounds.origin.x;
+                // `index_for_x` returns the byte index within the row; past the end → line end.
+                let col = line.index_for_x(local_x).unwrap_or_else(|| line.len());
+                on_click(line_start + col, window, cx);
+            });
+        }
     }
 }
 
@@ -545,6 +593,7 @@ mod tests {
                 std::rc::Rc::new(std::cell::Cell::new(1.0)),
                 None,
                 std::rc::Rc::new(lini_config::default_dark_theme()),
+                None,
             )
         });
         lines_shaped()
