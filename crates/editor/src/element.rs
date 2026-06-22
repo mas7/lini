@@ -138,6 +138,11 @@ pub struct EditorElement {
     /// (the view turns them into caret/selection changes). `None` disables mouse handling (e.g. in
     /// headless element tests).
     on_mouse: Option<EditorMouseHandler>,
+    /// The view to re-highlight when `prepaint` discovers the viewport grew (m8): the first parse
+    /// can install while `viewport_rows` is still the `1.0` sentinel, highlighting only row 0.
+    /// `prepaint` calls back into the view to extend the cache to the now-known viewport. `None` in
+    /// headless element tests (no view).
+    view: Option<gpui::WeakEntity<crate::EditorView>>,
 }
 
 /// A mouse interaction the editor element reports to the view, carrying the document byte offset
@@ -204,6 +209,7 @@ impl EditorElement {
     /// `syntax_runs` is `Some` when syntax is active (see [`SyntaxRuns`]); `None` for plain text.
     /// `theme` is used to resolve token style IDs to colors each frame.
     /// `on_mouse` (optional) reports clicks/drags so the view can move the caret / extend selection.
+    /// `view` (optional) is the view to re-highlight when the viewport grows (m8).
     pub fn new(
         document: Entity<Document>,
         scroll_top_lines: f32,
@@ -211,6 +217,7 @@ impl EditorElement {
         syntax_runs: Option<SyntaxRuns>,
         theme: std::rc::Rc<lini_config::Theme>,
         on_mouse: Option<EditorMouseHandler>,
+        view: Option<gpui::WeakEntity<crate::EditorView>>,
     ) -> Self {
         Self {
             document,
@@ -219,6 +226,7 @@ impl EditorElement {
             syntax_runs,
             theme,
             on_mouse,
+            view,
         }
     }
 
@@ -284,7 +292,18 @@ impl Element for EditorElement {
             width: f32::from(bounds.size.width),
         };
         // Share the computed rows-in-view with the view so it can clamp scroll and drive page motions.
-        self.viewport_rows.set(height / line_height);
+        // If the viewport GREW since the last frame (m8: the first parse can install while this is
+        // still the 1.0 sentinel, highlighting only row 0; also a window enlargement), re-highlight
+        // the now-larger visible region so it doesn't stay plain until the next scroll/edit. A shrink
+        // uncovers nothing, so it skips. The cache update lands for the next frame's paint.
+        let new_rows = height / line_height;
+        let grew = new_rows > self.viewport_rows.get() + 0.5;
+        self.viewport_rows.set(new_rows);
+        if grew {
+            if let Some(view) = self.view.as_ref().and_then(|w| w.upgrade()) {
+                view.update(cx, |v, cx| v.rehighlight_visible(cx));
+            }
+        }
         let snap = self.document.read(cx).snapshot();
         let line_count = snap.len_lines();
         let visible = projection::visible_rows(&viewport, line_count);
@@ -700,6 +719,7 @@ mod tests {
                 std::rc::Rc::new(std::cell::Cell::new(1.0)),
                 None,
                 std::rc::Rc::new(lini_config::default_dark_theme()),
+                None,
                 None,
             )
         });

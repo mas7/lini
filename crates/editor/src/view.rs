@@ -161,6 +161,24 @@ impl EditorView {
         start..end.max(start)
     }
 
+    /// Re-highlight the current visible region from the EXISTING tree (no reparse), then notify for
+    /// a repaint. Called by [`EditorElement::prepaint`] when it discovers the viewport has GROWN
+    /// (m8): the first parse can install while `viewport_rows` is still the `1.0` sentinel, covering
+    /// only row 0; a later real frame (or a window enlargement) must extend the cache to the now-
+    /// visible rows instead of leaving them plain until the next scroll/edit. No-ops in plain-text
+    /// mode or before any tree exists.
+    pub(crate) fn rehighlight_visible(&mut self, cx: &mut Context<Self>) {
+        if self.syntax.is_none() {
+            return;
+        }
+        let snap = self.document.read(cx).snapshot();
+        let viewport = self.current_viewport_bytes(&snap);
+        if let Some(s) = self.syntax.as_mut() {
+            s.rehighlight(&snap, viewport);
+        }
+        cx.notify();
+    }
+
     /// Interpolation already done by the caller via `syntax.on_edit`; this spawns an off-thread
     /// reparse over `after` and installs it on the main thread IF still current (spec §10).
     ///
@@ -652,6 +670,7 @@ impl Render for EditorView {
                 syntax_runs,
                 theme,
                 on_mouse,
+                Some(cx.entity().downgrade()),
             ));
         // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
         // shipped in normal builds). The HUD reads `frame_hist` which is fed above.
@@ -1304,6 +1323,65 @@ mod tests {
         assert!(
             styled,
             "scrolling must re-highlight the newly-visible region"
+        );
+    }
+
+    /// m8: the first parse can install while `viewport_rows` is still the 1.0 sentinel (only row 0
+    /// highlighted). When `prepaint` later discovers a taller viewport, the view must re-highlight
+    /// the newly-visible rows instead of leaving them plain until a scroll/edit. A window grow
+    /// exercises the same prepaint-notify → render-rehighlight path as that first real frame.
+    #[gpui::test]
+    fn growing_the_viewport_rehighlights_newly_visible_rows(cx: &mut gpui::TestAppContext) {
+        let src: String = (0..1000)
+            .map(|i| format!("fn f{i}() {{ let x = {i}; }}\n"))
+            .collect();
+        let doc = cx.new(|_cx| Document::from_str(&src));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked(); // initial parse + first draw at the default viewport
+
+        // Pick a row safely below the current (default) viewport; it must not be highlighted yet.
+        let target = view.read_with(vcx, |v, _| v.viewport_rows.get().ceil() as usize + 50);
+        let before_empty = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| s.runs(target).is_empty())
+                .unwrap_or(true)
+        });
+        assert!(
+            before_empty,
+            "row {target} must be unhighlighted at the default viewport"
+        );
+
+        // Grow the window so `target` becomes visible; prepaint must notify and the view rehighlight.
+        let line_height = crate::element::line_height_px();
+        vcx.simulate_resize(gpui::size(
+            gpui::px(900.0),
+            gpui::px(line_height * (target as f32 + 30.0)),
+        ));
+        vcx.run_until_parked();
+
+        let styled = view.read_with(vcx, |v, _| {
+            v.syntax
+                .as_ref()
+                .map(|s| {
+                    s.runs(target)
+                        .iter()
+                        .any(|r| r.style != lini_core::StyleId::DEFAULT)
+                })
+                .unwrap_or(false)
+        });
+        assert!(
+            styled,
+            "growing the viewport must re-highlight the newly-visible row {target} (m8)"
         );
     }
 }
