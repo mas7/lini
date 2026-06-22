@@ -145,8 +145,11 @@ mod tests {
             // snap to a char boundary (ascii here, so always a boundary; kept for clarity).
             let (before, after, change) = edit(&src, at..at, &text);
             let edits = input_edit_from_change(&change, &before, &after);
-            // For a pure insert: exactly one edit, start==old_end==at, new_end==at+text.len().
-            if !text.is_empty() {
+            if text.is_empty() {
+                // An empty insert changes nothing: no input edit is produced (clean no-op).
+                proptest::prop_assert!(edits.is_empty());
+            } else {
+                // For a pure insert: exactly one edit, start==old_end==at, new_end==at+text.len().
                 proptest::prop_assert_eq!(edits.len(), 1);
                 let e = &edits[0];
                 proptest::prop_assert_eq!(e.start_byte, at);

@@ -80,10 +80,13 @@ pub struct Node {
     pub kind: FileKind,
     /// The absolute path to this node (updated by [`Workspace::rename_node`]).
     pub path: PathBuf,
-    /// Lazy-loaded children for directory nodes.
+    /// Lazy-loaded children for directory nodes (`Loaded`/`Unloaded`).
     ///
-    /// For file nodes this is always [`Children::Loaded`] with an empty vec.
-    pub children: Children,
+    /// **Private on purpose:** the loaded/unloaded mechanism is an internal invariant maintained by
+    /// `load_children`/`expand`/`apply_events` alongside `path_index`. External mutation could
+    /// desync them, so callers read structure through [`Workspace`] methods, not this field. For
+    /// file nodes this is always [`Children::Loaded`] with an empty vec.
+    children: Children,
 }
 
 // ── IgnoreMatcher ─────────────────────────────────────────────────────────────
@@ -205,8 +208,18 @@ pub struct Workspace {
     /// Arena of nodes. Slots can be `None` (tombstoned by `remove_subtree`).
     /// The `NodeId(i).0` maps directly to `arena[i]`. Indices are NEVER reused.
     arena: Vec<Option<Node>>,
-    /// All expanded directory [`NodeId`]s.
-    pub expanded: HashSet<NodeId>,
+    /// The set of expanded directory [`NodeId`]s.
+    ///
+    /// **Private on purpose:** `expand` maintains the load-bearing invariant *expanded ⇒ children
+    /// `Loaded`* that `flatten` relies on. A public field would let a caller insert an unloaded
+    /// dir's id and render it open with no children. Mutate via [`expand`]/[`collapse`]/[`toggle`];
+    /// read via [`is_expanded`].
+    ///
+    /// [`expand`]: Workspace::expand
+    /// [`collapse`]: Workspace::collapse
+    /// [`toggle`]: Workspace::toggle
+    /// [`is_expanded`]: Workspace::is_expanded
+    expanded: HashSet<NodeId>,
     provider: Arc<dyn FileSystemProvider>,
     ignore: Box<dyn IgnoreMatcher>,
     root: NodeId,
@@ -254,6 +267,15 @@ impl Workspace {
     /// The [`NodeId`] of the root directory.
     pub fn root_id(&self) -> NodeId {
         self.root
+    }
+
+    /// Whether the directory `id` is currently expanded (read-only view of the expanded set).
+    ///
+    /// Mutating the expanded set is only possible through [`expand`](Self::expand) /
+    /// [`collapse`](Self::collapse) / [`toggle`](Self::toggle), which preserve the
+    /// *expanded ⇒ children loaded* invariant.
+    pub fn is_expanded(&self, id: NodeId) -> bool {
+        self.expanded.contains(&id)
     }
 
     /// Retrieve a node by [`NodeId`].
@@ -724,9 +746,14 @@ impl Workspace {
     }
 
     // ── Keyboard nav ──────────────────────────────────────────────────────────
+    //
+    // `nav_down`/`nav_up` are O(N): each rebuilds the full `flatten()` to find `current`. They are
+    // convenience helpers for one-off navigation, NOT a per-keystroke path — the explorer view
+    // navigates over its cached `Vec<VisibleRow>` by index (O(1)) and never calls these. Kept as a
+    // small public Workspace API for callers that already hold a `NodeId` but not the flattened rows.
 
     /// Return the [`NodeId`] of the next visible row after `current`, or `None`
-    /// if `current` is the last row.
+    /// if `current` is the last row. O(N) — see the note above; do not call per keystroke.
     pub fn nav_down(&self, current: NodeId) -> Option<NodeId> {
         let rows = self.flatten();
         let pos = rows.iter().position(|r| r.id == current)?;

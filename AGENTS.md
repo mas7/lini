@@ -70,7 +70,8 @@ Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `perf`, `ci`
   dependencies"; new invariant/pattern → the matching section; cross-cutting law → this file).
 - Enforced now by `cargo xtask preflight` (charter existence + required sections + the layering
   dependency-graph guard + index reconciliation), the workspace lints (no-`unwrap`/`expect`,
-  `missing_docs`), `commit-lint`, and the `>=90%` coverage gate (active: `core` and `text` are covered).
+  `missing_docs`), `commit-lint`, and the `>=90%` coverage gate (active over the `PURE_CRATES` set:
+  `core`, `text`, `fs`, `config`, `syntax`; `search`/`commands` reserved — see `xtask/src/coverage.rs`).
   Dependency public-API drift and the `docs-reviewed:` trailer remain deferred to Phase 1+.
 
 ## Index
