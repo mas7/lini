@@ -497,10 +497,20 @@ fn floor_char_boundary(s: &str, mut i: usize) -> usize {
 /// Strip a single trailing line break (`\n`, `\r\n`, or lone `\r`) from a rope line so `shape_line`
 /// (which panics on an embedded newline) sees only the row's glyph text.
 fn strip_line_break(line: &str) -> &str {
-    line.strip_suffix('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .or_else(|| line.strip_suffix('\r'))
-        .unwrap_or(line)
+    if let Some(l) = line.strip_suffix('\n') {
+        return l.strip_suffix('\r').unwrap_or(l);
+    }
+    if let Some(l) = line.strip_suffix('\r') {
+        return l;
+    }
+    // Unicode line terminators (VT, FF, NEL, LS, PS) — match the ropey `unicode_lines` set that
+    // `text/motion.rs` strips, so a row ending in one doesn't render a spurious trailing glyph (m6).
+    for term in ['\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}'] {
+        if let Some(l) = line.strip_suffix(term) {
+            return l;
+        }
+    }
+    line
 }
 
 /// Convert a `lini_config::Rgba` (u8 channels) to a `gpui::Hsla` for use in `TextRun::color`.
@@ -635,6 +645,12 @@ mod tests {
         assert_eq!(strip_line_break("abc"), "abc");
         assert_eq!(strip_line_break(""), "");
         assert_eq!(strip_line_break("\n"), "");
+        // Unicode line terminators (m6): NEL, LS, PS, VT, FF.
+        assert_eq!(strip_line_break("abc\u{0085}"), "abc");
+        assert_eq!(strip_line_break("abc\u{2028}"), "abc");
+        assert_eq!(strip_line_break("abc\u{2029}"), "abc");
+        assert_eq!(strip_line_break("abc\u{000B}"), "abc");
+        assert_eq!(strip_line_break("abc\u{000C}"), "abc");
     }
 
     // A deterministic, GPU-free check of the gate's MECHANISM: the visible row count over a fixed

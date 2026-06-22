@@ -39,6 +39,8 @@ pub fn default_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("right", MoveRight, Some("Editor")),
         KeyBinding::new("up", MoveUp, Some("Editor")),
         KeyBinding::new("down", MoveDown, Some("Editor")),
+        KeyBinding::new("alt-left", WordLeft, Some("Editor")),
+        KeyBinding::new("alt-right", WordRight, Some("Editor")),
         KeyBinding::new("home", LineStart, Some("Editor")),
         KeyBinding::new("end", LineEnd, Some("Editor")),
         KeyBinding::new("ctrl-home", DocStart, Some("Editor")),

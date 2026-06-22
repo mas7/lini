@@ -224,10 +224,15 @@ impl Workbench {
     fn on_toggle_sidebar(
         &mut self,
         _: &ToggleSidebar,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.toggle_sidebar(cx);
+        if !self.sidebar_open {
+            // Re-home focus to the workbench root when the sidebar closes, so cmd-b can reopen it —
+            // otherwise closing it orphaned the focused explorer element and the binding went dead (n1).
+            self.focus.focus(window, cx);
+        }
     }
 
     /// Action handler for [`SaveFile`] (`cmd-s`).
