@@ -8,6 +8,12 @@ pub mod panel;
 pub mod split;
 pub mod workbench;
 
+/// Phase-4 definition-of-done gate: the full open→split→edit→save flow through the
+/// assembled [`Workbench`]. In-crate (not `tests/`) so it can assert internal state via the
+/// crate's `#[cfg(test)]` accessors. See the module docs for the rationale.
+#[cfg(test)]
+mod integration;
+
 pub use buffer_store::{BufferStore, WorkbenchError};
 pub use explorer::ExplorerElement;
 pub use explorer::{
