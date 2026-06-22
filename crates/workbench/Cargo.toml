@@ -1,0 +1,28 @@
+[package]
+name = "lini-workbench"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lini-core    = { path = "../core" }
+lini-fs      = { path = "../fs" }
+lini-editor  = { path = "../editor" }
+lini-syntax  = { path = "../syntax" }
+lini-config  = { path = "../config" }
+gpui         = { workspace = true }
+gpui_platform = { workspace = true }
+thiserror    = { workspace = true }
+
+[features]
+# The deterministic "rows realized" probe used by the O(visible) virtualization gate. Off in release.
+perf-probe = []
+
+[dev-dependencies]
+gpui      = { workspace = true, features = ["test-support"] }
+lini-text = { path = "../text" }
+proptest  = { workspace = true }
+tempfile  = "3"

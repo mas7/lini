@@ -15,9 +15,9 @@ path = "src/main.rs"
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
 anyhow = { workspace = true }
-lini-editor = { path = "../editor" }
-lini-syntax = { path = "../syntax" }
-lini-config = { path = "../config" }
+lini-fs = { path = "../fs" }
+lini-workbench = { path = "../workbench" }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+tempfile = "3"

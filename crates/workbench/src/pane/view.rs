@@ -1,0 +1,499 @@
+//! [`Pane`] — the GPUI view that owns a tab strip and the active [`EditorView`].
+//!
+//! ## Lifecycle
+//!
+//! A `Pane` is created empty via [`Pane::new`].  Files are opened with
+//! [`Pane::open`], which deduplicates against existing tabs by document-entity
+//! identity (same canonical path → same `Entity<Document>` → same `entity_id`).
+//! [`Pane::close`] removes a tab and drops the strong `Entity<Document>` handle;
+//! when the last tab holding a document closes, the entity is freed and
+//! `BufferStore`'s weak handle dangles.
+//!
+//! ## Actions
+//!
+//! [`NextTab`], [`PrevTab`], [`CloseActiveTab`] are dispatched from the `"Pane"`
+//! key context.  Bindings are defined in [`pane_keymap`].
+
+use std::path::Path;
+
+use gpui::{
+    actions, div, prelude::*, App, Context, Entity, FocusHandle, Focusable, IntoElement,
+    KeyBinding, Render, Window,
+};
+use lini_config::default_dark_theme;
+use lini_editor::{Document, EditorView};
+
+use crate::buffer_store::{BufferStore, WorkbenchError};
+use crate::pane::tab_bar;
+
+// ── Actions ────────────────────────────────────────────────────────────────────
+
+actions!(pane, [NextTab, PrevTab, CloseActiveTab]);
+
+/// Build the hardcoded Phase-4 keymap for the pane.
+///
+/// Bindings are scoped to the `"Pane"` key context so they do not interfere with
+/// editor or global bindings.
+pub fn pane_keymap() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("ctrl-tab", NextTab, Some("Pane")),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Pane")),
+        KeyBinding::new("cmd-w", CloseActiveTab, Some("Pane")),
+    ]
+}
+
+// ── TabItem ───────────────────────────────────────────────────────────────────
+
+/// One open tab: a path label, the shared document (strong handle keeps the buffer
+/// alive), and the editor surface viewing it.
+///
+/// Dropping a `TabItem` releases the strong `Entity<Document>` handle; when the last
+/// `TabItem` referencing a document is dropped, `BufferStore`'s weak handle dangles
+/// and the document entity is freed.
+pub(crate) struct TabItem {
+    /// The canonical path for this tab's label and dedup key.
+    pub(crate) path: std::path::PathBuf,
+    /// Strong handle — dedup + dirty source; freed when the last tab closes.
+    pub(crate) doc: Entity<Document>,
+    /// The editor surface for this tab.
+    pub(crate) editor: Entity<EditorView>,
+}
+
+// ── Pane ──────────────────────────────────────────────────────────────────────
+
+/// A pane: a tab strip + the active [`EditorView`].
+///
+/// The pane owns a [`Vec`] of open tabs, tracks which is active, and renders them as
+/// a column containing a [`tab_bar`] strip above the active editor surface.  Focus is
+/// tracked via a [`FocusHandle`] minted in [`Pane::new`].
+pub struct Pane {
+    /// The shared buffer registry; used by [`Pane::open`] to open/dedup documents.
+    store: Entity<BufferStore>,
+    /// Ordered list of open tabs.
+    pub(crate) tabs: Vec<TabItem>,
+    /// Index of the currently active tab, or `None` when no tabs are open.
+    pub(crate) active: Option<usize>,
+    /// Keyboard focus handle (minted once in [`Pane::new`]).
+    focus: FocusHandle,
+}
+
+impl Pane {
+    /// Create a new, empty pane backed by `store`.
+    ///
+    /// The pane starts with no tabs open.  `cx.focus_handle()` mints the keyboard
+    /// focus handle.
+    pub fn new(store: Entity<BufferStore>, cx: &mut Context<Self>) -> Self {
+        Self {
+            store,
+            tabs: Vec::new(),
+            active: None,
+            focus: cx.focus_handle(),
+        }
+    }
+
+    /// Open the file at `path` in this pane, or activate the existing tab if already
+    /// open.
+    ///
+    /// # Deduplication
+    ///
+    /// If any existing tab already holds the same `Entity<Document>` (same
+    /// `entity_id`), that tab is activated and `Ok(())` is returned without creating
+    /// a new tab.  The `BufferStore` already deduplicates by canonical path, so two
+    /// different spellings of the same path (`/r/a.rs` and `/r/../r/a.rs`) yield the
+    /// same `entity_id` and thus the same tab.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkbenchError`] if the `BufferStore` cannot open the path (e.g.
+    /// file not found, file too large).
+    pub fn open(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), WorkbenchError> {
+        let doc = self.store.update(cx, |s, cx| s.open(path, cx))?;
+
+        // Dedup: activate the existing tab if the document is already open.
+        if let Some(idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.doc.entity_id() == doc.entity_id())
+        {
+            self.activate(idx, cx);
+            return Ok(());
+        }
+
+        // Build a new editor surface for this document + language.
+        let language = self.store.read(cx).language(path);
+        let editor = cx.new(|cx| {
+            EditorView::with_language(doc.clone(), language, default_dark_theme(), window, cx)
+        });
+
+        // Observe the document so any edit triggers a re-render of the pane.
+        cx.observe(&doc, |_, _, cx| cx.notify()).detach();
+
+        self.tabs.push(TabItem {
+            path: path.to_path_buf(),
+            doc,
+            editor,
+        });
+        self.active = Some(self.tabs.len() - 1);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Close the tab at `index`.
+    ///
+    /// The removed [`TabItem`] is dropped, releasing the strong `Entity<Document>`
+    /// handle.  The active selection follows standard editor semantics:
+    /// - closing a tab **before** the active one shifts the active index down by one
+    ///   (the same file stays in view);
+    /// - closing a tab **after** the active one leaves the active index untouched;
+    /// - closing the **active** tab falls back to the nearest survivor
+    ///   (`min(index, len - 1)`);
+    /// - closing the last remaining tab sets `active` to `None`.
+    pub fn close(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        self.active = if self.tabs.is_empty() {
+            None
+        } else {
+            Some(match self.active {
+                Some(a) if a > index => a - 1, // closed before active → it shifted left
+                Some(a) if a < index => a,     // closed after active → unchanged
+                // closed the active tab (or there was none) → nearest survivor
+                _ => index.min(self.tabs.len() - 1),
+            })
+        };
+        cx.notify();
+    }
+
+    /// Activate (bring to front) the tab at `index`.
+    ///
+    /// If `index` is out of bounds the call is a no-op.
+    pub fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.active = Some(index);
+        cx.notify();
+    }
+
+    // ── Test accessors ─────────────────────────────────────────────────────────
+
+    /// Return the number of open tabs.
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// Return the index of the currently active tab, or `None` when no tabs are open.
+    pub fn active_index(&self) -> Option<usize> {
+        self.active
+    }
+
+    /// Return the path of the tab at `i`, or `None` if out of bounds.
+    pub fn tab_path(&self, i: usize) -> Option<&Path> {
+        self.tabs.get(i).map(|t| t.path.as_path())
+    }
+
+    /// Return `true` when the document at tab `i` has unsaved changes.
+    ///
+    /// Returns `false` for out-of-bounds indices.
+    pub fn tab_is_dirty(&self, i: usize, cx: &App) -> bool {
+        self.tabs.get(i).is_some_and(|t| t.doc.read(cx).is_dirty())
+    }
+
+    /// Return the path of the currently active tab, or `None` when no tabs are open.
+    ///
+    /// Used by [`SplitView::split_focused`] to copy the active file into the new
+    /// pane so both panes start showing the same document.
+    pub fn active_path(&self) -> Option<&std::path::Path> {
+        self.active
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| t.path.as_path())
+    }
+
+    /// Return the GPUI entity id of the document in the active tab, or `None` when
+    /// no tabs are open.
+    ///
+    /// Used by the shared-buffer test gate to assert that two panes reference the
+    /// **same** `Entity<Document>` after a split.
+    #[cfg(test)]
+    pub fn active_doc_id(&self) -> Option<gpui::EntityId> {
+        self.active
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| t.doc.entity_id())
+    }
+
+    /// Return the document entity at tab `i`, or `None` if out of bounds.
+    ///
+    /// Available for test-only inspection.
+    #[cfg(test)]
+    pub fn tab_doc(&self, i: usize) -> Option<Entity<Document>> {
+        self.tabs.get(i).map(|t| t.doc.clone())
+    }
+
+    // ── Action handlers ────────────────────────────────────────────────────────
+
+    /// Activate the next tab (wraps around).
+    fn on_next_tab(&mut self, _: &NextTab, _window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.tabs.len();
+        if len == 0 {
+            return;
+        }
+        let next = self.active.map_or(0, |i| (i + 1) % len);
+        self.activate(next, cx);
+    }
+
+    /// Activate the previous tab (wraps around).
+    fn on_prev_tab(&mut self, _: &PrevTab, _window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.tabs.len();
+        if len == 0 {
+            return;
+        }
+        let prev = self
+            .active
+            .map_or(0, |i| if i == 0 { len - 1 } else { i - 1 });
+        self.activate(prev, cx);
+    }
+
+    /// Close the active tab.
+    fn on_close_active_tab(
+        &mut self,
+        _: &CloseActiveTab,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(i) = self.active {
+            self.close(i, cx);
+        }
+    }
+}
+
+impl Focusable for Pane {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Pane {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus)
+            .key_context("Pane")
+            .on_action(cx.listener(Self::on_next_tab))
+            .on_action(cx.listener(Self::on_prev_tab))
+            .on_action(cx.listener(Self::on_close_active_tab))
+            .child(tab_bar::render_tab_strip(self, cx))
+            .child(if let Some(i) = self.active {
+                div()
+                    .flex_1()
+                    .child(self.tabs[i].editor.clone())
+                    .into_any_element()
+            } else {
+                div().flex_1().into_any_element()
+            })
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use lini_fs::{FileSystemProvider as _, InMemoryFs};
+    use std::sync::Arc;
+
+    // ── Helpers ───────────────────────────────────────────────────────────────
+
+    fn seed_fs() -> Arc<InMemoryFs> {
+        let fs = Arc::new(InMemoryFs::new());
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.write(Path::new("/r/a.rs"), b"fn a() {}").unwrap();
+        fs.write(Path::new("/r/b.rs"), b"fn b() {}").unwrap();
+        fs.write(Path::new("/r/c.rs"), b"fn c() {}").unwrap();
+        fs
+    }
+
+    fn make_store_cx(fs: Arc<InMemoryFs>, cx: &mut gpui::TestAppContext) -> Entity<BufferStore> {
+        let provider: Arc<dyn lini_fs::FileSystemProvider> = fs;
+        cx.new(|_| BufferStore::new(provider))
+    }
+
+    // ── Tests ─────────────────────────────────────────────────────────────────
+
+    /// Opening a file adds one tab; opening the same path again does NOT add a
+    /// duplicate.  Opening a different path adds a second tab.
+    #[gpui::test]
+    fn open_adds_tab_no_dup(cx: &mut gpui::TestAppContext) {
+        let fs = seed_fs();
+        let store = make_store_cx(fs, cx);
+
+        let (pane, vcx) = cx.add_window_view(|window, cx| {
+            let mut p = Pane::new(store.clone(), cx);
+            p.open(Path::new("/r/a.rs"), window, cx).unwrap();
+            p.open(Path::new("/r/a.rs"), window, cx).unwrap(); // dup — must not add
+            p
+        });
+
+        assert_eq!(pane.read_with(vcx, |p, _| p.tab_count()), 1);
+        assert_eq!(pane.read_with(vcx, |p, _| p.active_index()), Some(0));
+
+        // Open a second unique file.
+        let (pane2, vcx2) = cx.add_window_view(|window, cx| {
+            let mut p = Pane::new(store.clone(), cx);
+            p.open(Path::new("/r/a.rs"), window, cx).unwrap();
+            p.open(Path::new("/r/b.rs"), window, cx).unwrap();
+            p
+        });
+
+        assert_eq!(pane2.read_with(vcx2, |p, _| p.tab_count()), 2);
+        assert_eq!(pane2.read_with(vcx2, |p, _| p.active_index()), Some(1));
+    }
+
+    /// Opening the same file via two different path spellings (one with `..`) must
+    /// produce a single tab because `BufferStore` canonicalizes the path.
+    #[gpui::test]
+    fn dedup_across_spellings(cx: &mut gpui::TestAppContext) {
+        let fs = seed_fs();
+        let store = make_store_cx(fs, cx);
+
+        let (pane, vcx) = cx.add_window_view(|window, cx| {
+            let mut p = Pane::new(store.clone(), cx);
+            p.open(Path::new("/r/a.rs"), window, cx).unwrap();
+            p.open(Path::new("/r/../r/a.rs"), window, cx).unwrap(); // same canonical path
+            p
+        });
+
+        assert_eq!(
+            pane.read_with(vcx, |p, _| p.tab_count()),
+            1,
+            "two spellings of the same file must produce ONE tab"
+        );
+    }
+
+    /// Closing a tab activates the nearest remaining tab; closing the last
+    /// remaining tab leaves `active == None`.
+    #[gpui::test]
+    fn close_activates_nearest(cx: &mut gpui::TestAppContext) {
+        let fs = seed_fs();
+        let store = make_store_cx(fs, cx);
+
+        // Open a, b, c — active is index 2 (c).
+        let (pane, vcx) = cx.add_window_view(|window, cx| {
+            let mut p = Pane::new(store.clone(), cx);
+            p.open(Path::new("/r/a.rs"), window, cx).unwrap();
+            p.open(Path::new("/r/b.rs"), window, cx).unwrap();
+            p.open(Path::new("/r/c.rs"), window, cx).unwrap();
+            p
+        });
+
+        assert_eq!(pane.read_with(vcx, |p, _| p.active_index()), Some(2));
+
+        // Close the last tab (c) → active should become Some(1) (b).
+        pane.update(vcx, |p, cx| p.close(2, cx));
+        assert_eq!(pane.read_with(vcx, |p, _| p.active_index()), Some(1));
+        assert_eq!(pane.read_with(vcx, |p, _| p.tab_count()), 2);
+
+        // Close the first tab (a, index 0) → active should become Some(0) (b is now at 0).
+        pane.update(vcx, |p, cx| p.close(0, cx));
+        assert_eq!(pane.read_with(vcx, |p, _| p.tab_count()), 1);
+        assert_eq!(pane.read_with(vcx, |p, _| p.active_index()), Some(0));
+        // The remaining tab should be b.rs.
+        assert_eq!(
+            pane.read_with(vcx, |p, _| p.tab_path(0).map(|p| p.to_path_buf())),
+            Some(std::path::PathBuf::from("/r/b.rs"))
+        );
+    }
+
+    /// Closing a *background* tab keeps the user on the tab they were viewing
+    /// (the active index follows the file, not the closed slot).
+    #[gpui::test]
+    fn close_background_tab_preserves_active(cx: &mut gpui::TestAppContext) {
+        let fs = seed_fs();
+        let store = make_store_cx(fs, cx);
+
+        // Open a, b, c — active is index 2 (c).
+        let (pane, vcx) = cx.add_window_view(|window, cx| {
+            let mut p = Pane::new(store.clone(), cx);
+            p.open(Path::new("/r/a.rs"), window, cx).unwrap();
+            p.open(Path::new("/r/b.rs"), window, cx).unwrap();
+            p.open(Path::new("/r/c.rs"), window, cx).unwrap();
+            p
+        });
+        assert_eq!(pane.read_with(vcx, |p, _| p.active_index()), Some(2));
+
+        // Close a background tab (a, index 0) — the viewed file (c) must stay active,
+        // now at index 1 after the shift.
+        pane.update(vcx, |p, cx| p.close(0, cx));
+        assert_eq!(pane.read_with(vcx, |p, _| p.active_index()), Some(1));
+        assert_eq!(
+            pane.read_with(vcx, |p, _| p.tab_path(1).map(|p| p.to_path_buf())),
+            Some(std::path::PathBuf::from("/r/c.rs")),
+            "the file under the cursor before the close must remain active"
+        );
+    }
+
+    /// `activate` switches to the requested tab.
+    #[gpui::test]
+    fn activate_switches_tab(cx: &mut gpui::TestAppContext) {
+        let fs = seed_fs();
+        let store = make_store_cx(fs, cx);
+
+        let (pane, vcx) = cx.add_window_view(|window, cx| {
+            let mut p = Pane::new(store.clone(), cx);
+            p.open(Path::new("/r/a.rs"), window, cx).unwrap();
+            p.open(Path::new("/r/b.rs"), window, cx).unwrap();
+            p
+        });
+
+        // Active is 1 (b) after open.
+        assert_eq!(pane.read_with(vcx, |p, _| p.active_index()), Some(1));
+
+        pane.update(vcx, |p, cx| p.activate(0, cx));
+        assert_eq!(pane.read_with(vcx, |p, _| p.active_index()), Some(0));
+    }
+
+    /// `tab_is_dirty` reflects the document's dirty flag: false on open, true after
+    /// applying an edit.
+    #[gpui::test]
+    fn dirty_dot_reflects_is_dirty(cx: &mut gpui::TestAppContext) {
+        use lini_text::{Origin, Transaction};
+
+        let fs = seed_fs();
+        let store = make_store_cx(fs, cx);
+
+        let (pane, vcx) = cx.add_window_view(|window, cx| {
+            let mut p = Pane::new(store.clone(), cx);
+            p.open(Path::new("/r/a.rs"), window, cx).unwrap();
+            p
+        });
+
+        // Freshly opened — must NOT be dirty.
+        assert!(
+            !pane.read_with(vcx, |p, cx| p.tab_is_dirty(0, cx)),
+            "freshly opened tab must not be dirty"
+        );
+
+        // Retrieve the doc entity and apply an edit.
+        let doc = pane.read_with(vcx, |p, _| p.tab_doc(0).unwrap());
+        doc.update(vcx, |d, _| {
+            let len = d.snapshot().len_bytes();
+            let tx = Transaction::edit(len, len..len, "x", Origin::Type).unwrap();
+            d.apply(tx).unwrap();
+        });
+
+        assert!(
+            pane.read_with(vcx, |p, cx| p.tab_is_dirty(0, cx)),
+            "tab must be dirty after editing the document"
+        );
+    }
+}

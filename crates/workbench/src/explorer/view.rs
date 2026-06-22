@@ -1,0 +1,1091 @@
+//! `ExplorerView` — the GPUI `Render` view for the file-explorer tree (Task 12, Phase 4).
+//!
+//! This view owns the [`lini_fs::Workspace`], drives keyboard navigation via action handlers,
+//! maintains an optional `filter` for live substring search, and emits [`ExplorerEvent::OpenPath`]
+//! when the user confirms a file selection. The rendered element ([`ExplorerElement`]) is
+//! constructed from the pre-flattened, optionally filtered `rows_cache` — `flatten()` is NEVER
+//! called inside `render`.
+//!
+//! ## Key design decisions
+//!
+//! - **Cache discipline**: `flatten()` is called only in `rebuild_rows`, which is called only when
+//!   the tree structure or the filter changes. `render` clones the `Rc<Vec<VisibleRow>>` cheaply.
+//! - **Handler split**: GPUI action handlers require `&mut Window` but rarely (never, in this view)
+//!   need it. Each handler `on_x` delegates to a private `do_x(&mut self, cx)` that holds the real
+//!   logic. Tests call `do_x` directly through `view.update(vcx, ...)`, avoiding fragile focus
+//!   routing in headless contexts.
+//! - **Filter**: when non-empty, case-insensitive substring match on the bare `name` field.
+//!   `selected` is clamped to the first visible row after every filter change.
+//! - **No `unwrap`/`expect` outside tests**: `FsError` results from `expand`/`toggle` are logged
+//!   via `eprintln!`.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::{
+    actions, div, prelude::*, App, Context, FocusHandle, Focusable, IntoElement, KeyBinding,
+    Render, Window,
+};
+use lini_fs::{FileKind, FsError, NodeId, VisibleRow, WatchEvent, Workspace};
+
+use crate::explorer::mutations::{validate_name, NameError};
+use crate::explorer::ExplorerElement;
+
+// ── Actions ────────────────────────────────────────────────────────────────────
+
+actions!(
+    explorer,
+    [
+        SelectUp,
+        SelectDown,
+        ExpandRow,
+        CollapseRow,
+        OpenSelected,
+        Delete
+    ]
+);
+
+/// Build the hardcoded Phase-4 keymap for the explorer panel.
+///
+/// Bindings are scoped to the `"Explorer"` key context so they do not interfere
+/// with editor or global bindings.
+pub fn explorer_keymap() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("up", SelectUp, Some("Explorer")),
+        KeyBinding::new("down", SelectDown, Some("Explorer")),
+        KeyBinding::new("left", CollapseRow, Some("Explorer")),
+        KeyBinding::new("right", ExpandRow, Some("Explorer")),
+        KeyBinding::new("enter", OpenSelected, Some("Explorer")),
+        KeyBinding::new("delete", Delete, Some("Explorer")),
+        KeyBinding::new("backspace", Delete, Some("Explorer")),
+    ]
+}
+
+// ── ExplorerOpError ───────────────────────────────────────────────────────────
+
+/// An error arising from an explorer mutation (create, rename, delete, reveal).
+///
+/// Wraps both name-validation errors and filesystem errors so callers receive a
+/// single `Result` type from the view-layer mutation methods.
+#[derive(Debug, thiserror::Error)]
+pub enum ExplorerOpError {
+    /// The proposed name failed validation (empty, contains separator, etc.).
+    #[error("invalid name: {0}")]
+    InvalidName(#[from] NameError),
+    /// The underlying filesystem operation failed.
+    #[error("filesystem error: {0}")]
+    Fs(#[from] FsError),
+}
+
+// ── ExplorerEvent ─────────────────────────────────────────────────────────────
+
+/// Events emitted by [`ExplorerView`].
+#[derive(Clone, Debug)]
+pub enum ExplorerEvent {
+    /// The user confirmed a file selection; the workbench should open this path.
+    OpenPath(std::path::PathBuf),
+}
+
+// ── ExplorerView ──────────────────────────────────────────────────────────────
+
+/// The GPUI view that owns the [`Workspace`], drives keyboard navigation, and renders
+/// the file tree via [`ExplorerElement`].
+///
+/// Ephemeral view state lives here: selection, scroll offset, filter text, and the
+/// pre-computed visible-row cache. Durable state (expanded dirs, node arena) lives in
+/// the [`Workspace`] value, conforming to the State/View seam (spec §1).
+pub struct ExplorerView {
+    /// The file tree; owns the arena, expanded set, and filesystem provider.
+    workspace: Workspace,
+    /// The currently selected node, if any.
+    selected: Option<NodeId>,
+    /// Live substring filter (case-insensitive match on `name`). Empty = no filter.
+    filter: String,
+    /// Vertical scroll offset in fractional rows.
+    scroll_top_rows: f32,
+    /// Rows currently visible in the viewport; written by `ExplorerElement::prepaint`.
+    /// Initialized to 1.0 so page-motion has a safe fallback before the first frame.
+    viewport_rows: Rc<Cell<f32>>,
+    /// Pre-computed (and optionally filtered) flat row list. Shared with `ExplorerElement`
+    /// via cheap `Rc` clone; never rebuilt inside `render`.
+    rows_cache: Rc<Vec<VisibleRow>>,
+    /// Keyboard focus handle (minted once in `new`; tracked in `render`).
+    focus: FocusHandle,
+}
+
+impl gpui::EventEmitter<ExplorerEvent> for ExplorerView {}
+
+impl ExplorerView {
+    /// Construct a new `ExplorerView` over `workspace`.
+    ///
+    /// The root directory is expanded immediately so the tree is non-empty on first
+    /// render. `selected` is set to the first visible row (if any). `cx.focus_handle()`
+    /// mints the keyboard focus handle.
+    pub fn new(mut workspace: Workspace, cx: &mut Context<Self>) -> Self {
+        // Expand the root so the tree has content on first render.
+        if let Err(e) = workspace.expand(workspace.root_id()) {
+            eprintln!("explorer: failed to expand root on open: {e}");
+        }
+
+        let rows = workspace.flatten();
+        let first_id = rows.first().map(|r| r.id);
+
+        let mut this = Self {
+            workspace,
+            selected: first_id,
+            filter: String::new(),
+            scroll_top_rows: 0.0,
+            viewport_rows: Rc::new(Cell::new(1.0)),
+            rows_cache: Rc::new(rows),
+            focus: cx.focus_handle(),
+        };
+        // Apply no-filter initial cache (already built above, but go through rebuild to
+        // ensure filter logic is consistent from the start).
+        this.rebuild_rows();
+        this
+    }
+
+    // ── Cache ─────────────────────────────────────────────────────────────────
+
+    /// Rebuild `rows_cache` from the current workspace state and active filter.
+    ///
+    /// When `filter` is non-empty, keeps only rows whose `name` contains the filter
+    /// string (case-insensitive). After rebuild, if the previously selected node is no
+    /// longer present in the cache, `selected` is reset to the first row.
+    fn rebuild_rows(&mut self) {
+        let all_rows = self.workspace.flatten();
+
+        let filtered: Vec<VisibleRow> = if self.filter.is_empty() {
+            all_rows
+        } else {
+            let needle = self.filter.to_lowercase();
+            all_rows
+                .into_iter()
+                .filter(|r| r.name.to_lowercase().contains(&needle))
+                .collect()
+        };
+
+        // Clamp selection to first row if no longer visible.
+        let sel_present = self
+            .selected
+            .map(|sel| filtered.iter().any(|r| r.id == sel))
+            .unwrap_or(false);
+        if !sel_present {
+            self.selected = filtered.first().map(|r| r.id);
+        }
+
+        self.rows_cache = Rc::new(filtered);
+    }
+
+    // ── Filter ────────────────────────────────────────────────────────────────
+
+    /// Set the live substring filter and rebuild the row cache.
+    ///
+    /// An empty string clears the filter, restoring the full tree.
+    pub fn set_filter(&mut self, filter: impl Into<String>, cx: &mut Context<Self>) {
+        self.filter = filter.into();
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    // ── Test accessors ────────────────────────────────────────────────────────
+
+    /// The currently selected [`NodeId`], or `None` when nothing is selected.
+    pub fn selected(&self) -> Option<NodeId> {
+        self.selected
+    }
+
+    /// The current visible row cache (after filtering).
+    pub fn rows(&self) -> &[VisibleRow] {
+        &self.rows_cache
+    }
+
+    /// Read access to the underlying [`Workspace`].
+    pub fn workspace(&self) -> &Workspace {
+        &self.workspace
+    }
+
+    // ── Containing-directory resolution ───────────────────────────────────────
+
+    /// Resolve the "containing directory" to use as the parent for a new entry.
+    ///
+    /// Resolution rules (in priority order):
+    /// 1. Selected node is a [`FileKind::Dir`] AND is currently expanded → use it.
+    /// 2. Selected node is a file or unexpanded dir → use its parent node.
+    /// 3. Nothing is selected → use the workspace root.
+    fn parent_for_new_entry(&self) -> NodeId {
+        match self.selected {
+            None => self.workspace.root_id(),
+            Some(sel) => {
+                let node = match self.workspace.get(sel) {
+                    Some(n) => n,
+                    None => return self.workspace.root_id(),
+                };
+                if node.kind == FileKind::Dir && self.workspace.expanded.contains(&sel) {
+                    sel
+                } else {
+                    node.parent.unwrap_or_else(|| self.workspace.root_id())
+                }
+            }
+        }
+    }
+
+    // ── Filesystem mutation methods ────────────────────────────────────────────
+
+    /// Create a file as a child of the selected node's containing directory.
+    ///
+    /// Validates `name`, calls [`Workspace::create_file`], selects the new node
+    /// when the parent is already expanded (so the row is immediately visible),
+    /// rebuilds the row cache, and calls `cx.notify()`.
+    pub fn create_file(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ExplorerOpError> {
+        validate_name(name)?;
+        let parent = self.parent_for_new_entry();
+        let new_id = self.workspace.create_file(parent, name)?;
+        if let Some(id) = new_id {
+            self.selected = Some(id);
+        }
+        self.rebuild_rows();
+        cx.notify();
+        Ok(())
+    }
+
+    /// Create a directory as a child of the selected node's containing directory.
+    ///
+    /// Validates `name`, calls [`Workspace::create_dir`], selects the new node
+    /// when the parent is already expanded, rebuilds the row cache, and calls
+    /// `cx.notify()`.
+    pub fn create_folder(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ExplorerOpError> {
+        validate_name(name)?;
+        let parent = self.parent_for_new_entry();
+        let new_id = self.workspace.create_dir(parent, name)?;
+        if let Some(id) = new_id {
+            self.selected = Some(id);
+        }
+        self.rebuild_rows();
+        cx.notify();
+        Ok(())
+    }
+
+    /// Rename the currently selected node to `new_name`.
+    ///
+    /// Validates `new_name`, calls [`Workspace::rename`], rebuilds the row
+    /// cache, and calls `cx.notify()`.
+    pub fn rename_selected(
+        &mut self,
+        new_name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ExplorerOpError> {
+        validate_name(new_name)?;
+        let sel = self
+            .selected
+            .ok_or_else(|| FsError::NotFound(std::path::PathBuf::new()))?;
+        self.workspace.rename(sel, new_name)?;
+        self.rebuild_rows();
+        cx.notify();
+        Ok(())
+    }
+
+    /// Move the currently selected node to the OS trash (recoverable on macOS;
+    /// no confirm dialog in v1 because [`lini_fs::LocalFs::remove`] moves the
+    /// entry to the OS trash, making it recoverable from the user's Trash folder).
+    ///
+    /// Calls [`Workspace::remove`], rebuilds the row cache, and calls
+    /// `cx.notify()`.
+    pub fn delete_selected(&mut self, cx: &mut Context<Self>) -> Result<(), ExplorerOpError> {
+        let sel = self
+            .selected
+            .ok_or_else(|| FsError::NotFound(std::path::PathBuf::new()))?;
+        self.workspace.remove(sel)?;
+        self.rebuild_rows();
+        cx.notify();
+        Ok(())
+    }
+
+    /// Apply a batch of [`WatchEvent`]s from the OS watcher, rebuild the row
+    /// cache, and call `cx.notify()`.
+    ///
+    /// This is the **seam** the live watcher-event pump (Task 16) will drive:
+    /// the pump receives debounced events from the background `WatchStream`
+    /// thread, crosses to the UI thread, and calls this method. It is also used
+    /// in tests to inject synthetic events (external changes, echo verification).
+    ///
+    /// Explorer-initiated mutations (create/rename/delete) already route through
+    /// [`Workspace::apply_events`] internally. The OS-watcher echo for those
+    /// same paths is deduped by `apply_events` idempotency — no separate
+    /// echo-suppression mechanism is needed or used.
+    pub fn apply_watch_events(&mut self, events: &[WatchEvent], cx: &mut Context<Self>) {
+        self.workspace.apply_events(events);
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// Expand every ancestor of `path` and select its node, making an
+    /// off-screen or collapsed entry visible.
+    ///
+    /// Walks from root down through `path`'s ancestors, expanding each
+    /// directory along the way so `node_at_path` can resolve the full path.
+    /// After expansion, selects the node at `path` (if present in the tree),
+    /// rebuilds the row cache, and calls `cx.notify()`.
+    pub fn reveal(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let root_path = match self.workspace.get(self.workspace.root_id()) {
+            Some(n) => n.path.clone(),
+            None => return,
+        };
+
+        // Collect ancestors from root down to (but not including) `path` itself.
+        // We do this by walking upward and reversing.
+        let mut ancestors: Vec<std::path::PathBuf> = Vec::new();
+        let mut current = path;
+        loop {
+            ancestors.push(current.to_path_buf());
+            match current.parent() {
+                Some(p) if p == root_path || p == std::path::Path::new("") => {
+                    ancestors.push(p.to_path_buf());
+                    break;
+                }
+                Some(p) => {
+                    current = p;
+                }
+                None => break,
+            }
+        }
+        ancestors.reverse();
+
+        // Expand each ancestor directory (everything except the leaf itself).
+        for ancestor in ancestors.iter().take(ancestors.len().saturating_sub(1)) {
+            if let Some(id) = self.workspace.node_at_path(ancestor) {
+                if let Err(e) = self.workspace.expand(id) {
+                    eprintln!("explorer: reveal expand failed for {ancestor:?}: {e}");
+                }
+            }
+        }
+
+        // Select the target node.
+        self.selected = self.workspace.node_at_path(path);
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    // ── Navigation helpers (Window-free inner logic) ──────────────────────────
+
+    /// Move selection to the next row in `rows_cache`. Wraps to first if nothing selected.
+    /// Does NOT rebuild the cache.
+    fn do_select_down(&mut self, cx: &mut Context<Self>) {
+        let rows = &*self.rows_cache;
+        if rows.is_empty() {
+            return;
+        }
+        let next = match self.selected {
+            None => rows.first().map(|r| r.id),
+            Some(sel) => {
+                let pos = rows.iter().position(|r| r.id == sel);
+                match pos {
+                    Some(i) => rows.get(i + 1).map(|r| r.id),
+                    None => rows.first().map(|r| r.id),
+                }
+            }
+        };
+        if next.is_some() {
+            self.selected = next;
+            cx.notify();
+        }
+    }
+
+    /// Move selection to the previous row in `rows_cache`. Wraps to first if nothing selected.
+    /// Does NOT rebuild the cache.
+    fn do_select_up(&mut self, cx: &mut Context<Self>) {
+        let rows = &*self.rows_cache;
+        if rows.is_empty() {
+            return;
+        }
+        let prev = match self.selected {
+            None => rows.first().map(|r| r.id),
+            Some(sel) => {
+                let pos = rows.iter().position(|r| r.id == sel);
+                match pos {
+                    Some(i) => rows.get(i.saturating_sub(1)).map(|r| r.id),
+                    None => rows.first().map(|r| r.id),
+                }
+            }
+        };
+        if prev.is_some() {
+            self.selected = prev;
+            cx.notify();
+        }
+    }
+
+    /// Right-arrow: no-op when filter is active (tree mutations require the full tree).
+    ///
+    /// Otherwise:
+    /// - collapsed dir → expand → rebuild
+    /// - already-expanded dir → move to first child
+    /// - file → no-op
+    fn do_expand_row(&mut self, cx: &mut Context<Self>) {
+        // Block tree mutations while filter is active.
+        if !self.filter.is_empty() {
+            return;
+        }
+        let sel = match self.selected {
+            Some(s) => s,
+            None => return,
+        };
+        match self.workspace.expand_target(sel) {
+            Some(t) if t == sel => {
+                // Collapsed dir: expand it.
+                if let Err(e) = self.workspace.expand(sel) {
+                    eprintln!("explorer: expand failed: {e}");
+                    return;
+                }
+                self.rebuild_rows();
+                cx.notify();
+            }
+            Some(child) => {
+                // Already expanded: move to first child.
+                self.selected = Some(child);
+                cx.notify();
+            }
+            None => {
+                // File or empty dir: no-op.
+            }
+        }
+    }
+
+    /// Left-arrow: no-op when filter is active.
+    ///
+    /// Otherwise:
+    /// - expanded dir → collapse → rebuild
+    /// - collapsed dir or file → move to parent (if visible)
+    fn do_collapse_row(&mut self, cx: &mut Context<Self>) {
+        if !self.filter.is_empty() {
+            return;
+        }
+        let sel = match self.selected {
+            Some(s) => s,
+            None => return,
+        };
+        match self.workspace.collapse_target(sel) {
+            Some(t) if t == sel => {
+                // Expanded dir: collapse it.
+                self.workspace.collapse(sel);
+                self.rebuild_rows();
+                cx.notify();
+            }
+            Some(parent) => {
+                // Move to parent. Only update if parent is visible in the cache.
+                let parent_visible = self.rows_cache.iter().any(|r| r.id == parent);
+                if parent_visible {
+                    self.selected = Some(parent);
+                    cx.notify();
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Enter: for a dir, toggle expanded/collapsed + rebuild; for a file, emit `OpenPath`.
+    fn do_open_selected(&mut self, cx: &mut Context<Self>) {
+        let sel = match self.selected {
+            Some(s) => s,
+            None => return,
+        };
+        // Clone the data we need before mutably borrowing workspace.
+        let (kind, path) = match self.workspace.get(sel) {
+            Some(node) => (node.kind, node.path.clone()),
+            None => return,
+        };
+
+        match kind {
+            FileKind::Dir => {
+                if let Err(e) = self.workspace.toggle(sel) {
+                    eprintln!("explorer: toggle failed: {e}");
+                    return;
+                }
+                self.rebuild_rows();
+                cx.notify();
+            }
+            FileKind::File => {
+                cx.emit(ExplorerEvent::OpenPath(path));
+            }
+        }
+    }
+
+    // ── GPUI action handlers (delegate to Window-free helpers) ─────────────────
+
+    /// Action handler for [`SelectUp`].
+    fn on_select_up(&mut self, _: &SelectUp, _window: &mut Window, cx: &mut Context<Self>) {
+        self.do_select_up(cx);
+    }
+
+    /// Action handler for [`SelectDown`].
+    fn on_select_down(&mut self, _: &SelectDown, _window: &mut Window, cx: &mut Context<Self>) {
+        self.do_select_down(cx);
+    }
+
+    /// Action handler for [`ExpandRow`] (right arrow).
+    fn on_expand_row(&mut self, _: &ExpandRow, _window: &mut Window, cx: &mut Context<Self>) {
+        self.do_expand_row(cx);
+    }
+
+    /// Action handler for [`CollapseRow`] (left arrow).
+    fn on_collapse_row(&mut self, _: &CollapseRow, _window: &mut Window, cx: &mut Context<Self>) {
+        self.do_collapse_row(cx);
+    }
+
+    /// Action handler for [`OpenSelected`] (enter).
+    fn on_open_selected(&mut self, _: &OpenSelected, _window: &mut Window, cx: &mut Context<Self>) {
+        self.do_open_selected(cx);
+    }
+
+    /// Action handler for [`Delete`] (delete / backspace key).
+    ///
+    /// Delegates to [`delete_selected`]; logs any error via `eprintln!`.
+    ///
+    /// [`delete_selected`]: ExplorerView::delete_selected
+    fn on_delete(&mut self, _: &Delete, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = self.delete_selected(cx) {
+            eprintln!("explorer: delete_selected failed: {e}");
+        }
+    }
+}
+
+impl Focusable for ExplorerView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for ExplorerView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .key_context("Explorer")
+            .on_action(cx.listener(Self::on_select_up))
+            .on_action(cx.listener(Self::on_select_down))
+            .on_action(cx.listener(Self::on_expand_row))
+            .on_action(cx.listener(Self::on_collapse_row))
+            .on_action(cx.listener(Self::on_open_selected))
+            .on_action(cx.listener(Self::on_delete))
+            .child(ExplorerElement::new(
+                self.rows_cache.clone(),
+                self.scroll_top_rows,
+                self.selected,
+                self.viewport_rows.clone(),
+            ))
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use lini_fs::{FileSystemProvider as _, InMemoryFs, NoIgnore};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    // ── Tree helper ───────────────────────────────────────────────────────────
+    //
+    // We call the Window-free `do_x` helpers directly rather than dispatching
+    // keystrokes via `simulate_keystrokes`. Headless GPUI tests can create windows
+    // but focus-routing in TestAppContext is fragile without a real compositor event
+    // loop: `simulate_keystrokes` dispatches through the window's focus chain, which
+    // requires the view to hold active focus, something tricky to guarantee in a
+    // purely headless context. Calling `do_x` directly is equivalent — the handlers
+    // only delegate to `do_x` — and produces deterministic results without flakiness.
+
+    /// Seed:
+    /// ```text
+    /// /root/
+    ///   a.rs      (file)
+    ///   b.rs      (file)
+    ///   c.rs      (file)
+    ///   sub/      (dir)
+    ///     d.rs    (file)
+    /// ```
+    fn make_workspace() -> Workspace {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/root")).unwrap();
+        fs.write(Path::new("/root/a.rs"), b"").unwrap();
+        fs.write(Path::new("/root/b.rs"), b"").unwrap();
+        fs.write(Path::new("/root/c.rs"), b"").unwrap();
+        fs.create_dir(Path::new("/root/sub")).unwrap();
+        fs.write(Path::new("/root/sub/d.rs"), b"").unwrap();
+        Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore))
+    }
+
+    // ── Tests ─────────────────────────────────────────────────────────────────
+
+    /// Navigating down advances `selected()` by one row; navigating up returns it.
+    #[gpui::test]
+    fn nav_moves_selection(cx: &mut gpui::TestAppContext) {
+        let ws = make_workspace();
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        // After construction: rows are a.rs, b.rs, c.rs, sub (dirs-first then alpha).
+        // selected should be the first row.
+        let (first_id, second_id) = view.read_with(cx, |v, _| {
+            let rows = v.rows();
+            assert!(!rows.is_empty(), "rows must be non-empty");
+            (rows[0].id, rows[1].id)
+        });
+
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected()),
+            Some(first_id),
+            "initial selection is first row"
+        );
+
+        // Down: first → second.
+        view.update(cx, |v, cx| v.do_select_down(cx));
+        assert_eq!(view.read_with(cx, |v, _| v.selected()), Some(second_id));
+
+        // Up: second → first.
+        view.update(cx, |v, cx| v.do_select_up(cx));
+        assert_eq!(view.read_with(cx, |v, _| v.selected()), Some(first_id));
+    }
+
+    /// Selecting the `sub` dir and pressing ExpandRow populates its children in `rows()`;
+    /// then CollapseRow hides them again.
+    #[gpui::test]
+    fn expand_collapse_toggles_tree(cx: &mut gpui::TestAppContext) {
+        let ws = make_workspace();
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        // Find the `sub` dir's NodeId and select it.
+        let sub_id = view.read_with(cx, |v, _| {
+            v.rows()
+                .iter()
+                .find(|r| r.name == "sub")
+                .map(|r| r.id)
+                .expect("sub dir must be in rows")
+        });
+
+        view.update(cx, |v, _cx| v.selected = Some(sub_id));
+
+        let rows_before = view.read_with(cx, |v, _| v.rows().len());
+
+        // Expand: sub's children should appear.
+        view.update(cx, |v, cx| v.do_expand_row(cx));
+
+        let rows_after_expand = view.read_with(cx, |v, _| v.rows().len());
+        assert!(
+            rows_after_expand > rows_before,
+            "expand must add rows: {rows_before} → {rows_after_expand}"
+        );
+
+        // The workspace expanded set must contain sub.
+        let sub_expanded = view.read_with(cx, |v, _| v.workspace().expanded.contains(&sub_id));
+        assert!(sub_expanded, "sub must be in expanded set after ExpandRow");
+
+        // Collapse: children disappear.
+        view.update(cx, |v, _cx| v.selected = Some(sub_id));
+        view.update(cx, |v, cx| v.do_collapse_row(cx));
+
+        let rows_after_collapse = view.read_with(cx, |v, _| v.rows().len());
+        assert_eq!(
+            rows_after_collapse, rows_before,
+            "collapse must restore original row count"
+        );
+    }
+
+    /// `set_filter("a")` narrows to rows whose names contain "a"; clearing restores the full set.
+    #[gpui::test]
+    fn filter_narrows_rows(cx: &mut gpui::TestAppContext) {
+        let ws = make_workspace();
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        let full_count = view.read_with(cx, |v, _| v.rows().len());
+        assert!(full_count > 0, "full tree must have rows");
+
+        view.update(cx, |v, cx| v.set_filter("a", cx));
+
+        let filtered_count = view.read_with(cx, |v, _| v.rows().len());
+        assert!(
+            filtered_count < full_count,
+            "filter 'a' must narrow rows: {full_count} → {filtered_count}"
+        );
+
+        // Every visible row must contain "a" (case-insensitive).
+        view.read_with(cx, |v, _| {
+            for row in v.rows() {
+                assert!(
+                    row.name.to_lowercase().contains('a'),
+                    "row {:?} does not match filter 'a'",
+                    row.name
+                );
+            }
+        });
+
+        // Clear filter: full count restored.
+        view.update(cx, |v, cx| v.set_filter("", cx));
+        let restored_count = view.read_with(cx, |v, _| v.rows().len());
+        assert_eq!(
+            restored_count, full_count,
+            "clearing filter must restore full row count"
+        );
+    }
+
+    /// Selecting a file row and dispatching `OpenSelected` emits exactly one `OpenPath` event
+    /// with the file's absolute path.
+    #[gpui::test]
+    fn enter_on_file_emits_open_path(cx: &mut gpui::TestAppContext) {
+        let ws = make_workspace();
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        // Collect emitted events.
+        // `App::subscribe` (not `TestAppContext::subscribe`) provides a subscription from outside
+        // an entity context. The handler receives `(Entity<V>, &Event, &mut App)`.
+        let received: std::rc::Rc<std::cell::RefCell<Vec<ExplorerEvent>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let received_clone = received.clone();
+        cx.update(|app| {
+            app.subscribe(&view, move |_entity, ev: &ExplorerEvent, _app| {
+                received_clone.borrow_mut().push(ev.clone());
+            })
+            .detach();
+        });
+
+        // Select the first file row (a.rs at index 0 in dirs-first, then alpha sort).
+        let (file_id, file_path) = view.read_with(cx, |v, _| {
+            let file_row = v
+                .rows()
+                .iter()
+                .find(|r| r.kind == FileKind::File)
+                .expect("must have at least one file row");
+            let path = v
+                .workspace()
+                .get(file_row.id)
+                .expect("node must exist")
+                .path
+                .clone();
+            (file_row.id, path)
+        });
+
+        view.update(cx, |v, _cx| v.selected = Some(file_id));
+
+        // Open the selected file.
+        view.update(cx, |v, cx| v.do_open_selected(cx));
+
+        cx.run_until_parked();
+
+        let events = received.borrow();
+        assert_eq!(events.len(), 1, "exactly one OpenPath event expected");
+        match &events[0] {
+            ExplorerEvent::OpenPath(path) => {
+                assert_eq!(path, &file_path, "emitted path must match the file's path");
+            }
+        }
+    }
+
+    /// Selecting the collapsed `sub` dir and dispatching `OpenSelected` expands it (toggle);
+    /// a second dispatch collapses it. No `OpenPath` event is emitted.
+    #[gpui::test]
+    fn enter_on_dir_toggles(cx: &mut gpui::TestAppContext) {
+        let ws = make_workspace();
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        // Collect events to verify no OpenPath is emitted.
+        let received: std::rc::Rc<std::cell::RefCell<Vec<ExplorerEvent>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let received_clone = received.clone();
+        cx.update(|app| {
+            app.subscribe(&view, move |_entity, ev: &ExplorerEvent, _app| {
+                received_clone.borrow_mut().push(ev.clone());
+            })
+            .detach();
+        });
+
+        let sub_id = view.read_with(cx, |v, _| {
+            v.rows()
+                .iter()
+                .find(|r| r.name == "sub")
+                .map(|r| r.id)
+                .expect("sub dir must be in rows")
+        });
+
+        let rows_before = view.read_with(cx, |v, _| v.rows().len());
+
+        // First open: expand.
+        view.update(cx, |v, _cx| v.selected = Some(sub_id));
+        view.update(cx, |v, cx| v.do_open_selected(cx));
+
+        let rows_expanded = view.read_with(cx, |v, _| v.rows().len());
+        assert!(
+            rows_expanded > rows_before,
+            "first Enter on dir must expand it"
+        );
+
+        // Second open: collapse.
+        view.update(cx, |v, _cx| v.selected = Some(sub_id));
+        view.update(cx, |v, cx| v.do_open_selected(cx));
+
+        let rows_collapsed = view.read_with(cx, |v, _| v.rows().len());
+        assert_eq!(
+            rows_collapsed, rows_before,
+            "second Enter on dir must collapse it"
+        );
+
+        cx.run_until_parked();
+
+        // No OpenPath events.
+        assert!(
+            received.borrow().is_empty(),
+            "no OpenPath events should be emitted for dir toggle"
+        );
+    }
+
+    // ── Mutation + dedup tests ─────────────────────────────────────────────────
+
+    use lini_fs::{WatchEvent, WatchKind};
+
+    /// Workspace for mutation tests: root/src (dir) + root/a.rs + root/b.rs.
+    fn mutation_workspace() -> Workspace {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/root")).unwrap();
+        fs.create_dir(Path::new("/root/src")).unwrap();
+        fs.write(Path::new("/root/a.rs"), b"").unwrap();
+        fs.write(Path::new("/root/b.rs"), b"").unwrap();
+        Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore))
+    }
+
+    /// `create_file` on an expanded dir adds a row and selects the new node.
+    #[gpui::test]
+    fn create_file_adds_row_and_selects(cx: &mut gpui::TestAppContext) {
+        let ws = mutation_workspace();
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        // Select and expand the `src` dir.
+        let src_id = view.read_with(cx, |v, _| {
+            v.rows()
+                .iter()
+                .find(|r| r.name == "src")
+                .map(|r| r.id)
+                .unwrap()
+        });
+        view.update(cx, |v, _cx| v.selected = Some(src_id));
+        view.update(cx, |v, cx| v.do_expand_row(cx));
+
+        let rows_before = view.read_with(cx, |v, _| v.rows().len());
+
+        view.update(cx, |v, cx| v.create_file("lib.rs", cx).unwrap());
+
+        let rows_after = view.read_with(cx, |v, _| v.rows().len());
+        assert!(rows_after > rows_before, "create_file must add a row");
+
+        let found = view.read_with(cx, |v, _| v.rows().iter().any(|r| r.name == "lib.rs"));
+        assert!(found, "lib.rs must appear in rows");
+
+        let sel_name = view.read_with(cx, |v, _| {
+            v.selected()
+                .and_then(|id| v.workspace().get(id))
+                .map(|n| n.name.clone())
+        });
+        assert_eq!(
+            sel_name.as_deref(),
+            Some("lib.rs"),
+            "new node must be selected"
+        );
+    }
+
+    /// `create_file` with a file selected uses the file's parent as the target directory.
+    #[gpui::test]
+    fn create_file_uses_parent_when_file_selected(cx: &mut gpui::TestAppContext) {
+        let ws = mutation_workspace();
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        // Select a.rs (a file at root level).
+        let a_id = view.read_with(cx, |v, _| {
+            v.rows()
+                .iter()
+                .find(|r| r.name == "a.rs")
+                .map(|r| r.id)
+                .unwrap()
+        });
+        view.update(cx, |v, _cx| v.selected = Some(a_id));
+
+        view.update(cx, |v, cx| v.create_file("new.rs", cx).unwrap());
+
+        let found = view.read_with(cx, |v, _| v.rows().iter().any(|r| r.name == "new.rs"));
+        assert!(found, "new.rs must appear at root level (sibling of a.rs)");
+    }
+
+    /// `create_folder` on an expanded dir adds a directory row and selects it.
+    #[gpui::test]
+    fn create_folder_adds_row_and_selects(cx: &mut gpui::TestAppContext) {
+        let ws = mutation_workspace();
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        let rows_before = view.read_with(cx, |v, _| v.rows().len());
+
+        // Nothing selected → parent defaults to root.
+        view.update(cx, |v, _cx| v.selected = None);
+        view.update(cx, |v, cx| v.create_folder("tests", cx).unwrap());
+
+        let rows_after = view.read_with(cx, |v, _| v.rows().len());
+        assert!(rows_after > rows_before, "create_folder must add a row");
+
+        let found = view.read_with(cx, |v, _| {
+            v.rows()
+                .iter()
+                .any(|r| r.name == "tests" && r.kind == FileKind::Dir)
+        });
+        assert!(found, "tests dir must appear in rows");
+    }
+
+    /// `rename_selected` changes the selected node's name in the row cache.
+    #[gpui::test]
+    fn rename_selected_changes_name(cx: &mut gpui::TestAppContext) {
+        let ws = mutation_workspace();
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        let a_id = view.read_with(cx, |v, _| {
+            v.rows()
+                .iter()
+                .find(|r| r.name == "a.rs")
+                .map(|r| r.id)
+                .unwrap()
+        });
+        view.update(cx, |v, _cx| v.selected = Some(a_id));
+
+        view.update(cx, |v, cx| v.rename_selected("alpha.rs", cx).unwrap());
+
+        let found_old = view.read_with(cx, |v, _| v.rows().iter().any(|r| r.name == "a.rs"));
+        let found_new = view.read_with(cx, |v, _| v.rows().iter().any(|r| r.name == "alpha.rs"));
+        assert!(!found_old, "old name a.rs must be gone");
+        assert!(found_new, "new name alpha.rs must appear");
+    }
+
+    /// `delete_selected` removes the node from the row cache.
+    #[gpui::test]
+    fn delete_selected_removes_row(cx: &mut gpui::TestAppContext) {
+        let ws = mutation_workspace();
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        let a_id = view.read_with(cx, |v, _| {
+            v.rows()
+                .iter()
+                .find(|r| r.name == "a.rs")
+                .map(|r| r.id)
+                .unwrap()
+        });
+        view.update(cx, |v, _cx| v.selected = Some(a_id));
+
+        view.update(cx, |v, cx| v.delete_selected(cx).unwrap());
+
+        let still_there = view.read_with(cx, |v, _| v.rows().iter().any(|r| r.name == "a.rs"));
+        assert!(!still_there, "a.rs must be gone after delete");
+    }
+
+    /// After `create_file`, feeding the OS-watcher echo via `apply_watch_events`
+    /// leaves exactly one row — proving the dedup at the view layer.
+    #[gpui::test]
+    fn create_file_single_row_after_echo(cx: &mut gpui::TestAppContext) {
+        let ws = mutation_workspace();
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        view.update(cx, |v, cx| v.create_file("z.rs", cx).unwrap());
+
+        // Simulate the OS-watcher echo via the public seam.
+        view.update(cx, |v, cx| {
+            v.apply_watch_events(
+                &[WatchEvent {
+                    path: std::path::PathBuf::from("/root/z.rs"),
+                    kind: WatchKind::Created,
+                }],
+                cx,
+            );
+        });
+
+        let count = view.read_with(cx, |v, _| {
+            v.rows().iter().filter(|r| r.name == "z.rs").count()
+        });
+        assert_eq!(count, 1, "exactly one z.rs row after echo");
+    }
+
+    /// An external event (path not created by any op) merges into the tree.
+    #[gpui::test]
+    fn external_event_merges_into_view(cx: &mut gpui::TestAppContext) {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/root")).unwrap();
+        fs.write(Path::new("/root/a.rs"), b"").unwrap();
+        let fs_clone = fs.clone();
+        let ws = Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore));
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        // Seed the external file into the underlying provider so metadata() resolves.
+        fs_clone.write(Path::new("/root/external.rs"), b"").unwrap();
+
+        view.update(cx, |v, cx| {
+            v.apply_watch_events(
+                &[WatchEvent {
+                    path: std::path::PathBuf::from("/root/external.rs"),
+                    kind: WatchKind::Created,
+                }],
+                cx,
+            );
+        });
+
+        let found = view.read_with(cx, |v, _| v.rows().iter().any(|r| r.name == "external.rs"));
+        assert!(
+            found,
+            "external.rs must appear after external Created event"
+        );
+    }
+
+    /// `reveal` expands ancestors and selects the target node.
+    #[gpui::test]
+    fn reveal_expands_ancestors_and_selects(cx: &mut gpui::TestAppContext) {
+        let ws = mutation_workspace();
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        // Expand src and create a nested file.
+        let src_id = view.read_with(cx, |v, _| {
+            v.workspace().node_at_path(Path::new("/root/src")).unwrap()
+        });
+        view.update(cx, |v, _cx| v.selected = Some(src_id));
+        view.update(cx, |v, cx| v.do_expand_row(cx));
+        view.update(cx, |v, cx| v.create_file("nested.rs", cx).unwrap());
+
+        // Collapse src so nested.rs becomes hidden.
+        view.update(cx, |v, _cx| v.selected = Some(src_id));
+        view.update(cx, |v, cx| v.do_collapse_row(cx));
+
+        let visible_before =
+            view.read_with(cx, |v, _| v.rows().iter().any(|r| r.name == "nested.rs"));
+        assert!(
+            !visible_before,
+            "nested.rs must not be visible before reveal"
+        );
+
+        // Reveal the nested file.
+        view.update(cx, |v, cx| {
+            v.reveal(Path::new("/root/src/nested.rs"), cx);
+        });
+
+        let selected_name = view.read_with(cx, |v, _| {
+            v.selected()
+                .and_then(|id| v.workspace().get(id))
+                .map(|n| n.name.clone())
+        });
+        assert_eq!(
+            selected_name.as_deref(),
+            Some("nested.rs"),
+            "reveal must select nested.rs"
+        );
+
+        let visible_after =
+            view.read_with(cx, |v, _| v.rows().iter().any(|r| r.name == "nested.rs"));
+        assert!(visible_after, "nested.rs must be visible after reveal");
+    }
+}

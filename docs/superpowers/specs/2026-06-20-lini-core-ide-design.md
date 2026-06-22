@@ -448,9 +448,18 @@ spec→plan→implement cycle, with this spec as the umbrella.
   engine is in `syntax`. **Deferred:** injections (multi-layer), multi-theme switching (Phase 5).
   **Gate held:** golden highlights per language; `prepaint_shapes_only_visible_rows` re-confirmed
   ≤16 with syntax active.
-- **Phase 4 — Workspace, explorer, files.** `fs` (provider, `ignore`, `notify`); `workbench` explorer
-  (lazy, virtualized, live), open-folder/open-file, tabs + split panes (shared buffer, two views).
-  **Gate:** explorer + split flows tested.
+- **Phase 4 — Workspace, explorer, files.** ✓ **LANDED.** `fs` (L1): object-safe `FileSystemProvider`
+  trait, `InMemoryFs`/`LocalFs` (`std::fs` + `notify` watcher + `trash`), pure arena `Workspace` with
+  `flatten()` → `VisibleRow`s and an idempotent oracle-proptested `apply_events` diff. `workbench`
+  (L5): a custom virtualizing explorer `Element` (O(visible) rows), keyboard nav + name-filter +
+  mutations (create/rename/delete/reveal) with op↔watcher dedup, a `BufferStore` (one
+  `Entity<Document>` per canonical path), `Pane` tab strips, a recursive `SplitView` (two views over
+  one buffer), the `Workbench` root (explorer→pane wiring, composed `default_keymap`, off-thread
+  Cmd-S save, live watcher pump), and the bin mounting it over a `LocalFs` workspace. **Gate met:**
+  the open-folder→open→edit→split→save integration gate + per-task adversarial review on the
+  keystones (tree diff, explorer virtualization, mutation dedup, split tree). **Deferred:** sticky
+  folder headers (need an O(visible) ancestor-spine index), gitignore-by-default (`NoIgnore` for v1),
+  inline rename/new-file widget, chunked large-file streaming.
 - **Phase 5 — Search + commands + customization.** `search` (ripgrep crates + `nucleo`), search panel
   + Quick-Open + tree-sitter symbols; `commands` + keymap + `when`-clauses + palette; full layered
   `config` + hot-reload. **Gate:** search parity/ranking; palette, rebinding, live theme/keymap
