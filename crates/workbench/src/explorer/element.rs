@@ -348,6 +348,7 @@ mod tests {
     use gpui::{px, size, AvailableSpace, TestAppContext};
     use lini_fs::{FileKind, FileSystemProvider as _, InMemoryFs, NoIgnore, VisibleRow, Workspace};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     // ── Test-row helpers ──────────────────────────────────────────────────────
 
@@ -366,7 +367,7 @@ mod tests {
             let path = format!("/root/file_{i:04}.txt");
             fs.write(Path::new(&path), b"x").unwrap();
         }
-        let mut ws = Workspace::open(PathBuf::from("/root"), Box::new(fs), Box::new(NoIgnore));
+        let mut ws = Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore));
         ws.expand(ws.root_id()).unwrap();
         ws.flatten()
     }
@@ -465,7 +466,7 @@ mod tests {
             FileKind::Dir => fs.create_dir(Path::new("/r/child")).unwrap(),
             FileKind::File => fs.write(Path::new("/r/child.txt"), b"x").unwrap(),
         }
-        let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore));
+        let mut ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs), Box::new(NoIgnore));
         ws.expand(ws.root_id()).unwrap();
         let mut rows = ws.flatten();
         rows[0].expanded = expanded;

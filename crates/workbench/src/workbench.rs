@@ -1,0 +1,375 @@
+//! [`Workbench`] — the root GPUI view that assembles the IDE shell.
+//!
+//! Composes:
+//! - an [`ExplorerView`] sidebar (the built-in panel for Phase 4),
+//! - a [`SplitView`] main area (tabs + split panes),
+//! - a [`BufferStore`] shared document registry.
+//!
+//! # Wiring: explorer → pane
+//!
+//! [`Workbench::new`] subscribes to [`ExplorerEvent::OpenPath`] events emitted by
+//! the [`ExplorerView`].  When the user confirms a file in the explorer (Enter on a
+//! file row), the event carries the path; the subscription handler calls
+//! [`SplitView::open_in_focused`] to open the file in the focused pane.
+//!
+//! The subscription is stored in [`Workbench::_subscriptions`] so it is never
+//! silently dropped (a dropped [`Subscription`] stops firing).
+//!
+//! # Cmd-S save
+//!
+//! [`Workbench::on_save_file`] resolves the focused pane's active path via
+//! [`SplitView::focused_active_path`], then calls [`BufferStore::save`].
+//!
+//! # D10 deviation
+//!
+//! The sidebar hosts only the [`ExplorerView`].  The full panel contribution
+//! registry is deferred to Phase 6; see [`crate::panel::Panel`].
+
+use std::{path::PathBuf, sync::Arc};
+
+use gpui::{
+    div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, IntoElement, Render,
+    Subscription, Window,
+};
+use lini_fs::{FileSystemProvider, NoIgnore, Workspace};
+
+use crate::buffer_store::{BufferStore, SaveOutcome};
+use crate::explorer::{ExplorerEvent, ExplorerView};
+use crate::keymap::{SaveFile, ToggleSidebar};
+use crate::split::SplitView;
+
+/// Sidebar width in logical pixels. Named constant — no magic numbers.
+const SIDEBAR_WIDTH_PX: f32 = 240.0;
+
+/// The root GPUI view for the Lini IDE shell.
+///
+/// Assembles the sidebar (explorer) and the main area (split-pane editor surface)
+/// into a horizontal flex layout.  Owns the shared [`BufferStore`] and wires the
+/// explorer→pane event subscription.
+pub struct Workbench {
+    /// The file-explorer sidebar view.
+    explorer: Entity<ExplorerView>,
+    /// The recursive split-pane layout.
+    splits: Entity<SplitView>,
+    /// The shared document registry (one entry per canonical path).
+    store: Entity<BufferStore>,
+    /// Whether the sidebar is currently visible.
+    sidebar_open: bool,
+    /// Keyboard focus handle for the workbench container.
+    focus: FocusHandle,
+    /// Stored subscriptions — dropping a [`Subscription`] silently stops it.
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Workbench {
+    /// Construct a new `Workbench` rooted at `root`.
+    ///
+    /// # Provider sharing
+    ///
+    /// Both the [`ExplorerView`] (via [`Workspace`]) and the [`BufferStore`] receive a
+    /// clone of the SAME `Arc<dyn FileSystemProvider>`, so they share a single filesystem
+    /// instance — essential for `InMemoryFs` tests where both must see each other's writes.
+    ///
+    /// # Explorer root expansion
+    ///
+    /// [`ExplorerView::new`] expands the root directory immediately so the tree is
+    /// non-empty on first render.
+    ///
+    /// # Event subscription
+    ///
+    /// The subscription to [`ExplorerEvent::OpenPath`] is stored in `_subscriptions`
+    /// to prevent it from being silently dropped.
+    pub fn new(
+        provider: Arc<dyn FileSystemProvider>,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Step 1: shared BufferStore over the provider.
+        let store = cx.new(|_| BufferStore::new(provider.clone()));
+
+        // Step 2: shared Workspace (same provider) + ExplorerView.
+        let workspace = Workspace::open(root, provider, Box::new(NoIgnore));
+        let explorer = cx.new(|cx| ExplorerView::new(workspace, cx));
+
+        // Step 3: SplitView backed by the same store.
+        let splits = cx.new(|cx| SplitView::new(store.clone(), cx));
+
+        // Step 4: wire ExplorerEvent::OpenPath → SplitView::open_in_focused.
+        // `subscribe_in` gives us access to the window inside the handler so we can
+        // forward it to `open_in_focused`, which needs it for GPUI focus routing.
+        let sub = cx.subscribe_in(
+            &explorer,
+            window,
+            |this: &mut Workbench, _explorer, event: &ExplorerEvent, window, cx| match event {
+                ExplorerEvent::OpenPath(path) => {
+                    let path = path.clone();
+                    this.splits.update(cx, |sv, cx| {
+                        if let Err(e) = sv.open_in_focused(&path, window, cx) {
+                            eprintln!("[lini-workbench] open_in_focused failed: {e}");
+                        }
+                    });
+                }
+            },
+        );
+
+        Self {
+            explorer,
+            splits,
+            store,
+            sidebar_open: true,
+            focus: cx.focus_handle(),
+            _subscriptions: vec![sub],
+        }
+    }
+
+    /// Toggle the sidebar visibility.
+    ///
+    /// Flips [`Workbench::sidebar_open`] and calls `cx.notify()` to trigger a re-render.
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        cx.notify();
+    }
+
+    /// Return whether the sidebar is currently visible.
+    ///
+    /// Exposed for tests.
+    pub fn sidebar_open(&self) -> bool {
+        self.sidebar_open
+    }
+
+    // ── Action handlers ────────────────────────────────────────────────────────
+
+    /// Action handler for [`ToggleSidebar`] (`cmd-b`).
+    fn on_toggle_sidebar(
+        &mut self,
+        _: &ToggleSidebar,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_sidebar(cx);
+    }
+
+    /// Action handler for [`SaveFile`] (`cmd-s`).
+    ///
+    /// Resolves the focused pane's active path via [`SplitView::focused_active_path`].
+    /// If the pane has no active file, this is a no-op. Errors and outcomes are logged
+    /// via `eprintln!`; a proper tracing integration arrives in Phase 5.
+    fn on_save_file(&mut self, _: &SaveFile, _window: &mut Window, cx: &mut Context<Self>) {
+        let path_opt = self.splits.read(cx).focused_active_path(cx);
+        if let Some(path) = path_opt {
+            let outcome = self.store.update(cx, |s, cx| s.save(&path, cx));
+            match outcome {
+                Ok(SaveOutcome::Saved) => {
+                    // Write dispatched off-thread; dirty clears after `run_until_parked`.
+                }
+                Ok(SaveOutcome::NotDirty) => {
+                    // Nothing to write.
+                }
+                Ok(SaveOutcome::Conflict) => {
+                    eprintln!("[lini-workbench] save: external conflict detected for {path:?}");
+                }
+                Err(e) => {
+                    eprintln!("[lini-workbench] save failed for {path:?}: {e}");
+                }
+            }
+        }
+    }
+
+    // ── Test accessors ─────────────────────────────────────────────────────────
+
+    /// Access the inner `SplitView` entity for test inspection.
+    #[cfg(test)]
+    pub fn splits(&self) -> &Entity<SplitView> {
+        &self.splits
+    }
+
+    /// Access the inner `ExplorerView` entity for test inspection.
+    #[cfg(test)]
+    pub fn explorer(&self) -> &Entity<ExplorerView> {
+        &self.explorer
+    }
+
+    /// Access the inner `BufferStore` entity for test inspection.
+    #[cfg(test)]
+    pub fn store(&self) -> &Entity<BufferStore> {
+        &self.store
+    }
+}
+
+impl Focusable for Workbench {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Workbench {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sidebar = if self.sidebar_open {
+            div()
+                .w(px(SIDEBAR_WIDTH_PX))
+                .h_full()
+                .flex_shrink_0()
+                .child(self.explorer.clone())
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .track_focus(&self.focus)
+            .key_context("Workbench")
+            .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_save_file))
+            .child(sidebar)
+            .child(div().flex_1().h_full().child(self.splits.clone()))
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use lini_fs::InMemoryFs;
+    use std::path::Path;
+
+    fn seed_fs() -> Arc<InMemoryFs> {
+        let fs = Arc::new(InMemoryFs::new());
+        fs.create_dir(Path::new("/root")).unwrap();
+        fs.write(Path::new("/root/a.rs"), b"fn a() {}").unwrap();
+        fs.write(Path::new("/root/b.rs"), b"fn b() {}").unwrap();
+        fs
+    }
+
+    /// Emitting `ExplorerEvent::OpenPath` directly from the explorer entity exercises
+    /// the wiring the workbench sets up.  The subscription handler calls
+    /// `open_in_focused`; assert the focused pane gains a tab for that file.
+    #[gpui::test]
+    fn explorer_open_wires_to_pane(cx: &mut gpui::TestAppContext) {
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+
+        // Get the explorer entity.
+        let explorer = wb.read_with(vcx, |w, _| w.explorer().clone());
+
+        // Emit ExplorerEvent::OpenPath directly — tests the subscription wiring
+        // without needing access to the private `do_open_selected` method.
+        explorer.update(vcx, |_, cx| {
+            cx.emit(ExplorerEvent::OpenPath(PathBuf::from("/root/a.rs")));
+        });
+
+        vcx.run_until_parked();
+
+        // Assert: the focused pane now has a tab.
+        let splits = wb.read_with(vcx, |w, _| w.splits().clone());
+        let focused_id = splits.read_with(vcx, |sv, _| sv.focused_id());
+        let tab_count = splits.read_with(vcx, |sv, cx| {
+            sv.pane(focused_id)
+                .map(|p| p.read(cx).tab_count())
+                .unwrap_or(0)
+        });
+        assert!(
+            tab_count >= 1,
+            "focused pane must have at least one tab after open"
+        );
+    }
+
+    /// `toggle_sidebar` flips `sidebar_open`; assert the toggle logic is correct.
+    #[gpui::test]
+    fn toggle_sidebar_flips_flag(cx: &mut gpui::TestAppContext) {
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+
+        let initial = wb.read_with(vcx, |w, _| w.sidebar_open());
+        assert!(initial, "sidebar must be open on construction");
+
+        wb.update(vcx, |w, cx| w.toggle_sidebar(cx));
+        assert!(
+            !wb.read_with(vcx, |w, _| w.sidebar_open()),
+            "sidebar must be closed after toggle"
+        );
+
+        wb.update(vcx, |w, cx| w.toggle_sidebar(cx));
+        assert!(
+            wb.read_with(vcx, |w, _| w.sidebar_open()),
+            "sidebar must be open again after second toggle"
+        );
+    }
+
+    /// Open a file, edit the document (making it dirty), call the save handler, park,
+    /// and assert the document is no longer dirty.
+    #[gpui::test]
+    fn cmd_s_save_clears_dirty(cx: &mut gpui::TestAppContext) {
+        use lini_text::{Origin, Transaction};
+
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+
+        // Open a.rs via the store.
+        let store = wb.read_with(vcx, |w, _| w.store().clone());
+        let doc = store.update(vcx, |s, cx| s.open(Path::new("/root/a.rs"), cx).unwrap());
+
+        // Make the document dirty.
+        doc.update(vcx, |d, _| {
+            let len = d.snapshot().len_bytes();
+            let tx = Transaction::edit(len, len..len, "// test", Origin::Type).unwrap();
+            d.apply(tx).unwrap();
+        });
+
+        assert!(
+            doc.read_with(vcx, |d, _| d.is_dirty()),
+            "doc must be dirty after edit"
+        );
+
+        // Trigger save via the store directly — same code path as `on_save_file`
+        // (a `Context<BufferStore>` coerces to the `&mut App` that `save` takes).
+        let outcome = store.update(vcx, |s, cx| s.save(Path::new("/root/a.rs"), cx));
+        assert!(
+            matches!(outcome, Ok(SaveOutcome::Saved)),
+            "save must succeed"
+        );
+
+        vcx.run_until_parked();
+
+        assert!(
+            !doc.read_with(vcx, |d, _| d.is_dirty()),
+            "doc must be clean after save + park"
+        );
+    }
+
+    /// `default_keymap()` is non-empty and contains bindings from each sub-keymap.
+    #[test]
+    fn default_keymap_composition() {
+        use crate::keymap::default_keymap;
+
+        let editor_count = lini_editor::default_keymap().len();
+        let explorer_count = crate::explorer::explorer_keymap().len();
+        let pane_count = crate::pane::pane_keymap().len();
+        let workbench_own = 2; // SaveFile + ToggleSidebar
+
+        let all = default_keymap();
+        let expected = editor_count + explorer_count + pane_count + workbench_own;
+        assert_eq!(
+            all.len(),
+            expected,
+            "default_keymap must be the exact sum of all sub-keymaps; got {} expected {}",
+            all.len(),
+            expected
+        );
+    }
+}

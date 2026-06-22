@@ -24,6 +24,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::{FileKind, FileSystemProvider, FsError, WatchEvent, WatchKind};
@@ -206,7 +207,7 @@ pub struct Workspace {
     arena: Vec<Option<Node>>,
     /// All expanded directory [`NodeId`]s.
     pub expanded: HashSet<NodeId>,
-    provider: Box<dyn FileSystemProvider>,
+    provider: Arc<dyn FileSystemProvider>,
     ignore: Box<dyn IgnoreMatcher>,
     root: NodeId,
     /// Reverse map: absolute path → [`NodeId`].
@@ -220,7 +221,7 @@ impl Workspace {
     /// until the first [`Workspace::expand`].
     pub fn open(
         root_path: PathBuf,
-        provider: Box<dyn FileSystemProvider>,
+        provider: Arc<dyn FileSystemProvider>,
         ignore: Box<dyn IgnoreMatcher>,
     ) -> Self {
         let root_name = root_path
@@ -949,7 +950,7 @@ mod tests {
 
     fn simple_workspace() -> Workspace {
         let fs = simple_fs();
-        Workspace::open(PathBuf::from("/root"), Box::new(fs), Box::new(NoIgnore))
+        Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore))
     }
 
     // ── Basic construction ────────────────────────────────────────────────────
@@ -1119,7 +1120,7 @@ mod tests {
             inner: simple_fs(),
             reads: reads.clone(),
         };
-        let mut ws = Workspace::open(PathBuf::from("/root"), Box::new(fs), Box::new(NoIgnore));
+        let mut ws = Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore));
 
         ws.expand(ws.root_id()).unwrap();
         let count_after_first = reads.load(Ordering::SeqCst);
@@ -1226,7 +1227,7 @@ mod tests {
         fs.write(Path::new("/root/main.rs"), b"fn main(){}")
             .unwrap();
 
-        let mut ws = Workspace::open(PathBuf::from("/root"), Box::new(fs), Box::new(LogIgnore));
+        let mut ws = Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(LogIgnore));
         ws.expand(ws.root_id()).unwrap();
 
         let rows = ws.flatten();
@@ -1391,7 +1392,7 @@ mod tests {
         fs.create_dir(Path::new("/r/zoo")).unwrap();
         fs.create_dir(Path::new("/r/assets")).unwrap();
 
-        let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore));
+        let mut ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs), Box::new(NoIgnore));
         ws.expand(ws.root_id()).unwrap();
 
         let rows = ws.flatten();
@@ -1414,7 +1415,7 @@ mod tests {
         fs.create_dir(Path::new("/r/a/b")).unwrap();
         fs.write(Path::new("/r/a/b/c.txt"), b"c").unwrap();
 
-        let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore));
+        let mut ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs), Box::new(NoIgnore));
         ws.expand(ws.root_id()).unwrap();
 
         // Expand a
@@ -1460,7 +1461,7 @@ mod tests {
 
         let matcher = GitignoreMatcher::new(root);
         let fs = LocalFs::new();
-        let mut ws = Workspace::open(root.to_path_buf(), Box::new(fs), Box::new(matcher));
+        let mut ws = Workspace::open(root.to_path_buf(), Arc::new(fs), Box::new(matcher));
         ws.expand(ws.root_id()).unwrap();
 
         let rows = ws.flatten();
@@ -1487,7 +1488,7 @@ mod tests {
         fs.create_dir(Path::new("/r")).unwrap();
         fs.create_dir(Path::new("/r/src")).unwrap();
         fs.write(Path::new("/r/Cargo.toml"), b"[package]").unwrap();
-        Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore))
+        Workspace::open(PathBuf::from("/r"), Arc::new(fs), Box::new(NoIgnore))
     }
 
     fn get_src_id(ws: &Workspace) -> NodeId {
@@ -1659,7 +1660,7 @@ mod tests {
         fs.write(Path::new("/r/a"), b"aaa").unwrap();
         fs.write(Path::new("/r/b"), b"bbb").unwrap();
 
-        let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore));
+        let mut ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs), Box::new(NoIgnore));
         ws.expand(ws.root_id()).unwrap();
 
         // Locate a and b NodeIds.
@@ -1708,7 +1709,7 @@ mod tests {
         let fs = InMemoryFs::new();
         fs.create_dir(Path::new("/r")).unwrap();
         fs.write(Path::new("/r/Cargo.toml"), b"[package]").unwrap();
-        let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore));
+        let mut ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs), Box::new(NoIgnore));
         ws.expand(ws.root_id()).unwrap();
         ws
     }
@@ -1722,7 +1723,7 @@ mod tests {
         // Expand before the new file exists in the fs.
         let mut ws = Workspace::open(
             PathBuf::from("/r"),
-            Box::new(fs.clone()),
+            Arc::new(fs.clone()),
             Box::new(NoIgnore),
         );
         ws.expand(ws.root_id()).unwrap();
@@ -1790,7 +1791,7 @@ mod tests {
         // Start with an empty dir — expand before the file exists.
         let mut ws = Workspace::open(
             PathBuf::from("/r"),
-            Box::new(fs.clone()),
+            Arc::new(fs.clone()),
             Box::new(NoIgnore),
         );
         ws.expand(ws.root_id()).unwrap();
@@ -1855,7 +1856,7 @@ mod tests {
         // Expand before newsrc exists — so only src is in the tree.
         let mut ws = Workspace::open(
             PathBuf::from("/r"),
-            Box::new(fs.clone()),
+            Arc::new(fs.clone()),
             Box::new(NoIgnore),
         );
         ws.expand(ws.root_id()).unwrap();
@@ -1895,7 +1896,7 @@ mod tests {
         fs.write(Path::new("/r/Cargo.toml"), b"[package]").unwrap();
         let mut ws = Workspace::open(
             PathBuf::from("/r"),
-            Box::new(fs.clone()),
+            Arc::new(fs.clone()),
             Box::new(NoIgnore),
         );
         ws.expand(ws.root_id()).unwrap();
@@ -2173,8 +2174,8 @@ mod proptests {
             names in prop::collection::vec("[a-z][a-z0-9]{0,5}", 0..10usize),
         ) {
             let fs = build_fs("/r", &names);
-            let mut ws1 = Workspace::open(PathBuf::from("/r"), Box::new(fs.clone()), Box::new(NoIgnore));
-            let mut ws2 = Workspace::open(PathBuf::from("/r"), Box::new(fs.clone()), Box::new(NoIgnore));
+            let mut ws1 = Workspace::open(PathBuf::from("/r"), Arc::new(fs.clone()), Box::new(NoIgnore));
+            let mut ws2 = Workspace::open(PathBuf::from("/r"), Arc::new(fs.clone()), Box::new(NoIgnore));
 
             let _ = ws1.expand(ws1.root_id());
             let _ = ws2.expand(ws2.root_id());
@@ -2189,7 +2190,7 @@ mod proptests {
             names in prop::collection::vec("[a-z][a-z0-9]{0,5}", 1..12usize),
         ) {
             let fs = build_fs("/r", &names);
-            let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore));
+            let mut ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs), Box::new(NoIgnore));
             let _ = ws.expand(ws.root_id());
 
             let rows = ws.flatten();
@@ -2228,7 +2229,7 @@ mod proptests {
             names in prop::collection::vec("[a-z][a-z0-9]{0,5}", 0..10usize),
         ) {
             let fs = build_fs("/r", &names);
-            let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore));
+            let mut ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs), Box::new(NoIgnore));
 
             let before = ws.flatten();
             let _ = ws.expand(ws.root_id());
@@ -2245,7 +2246,7 @@ mod proptests {
             names in prop::collection::vec("[a-z][a-z0-9]{0,5}", 0..10usize),
         ) {
             let fs = build_fs("/r", &names);
-            let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore));
+            let mut ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs), Box::new(NoIgnore));
 
             let before = ws.flatten();
             let _ = ws.toggle(ws.root_id());
@@ -2262,7 +2263,7 @@ mod proptests {
             names in prop::collection::vec("[a-z][a-z0-9]{0,5}", 0..10usize),
         ) {
             let fs = build_fs("/r", &names);
-            let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore));
+            let mut ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs), Box::new(NoIgnore));
             let _ = ws.expand(ws.root_id());
 
             let rows = ws.flatten();
@@ -2282,7 +2283,7 @@ mod proptests {
             names in prop::collection::vec("[a-z][a-z0-9]{0,5}", 1..10usize),
         ) {
             let fs = build_fs("/r", &names);
-            let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore));
+            let mut ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs), Box::new(NoIgnore));
             let _ = ws.expand(ws.root_id());
 
             let rows = ws.flatten();
@@ -2329,7 +2330,7 @@ mod proptests {
                 .collect();
 
             let matcher = IndexIgnore { ignored: ignored.clone() };
-            let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(matcher));
+            let mut ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs), Box::new(matcher));
             let _ = ws.expand(ws.root_id());
 
             let rows = ws.flatten();
@@ -2349,7 +2350,7 @@ mod proptests {
             names in prop::collection::vec("[a-z][a-z0-9]{0,5}", 1..10usize),
         ) {
             let fs = build_fs("/r", &names);
-            let mut ws = Workspace::open(PathBuf::from("/r"), Box::new(fs), Box::new(NoIgnore));
+            let mut ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs), Box::new(NoIgnore));
             let _ = ws.expand(ws.root_id());
 
             let rows = ws.flatten();
@@ -2409,7 +2410,7 @@ mod proptests {
             fs.write(&root.join("file_x"), b"fx").unwrap_or(());
 
             // ── Build workspace, expand root AND dir_a ────────────────────────
-            let mut ws = Workspace::open(root.clone(), Box::new(fs.clone()), Box::new(NoIgnore));
+            let mut ws = Workspace::open(root.clone(), Arc::new(fs.clone()), Box::new(NoIgnore));
             ws.expand(ws.root_id()).unwrap_or(());
 
             // Locate dir_a and expand it so its children are loaded.
@@ -2523,7 +2524,7 @@ mod proptests {
             }
 
             // ── Build the oracle: fresh Workspace over the mutated fs ─────────
-            let mut ws2 = Workspace::open(root.clone(), Box::new(fs.clone()), Box::new(NoIgnore));
+            let mut ws2 = Workspace::open(root.clone(), Arc::new(fs.clone()), Box::new(NoIgnore));
             ws2.expand(ws2.root_id()).unwrap_or(());
 
             // Expand whichever dir_a name (possibly renamed) is in ws2.

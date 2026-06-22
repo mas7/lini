@@ -440,6 +440,38 @@ impl SplitView {
         // If None: single-leaf tree, no-op (tree and map are unchanged).
     }
 
+    /// Return the path of the active file in the focused pane, or `None` when the
+    /// focused pane has no active tab.
+    ///
+    /// The `Workbench` uses this to resolve the target path before calling
+    /// [`BufferStore::save`] on Cmd-S.
+    pub fn focused_active_path(&self, cx: &App) -> Option<std::path::PathBuf> {
+        let id = self.splits.focused();
+        self.panes
+            .get(&id)
+            .and_then(|pane| pane.read(cx).active_path().map(|p| p.to_path_buf()))
+    }
+
+    /// Open `path` in the currently-focused pane.
+    ///
+    /// Looks up the focused [`PaneId`] in the pane map; if the pane is not found
+    /// (should not occur in normal use), returns `Ok(())` as a safe guard rather
+    /// than panicking.  Errors from [`Pane::open`] (e.g. file not found) are
+    /// propagated to the caller.
+    pub fn open_in_focused(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), WorkbenchError> {
+        let id = self.splits.focused();
+        let pane = match self.panes.get(&id).cloned() {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        pane.update(cx, |p, cx| p.open(path, window, cx))
+    }
+
     /// Focus the pane identified by `id`.
     ///
     /// Delegates to [`Splits::focus`]; calls `cx.notify()` unconditionally so

@@ -592,6 +592,7 @@ mod tests {
     use super::*;
     use lini_fs::{FileSystemProvider as _, InMemoryFs, NoIgnore};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     // ── Tree helper ───────────────────────────────────────────────────────────
     //
@@ -620,7 +621,7 @@ mod tests {
         fs.write(Path::new("/root/c.rs"), b"").unwrap();
         fs.create_dir(Path::new("/root/sub")).unwrap();
         fs.write(Path::new("/root/sub/d.rs"), b"").unwrap();
-        Workspace::open(PathBuf::from("/root"), Box::new(fs), Box::new(NoIgnore))
+        Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore))
     }
 
     // ── Tests ─────────────────────────────────────────────────────────────────
@@ -855,7 +856,7 @@ mod tests {
         fs.create_dir(Path::new("/root/src")).unwrap();
         fs.write(Path::new("/root/a.rs"), b"").unwrap();
         fs.write(Path::new("/root/b.rs"), b"").unwrap();
-        Workspace::open(PathBuf::from("/root"), Box::new(fs), Box::new(NoIgnore))
+        Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore))
     }
 
     /// `create_file` on an expanded dir adds a row and selects the new node.
@@ -1019,7 +1020,7 @@ mod tests {
         fs.create_dir(Path::new("/root")).unwrap();
         fs.write(Path::new("/root/a.rs"), b"").unwrap();
         let fs_clone = fs.clone();
-        let ws = Workspace::open(PathBuf::from("/root"), Box::new(fs), Box::new(NoIgnore));
+        let ws = Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore));
         let view = cx.new(|cx| ExplorerView::new(ws, cx));
 
         // Seed the external file into the underlying provider so metadata() resolves.
