@@ -211,6 +211,14 @@ impl ChangeSet {
         self.edited_byte_range() == (0, 0, 0)
     }
 
+    /// True when any inserted run contains a line break. Undo coalescing uses this to break the
+    /// group at a newline so an `Enter` is not folded into the surrounding typing (m7).
+    pub fn inserts_newline(&self) -> bool {
+        self.sections
+            .iter()
+            .any(|s| matches!(s, Section::Insert(t) if t.contains('\n')))
+    }
+
     /// Remap a byte position from the old document to the new one. A position strictly inside a
     /// removed run collapses to the deletion point; at an insertion boundary, `bias` decides
     /// whether it lands before (`Left`) or after (`Right`) the inserted text.
