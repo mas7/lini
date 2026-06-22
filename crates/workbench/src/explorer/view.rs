@@ -339,9 +339,10 @@ impl ExplorerView {
     /// Apply a batch of [`WatchEvent`]s from the OS watcher, rebuild the row
     /// cache, and call `cx.notify()`.
     ///
-    /// This is the **seam** the live watcher-event pump (Task 16) will drive:
-    /// the pump receives debounced events from the background `WatchStream`
-    /// thread, crosses to the UI thread, and calls this method. It is also used
+    /// This is the **seam** the live watcher-event pump drives: the pump blocks for
+    /// the next event on the background `WatchStream` thread, drains the rest of the
+    /// burst into one batch (coalescing — see [`crate::Workbench::start_file_watcher`]),
+    /// crosses to the UI thread, and calls this method ONCE per burst. It is also used
     /// in tests to inject synthetic events (external changes, echo verification).
     ///
     /// Explorer-initiated mutations (create/rename/delete) already route through
@@ -1320,6 +1321,54 @@ mod tests {
             found,
             "external.rs must appear after external Created event"
         );
+    }
+
+    /// m13: the watcher pump coalesces a burst into a single `apply_watch_events` call carrying many
+    /// events. This guards that batch contract: several Created events applied in ONE call all land.
+    #[gpui::test]
+    fn coalesced_burst_applies_every_event(cx: &mut gpui::TestAppContext) {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/root")).unwrap();
+        let fs_clone = fs.clone();
+        let ws = Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore));
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        // A bulk change (e.g. a branch switch) writes several files; the provider sees them all.
+        for name in ["x.rs", "y.rs", "z.rs"] {
+            fs_clone
+                .write(Path::new(&format!("/root/{name}")), b"")
+                .unwrap();
+        }
+
+        // The pump would deliver these as ONE coalesced batch — apply them in a single call.
+        view.update(cx, |v, cx| {
+            v.apply_watch_events(
+                &[
+                    WatchEvent {
+                        path: std::path::PathBuf::from("/root/x.rs"),
+                        kind: WatchKind::Created,
+                    },
+                    WatchEvent {
+                        path: std::path::PathBuf::from("/root/y.rs"),
+                        kind: WatchKind::Created,
+                    },
+                    WatchEvent {
+                        path: std::path::PathBuf::from("/root/z.rs"),
+                        kind: WatchKind::Created,
+                    },
+                ],
+                cx,
+            );
+        });
+
+        let names: Vec<String> =
+            view.read_with(cx, |v, _| v.rows().iter().map(|r| r.name.clone()).collect());
+        for name in ["x.rs", "y.rs", "z.rs"] {
+            assert!(
+                names.iter().any(|n| n == name),
+                "{name} must appear after the coalesced burst; got {names:?}"
+            );
+        }
     }
 
     /// `reveal` expands ancestors and selects the target node.

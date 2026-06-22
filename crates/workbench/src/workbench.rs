@@ -149,9 +149,10 @@ impl Workbench {
     /// Spawn the live filesystem-watcher pump. Call this ONCE, after construction — the
     /// binary does (see `crates/lini/src/main.rs`); the gpui tests deliberately do not.
     ///
-    /// It watches `root` through `provider` and forwards each [`WatchEvent`] to the
-    /// [`ExplorerView`] on the UI thread, where [`Workspace::apply_events`] reconciles it.
-    /// The echo of the explorer's own create/rename/delete is deduped there by
+    /// It watches `root` through `provider` and forwards [`WatchEvent`]s to the
+    /// [`ExplorerView`] on the UI thread — coalescing each burst into one batch (m13) so a
+    /// multi-file change is reconciled by a single [`Workspace::apply_events`] + render rather
+    /// than one per event. The echo of the explorer's own create/rename/delete is deduped there by
     /// `apply_events` idempotency, so no separate echo-suppression is needed.
     ///
     /// # Why event-driven, and why bin-only / not gpui-tested
@@ -183,23 +184,34 @@ impl Workbench {
         let explorer = self.explorer.downgrade();
         cx.spawn(async move |_this, cx| {
             loop {
-                // Block for the next event on a background thread, handing the stream in and
-                // getting it back so it survives across iterations (the std mpsc receiver is
-                // neither `Clone` nor `Sync`). The UI thread is never blocked.
-                let (returned, event) = cx
+                // Block for the next event on a background thread, then COALESCE the burst: drain
+                // everything already queued (`try_recv`) into one batch, handing the stream in and
+                // getting it back so it survives across iterations (the std mpsc receiver is neither
+                // `Clone` nor `Sync`). A multi-file change (a branch switch, a bulk save) thus costs
+                // ONE `apply_events` + flatten + render instead of N. The UI thread is never blocked,
+                // and an empty batch means the sender was dropped (shutdown). m13: this is event
+                // coalescing, not a timed debounce — a quiet-period window is intentionally not added
+                // (the drain handles the dominant burst case without a timer).
+                let (returned, batch) = cx
                     .background_executor()
                     .spawn(async move {
-                        let event = stream.recv();
-                        (stream, event)
+                        let mut batch = Vec::new();
+                        if let Some(first) = stream.recv() {
+                            batch.push(first);
+                            while let Some(next) = stream.try_recv() {
+                                batch.push(next);
+                            }
+                        }
+                        (stream, batch)
                     })
                     .await;
                 stream = returned;
-                match event {
-                    // Forward to the explorer; bail out if it has been dropped.
-                    Some(event) => {
+                match batch.is_empty() {
+                    // A non-empty batch: forward to the explorer; bail out if it has been dropped.
+                    false => {
                         if explorer
                             .update(cx, |explorer, cx| {
-                                explorer.apply_watch_events(&[event], cx);
+                                explorer.apply_watch_events(&batch, cx);
                             })
                             .is_err()
                         {
@@ -207,7 +219,7 @@ impl Workbench {
                         }
                     }
                     // The sender was dropped (watcher shut down) — stop the pump.
-                    None => break,
+                    true => break,
                 }
             }
         })
