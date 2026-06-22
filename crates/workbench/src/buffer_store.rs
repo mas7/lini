@@ -384,19 +384,29 @@ impl BufferStore {
         let doc = doc_entity.downgrade();
         let write_key = key.clone();
         cx.spawn(async move |cx| {
-            let result = cx
+            // Off-thread: write, then re-`stat` the file we just wrote so the NEXT save's conflict
+            // check compares against OUR write (B2). The previous code cleared the baseline to
+            // `None` here, which — because the file stays open and `open` never re-captures it —
+            // permanently disabled the conflict guard and silently clobbered external edits on
+            // every later save.
+            let outcome: Result<Option<DiskBaseline>, FsError> = cx
                 .background_executor()
-                .spawn(async move { provider.write(&write_key, &bytes) })
+                .spawn(async move {
+                    provider.write(&write_key, &bytes)?;
+                    Ok(provider.metadata(&write_key).ok().map(|m| DiskBaseline {
+                        len: m.len,
+                        modified: m.modified,
+                    }))
+                })
                 .await;
-            if result.is_ok() {
-                // Our write just changed the file, so the pre-save baseline is stale;
-                // clearing it means the next save skips the conflict check until the
-                // next `open` re-captures a fresh baseline from disk.
+            if let Ok(fresh_baseline) = outcome {
+                // Store the post-write metadata as the new baseline (or `None` only if the re-stat
+                // itself failed — a narrow best-effort gap, not the permanent hole from before).
                 if let Ok(mut guard) = baseline.lock() {
-                    *guard = None;
+                    *guard = fresh_baseline;
                 }
-                // mark_saved at the DISPATCH-time version, not the current one: a newer
-                // edit (version > saved_at_version) correctly keeps the buffer dirty.
+                // mark_saved at the DISPATCH-time version, not the current one: a newer edit
+                // (version > saved_at_version) correctly keeps the buffer dirty.
                 let _ = doc.update(cx, |d, _| d.mark_saved(saved_at_version));
             }
         })
@@ -1005,6 +1015,51 @@ mod tests {
         assert_eq!(
             on_disk, "externally changed!\n",
             "conflict must not clobber the externally-changed content"
+        );
+    }
+
+    /// B2 regression: the conflict guard must SURVIVE a prior successful save. The bug cleared the
+    /// disk baseline to `None` after the first write, permanently disabling the check (the file
+    /// stays open so `open` never re-captures it), silently clobbering external edits on every
+    /// later save. After the fix the baseline is re-`stat`ed post-write.
+    #[gpui::test]
+    fn conflict_guard_survives_a_prior_save(cx: &mut gpui::TestAppContext) {
+        let fs = Arc::new(InMemoryFs::new());
+        seed(&fs, "/r/a.txt", "v0\n");
+
+        let mut store = make_store(Arc::clone(&fs));
+        let entity = store.open(Path::new("/r/a.txt"), cx).unwrap();
+
+        // First edit + save (this is what used to wipe the baseline).
+        make_dirty(&entity, cx);
+        let first = cx
+            .update(|app| store.save(Path::new("/r/a.txt"), app))
+            .unwrap();
+        assert!(matches!(first, SaveOutcome::Saved), "first save: {first:?}");
+        cx.run_until_parked(); // off-thread write + baseline re-stat run here
+
+        // An external process rewrites the file behind our back.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        fs.write(Path::new("/r/a.txt"), b"external!\n").unwrap();
+
+        // Second edit + save MUST still detect the external change (guard survived save #1).
+        make_dirty(&entity, cx);
+        let second = cx
+            .update(|app| store.save(Path::new("/r/a.txt"), app))
+            .unwrap();
+        assert!(
+            matches!(second, SaveOutcome::Conflict),
+            "second save must detect the external change (no permanent baseline wipe), got {second:?}"
+        );
+        cx.run_until_parked();
+
+        let on_disk = match fs.read(Path::new("/r/a.txt")).unwrap() {
+            lini_fs::FileRead::Text(t) => t,
+            lini_fs::FileRead::Large { .. } => panic!("unexpected Large"),
+        };
+        assert_eq!(
+            on_disk, "external!\n",
+            "the second save must NOT clobber the external content"
         );
     }
 

@@ -482,6 +482,18 @@ impl Element for EditorElement {
     }
 }
 
+/// Round `i` DOWN to the nearest UTF-8 char boundary of `s` (the stable equivalent of the unstable
+/// `str::floor_char_boundary`). Used to keep token-run boundaries off the middle of a codepoint.
+fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+    if i >= s.len() {
+        return s.len();
+    }
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// Strip a single trailing line break (`\n`, `\r\n`, or lone `\r`) from a rope line so `shape_line`
 /// (which panics on an embedded newline) sees only the row's glyph text.
 fn strip_line_break(line: &str) -> &str {
@@ -538,7 +550,15 @@ pub(crate) fn build_text_runs(
         if used >= line.len() {
             break;
         }
-        let len = (tr.len as usize).min(line.len() - used);
+        // Snap the run end to a char boundary. A STALE token cache (the line is shaped against the
+        // post-edit text before the async reparse installs) can place a run boundary inside a
+        // multibyte codepoint; `shape_line` then calls `str::split_at` on a non-char-boundary and
+        // panics on the draw path. Flooring to a boundary makes that impossible (B1). A run that
+        // floors to zero length is merged into the next run (a minor colour inaccuracy for the one
+        // stale frame, never a crash).
+        let raw_end = (used + tr.len as usize).min(line.len());
+        let end = floor_char_boundary(line, raw_end);
+        let len = end - used;
         if len == 0 {
             continue;
         }
@@ -765,6 +785,34 @@ mod tests {
         );
         let total: usize = runs.iter().map(|r| r.len).sum();
         assert_eq!(total, "fn x".len(), "runs must tile the whole line");
+    }
+
+    /// B1 regression: a STALE token cache whose run boundary lands inside a multibyte codepoint
+    /// must NOT produce a run that splits the codepoint (else `shape_line`'s `str::split_at` panics
+    /// on the draw path). Every cumulative run boundary must be a UTF-8 char boundary.
+    #[test]
+    fn build_text_runs_never_splits_a_codepoint() {
+        let theme = lini_config::default_dark_theme();
+        let kw = theme.resolve("keyword");
+        // "xé" = x(1 byte) + é(2 bytes) = 3 bytes. A stale run of len 2 ends INSIDE é (byte 2).
+        let line = "xé";
+        let token_runs = vec![
+            lini_syntax::TokenRun { style: kw, len: 2 }, // would end mid-é at byte 2
+            lini_syntax::TokenRun {
+                style: lini_core::StyleId::DEFAULT,
+                len: 1,
+            },
+        ];
+        let runs = build_text_runs(&token_runs, line, &theme, &Font::default());
+        let mut off = 0usize;
+        for r in &runs {
+            off += r.len;
+            assert!(
+                line.is_char_boundary(off),
+                "run boundary {off} splits a codepoint in {line:?}"
+            );
+        }
+        assert_eq!(off, line.len(), "runs must still tile the whole line");
     }
 
     /// No syntax → exactly one foreground run covering the full line.
