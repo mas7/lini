@@ -31,7 +31,7 @@ use gpui::{
     div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, IntoElement, Render,
     Subscription, Window,
 };
-use lini_fs::{FileSystemProvider, NoIgnore, Workspace};
+use lini_fs::{FileSystemProvider, GitignoreMatcher, Workspace};
 
 use crate::buffer_store::{BufferStore, SaveOutcome, WorkbenchError};
 use crate::explorer::{ExplorerEvent, ExplorerView};
@@ -91,8 +91,13 @@ impl Workbench {
         // Step 1: shared BufferStore over the provider.
         let store = cx.new(|_| BufferStore::new(provider.clone()));
 
-        // Step 2: shared Workspace (same provider) + ExplorerView.
-        let workspace = Workspace::open(root, provider, Box::new(NoIgnore));
+        // Step 2: shared Workspace (same provider) + ExplorerView. Honor the root `.gitignore`
+        // (M5) — the previous `NoIgnore` flooded every real repo with target/.git/node_modules.
+        // `GitignoreMatcher::new` returns an empty matcher when there is no `.gitignore` (so an
+        // in-memory test workspace behaves exactly as before). Root-level only for now (a
+        // documented fs limitation; nested .gitignore is a later refinement).
+        let ignore = Box::new(GitignoreMatcher::new(&root));
+        let workspace = Workspace::open(root, provider, ignore);
         let explorer = cx.new(|cx| ExplorerView::new(workspace, cx));
 
         // Step 3: SplitView backed by the same store.

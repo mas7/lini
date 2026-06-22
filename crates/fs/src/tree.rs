@@ -557,9 +557,16 @@ impl Workspace {
                     }
                 }
                 WatchKind::Removed => {
-                    if let Some(node_id) = self.node_at_path(&event.path) {
-                        self.remove_subtree(node_id);
-                        delta.changed = true;
+                    // M2: a delayed/duplicate `Removed` echo for a path that was removed-then-
+                    // recreated would otherwise tombstone the NEW node (unlike `Created`/`Renamed`,
+                    // a path-only `Removed` is not self-idempotent). Validate against disk truth:
+                    // only remove when the path is genuinely gone (a recreated file still `stat`s OK,
+                    // so the stale echo is a no-op and the new node survives).
+                    if self.provider.metadata(&event.path).is_err() {
+                        if let Some(node_id) = self.node_at_path(&event.path) {
+                            self.remove_subtree(node_id);
+                            delta.changed = true;
+                        }
                     }
                 }
                 WatchKind::Renamed { from, to } => {
@@ -1773,8 +1780,18 @@ mod tests {
 
     #[test]
     fn apply_events_removed_removes_node() {
-        let mut ws = events_workspace();
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.write(Path::new("/r/Cargo.toml"), b"[package]").unwrap();
+        let mut ws = Workspace::open(
+            PathBuf::from("/r"),
+            Arc::new(fs.clone()),
+            Box::new(NoIgnore),
+        );
+        ws.expand(ws.root_id()).unwrap();
 
+        // A `Removed` event means the file is actually gone on disk (the M2 guard re-stats).
+        fs.remove(Path::new("/r/Cargo.toml")).unwrap();
         let delta = ws.apply_events(&[crate::WatchEvent {
             path: PathBuf::from("/r/Cargo.toml"),
             kind: crate::WatchKind::Removed,
@@ -1785,6 +1802,48 @@ mod tests {
         assert!(
             !names.contains(&"Cargo.toml".to_string()),
             "Cargo.toml should be gone; got {names:?}"
+        );
+    }
+
+    /// M2 regression: a STALE/duplicate `Removed` echo for a path that was removed-then-recreated
+    /// must NOT tombstone the new node (the recreated file still exists on disk, so the echo is a
+    /// no-op).
+    #[test]
+    fn stale_removed_echo_does_not_tombstone_recreated_node() {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.write(Path::new("/r/a.txt"), b"v1").unwrap();
+        let mut ws = Workspace::open(
+            PathBuf::from("/r"),
+            Arc::new(fs.clone()),
+            Box::new(NoIgnore),
+        );
+        ws.expand(ws.root_id()).unwrap();
+
+        // Remove a.txt (real) + apply the Removed event.
+        fs.remove(Path::new("/r/a.txt")).unwrap();
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/a.txt"),
+            kind: crate::WatchKind::Removed,
+        }]);
+        // Recreate a.txt (real) + apply the Created event — a NEW node.
+        fs.write(Path::new("/r/a.txt"), b"v2").unwrap();
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/a.txt"),
+            kind: crate::WatchKind::Created,
+        }]);
+        let new_id = ws.node_at_path(Path::new("/r/a.txt"));
+        assert!(new_id.is_some(), "a.txt must be back after recreate");
+
+        // A DELAYED duplicate Removed echo (from the first delete) arrives — file exists again.
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/a.txt"),
+            kind: crate::WatchKind::Removed,
+        }]);
+        assert_eq!(
+            ws.node_at_path(Path::new("/r/a.txt")),
+            new_id,
+            "the stale Removed echo must NOT remove the recreated node"
         );
     }
 
