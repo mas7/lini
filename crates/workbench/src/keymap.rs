@@ -46,6 +46,7 @@ pub fn default_keymap() -> Vec<KeyBinding> {
     let mut bindings = lini_editor::default_keymap();
     bindings.extend(crate::explorer::explorer_keymap());
     bindings.extend(crate::pane::pane_keymap());
+    bindings.extend(crate::split::splits_keymap());
     bindings.extend([
         KeyBinding::new("cmd-s", actions::SaveFile, Some("Workbench")),
         KeyBinding::new("cmd-b", actions::ToggleSidebar, Some("Workbench")),

@@ -543,10 +543,11 @@ mod tests {
         let editor_count = lini_editor::default_keymap().len();
         let explorer_count = crate::explorer::explorer_keymap().len();
         let pane_count = crate::pane::pane_keymap().len();
+        let split_count = crate::split::splits_keymap().len();
         let workbench_own = 2; // SaveFile + ToggleSidebar
 
         let all = default_keymap();
-        let expected = editor_count + explorer_count + pane_count + workbench_own;
+        let expected = editor_count + explorer_count + pane_count + split_count + workbench_own;
         assert_eq!(
             all.len(),
             expected,

@@ -23,7 +23,7 @@ pub use explorer::{
 };
 pub use keymap::default_keymap;
 pub use pane::{pane_keymap, Pane};
-pub use split::{Axis, PaneId, SplitView};
+pub use split::{splits_keymap, Axis, PaneId, SplitView};
 pub use workbench::Workbench;
 
 #[cfg(any(test, feature = "perf-probe"))]
