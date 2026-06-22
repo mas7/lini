@@ -222,7 +222,13 @@ impl FileSystemProvider for InMemoryFs {
                 if len > MAX_OPEN_BYTES {
                     return Ok(FileRead::Large { size: len });
                 }
-                let text = String::from_utf8_lossy(bytes).into_owned();
+                // Validate UTF-8 strictly, exactly as `LocalFs::read` does, so the
+                // non-UTF-8 error path is exercisable through the in-memory double
+                // (it previously lossily decoded, hiding that production failure).
+                let text = String::from_utf8(bytes.clone()).map_err(|e| FsError::Io {
+                    path: path.clone(),
+                    message: format!("file is not valid UTF-8: {e}"),
+                })?;
                 Ok(FileRead::Text(text))
             }
         }
@@ -422,6 +428,24 @@ mod tests {
         match fs.read(path).unwrap() {
             FileRead::Text(s) => assert_eq!(s, "hello world"),
             FileRead::Large { .. } => panic!("expected Text, got Large"),
+        }
+    }
+
+    #[test]
+    fn read_non_utf8_file_errors_like_localfs() {
+        // Parity guard: `InMemoryFs::read` must reject invalid UTF-8 with the same
+        // `FsError::Io` that `LocalFs::read` raises, so the production failure path
+        // is reachable through the test double (it once decoded lossily, masking it).
+        let fs = InMemoryFs::new();
+        let path = Path::new("/binary.bin");
+        fs.write(path, &[0xff, 0xfe, 0x00]).unwrap();
+
+        match fs.read(path) {
+            Err(FsError::Io { path: p, message }) => {
+                assert_eq!(p, path);
+                assert!(message.contains("not valid UTF-8"), "got: {message}");
+            }
+            other => panic!("expected FsError::Io for non-UTF-8 bytes, got {other:?}"),
         }
     }
 

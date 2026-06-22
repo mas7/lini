@@ -343,6 +343,23 @@ use gpui::{
 use crate::buffer_store::{BufferStore, WorkbenchError};
 use crate::pane::Pane;
 
+// Private module: the `actions!`-generated unit structs stay off the crate's public surface.
+mod actions {
+    gpui::actions!(splits, [SplitRight, SplitDown, ClosePane]);
+}
+use actions::{ClosePane, SplitDown, SplitRight};
+
+/// The split-pane keymap (bound in the `"Splits"` key context). Without these bindings the split
+/// feature is unreachable in the binary — a real user could never create a second pane (M6).
+pub fn splits_keymap() -> Vec<gpui::KeyBinding> {
+    use gpui::KeyBinding;
+    vec![
+        KeyBinding::new("cmd-\\", SplitRight, Some("Splits")),
+        KeyBinding::new("cmd-shift-\\", SplitDown, Some("Splits")),
+        KeyBinding::new("cmd-alt-w", ClosePane, Some("Splits")),
+    ]
+}
+
 /// The gpui render shell for a recursive split-pane layout.
 ///
 /// `SplitView` owns the abstract [`Splits`] tree and a `HashMap<PaneId, Entity<Pane>>`
@@ -472,6 +489,22 @@ impl SplitView {
         pane.update(cx, |p, cx| p.open(path, window, cx))
     }
 
+    /// Close every tab showing `path` (or a descendant) across ALL panes. Returns `true` if any
+    /// tab was closed. The workbench calls this when the explorer deletes a path (CF1) so the
+    /// deleted file's buffer is released everywhere — not just in the focused pane — which frees the
+    /// shared document and prevents a later save from resurrecting it.
+    pub fn close_path(&mut self, path: &std::path::Path, cx: &mut Context<Self>) -> bool {
+        let panes: Vec<Entity<Pane>> = self.panes.values().cloned().collect();
+        let mut closed = false;
+        for pane in panes {
+            closed |= pane.update(cx, |p, cx| p.close_path(path, cx));
+        }
+        if closed {
+            cx.notify();
+        }
+        closed
+    }
+
     /// Give keyboard focus to the focused pane's active editor (a no-op if there is none).
     ///
     /// Called after opening a file so the editor — not the explorer — receives keystrokes.
@@ -488,6 +521,23 @@ impl SplitView {
     pub fn focus_pane(&mut self, id: PaneId, cx: &mut Context<Self>) {
         self.splits.focus(id);
         cx.notify();
+    }
+
+    // ── Action handlers (M6: split is reachable; bound in `splits_keymap`) ──────
+
+    /// Split the focused pane left↔right (the new pane opens the same file).
+    fn on_split_right(&mut self, _: &SplitRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.split_focused(Axis::Horizontal, window, cx);
+    }
+
+    /// Split the focused pane top↔bottom.
+    fn on_split_down(&mut self, _: &SplitDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.split_focused(Axis::Vertical, window, cx);
+    }
+
+    /// Close the focused pane (no-op when it is the only one).
+    fn on_close_pane(&mut self, _: &ClosePane, _window: &mut Window, cx: &mut Context<Self>) {
+        self.close_focused(cx);
     }
 
     // ── Test/inspection accessors ─────────────────────────────────────────────
@@ -519,11 +569,22 @@ impl SplitView {
     ///   div is rendered instead of panicking.
     /// - `Split { Horizontal, .. }` → a row flex div containing two flex-1 children.
     /// - `Split { Vertical, .. }` → a column flex div containing two flex-1 children.
-    fn render_node(&self, node: &SplitTree) -> AnyElement {
+    fn render_node(&self, node: &SplitTree, cx: &mut Context<Self>) -> AnyElement {
         match node {
             SplitTree::Leaf(id) => {
-                if let Some(pane_entity) = self.panes.get(id) {
-                    div().flex_1().child(pane_entity.clone()).into_any_element()
+                let id = *id;
+                if let Some(pane_entity) = self.panes.get(&id) {
+                    div()
+                        .flex_1()
+                        // M7: a mouse-down anywhere in the pane syncs the ABSTRACT focused pane with
+                        // the clicked GPUI pane, so Cmd-S / explorer-open target the right pane. The
+                        // inner editor/tab handlers still run (the event also bubbles to them).
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |sv, _ev, _window, cx| sv.focus_pane(id, cx)),
+                        )
+                        .child(pane_entity.clone())
+                        .into_any_element()
                 } else {
                     // Defensive: pane missing from map — render an empty placeholder.
                     div().flex_1().into_any_element()
@@ -534,8 +595,8 @@ impl SplitView {
                 first,
                 second,
             } => {
-                let first_el = self.render_node(first);
-                let second_el = self.render_node(second);
+                let first_el = self.render_node(first, cx);
+                let second_el = self.render_node(second, cx);
                 match axis {
                     Axis::Horizontal => div()
                         .flex()
@@ -564,15 +625,17 @@ impl Focusable for SplitView {
 }
 
 impl Render for SplitView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        // render_node only reads `self.panes` (no cx needed), so no borrow-split required.
-        let content = self.render_node(&self.splits.root);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = self.render_node(&self.splits.root, cx);
 
         div()
             .size_full()
             .flex()
             .track_focus(&self.focus)
             .key_context("Splits")
+            .on_action(cx.listener(Self::on_split_right))
+            .on_action(cx.listener(Self::on_split_down))
+            .on_action(cx.listener(Self::on_close_pane))
             .child(div().flex_1().child(content))
     }
 }

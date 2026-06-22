@@ -30,11 +30,19 @@ impl History {
         origin: Origin,
     ) {
         self.redo.clear();
+        // Coalesce consecutive interactive typing into one undo step, but only a *continuous* run
+        // (spec §4.5, m7): break the seam when the caret jumped between edits (two Type bursts in
+        // different regions must undo separately) or when this edit inserts a newline (Enter starts
+        // a fresh group rather than folding into the surrounding word).
         let coalesce = matches!(origin, Origin::Type)
+            && !forward.inserts_newline()
             && self
                 .undo
                 .last()
-                .map(|e| matches!(e.origin, Origin::Type))
+                .map(|e| {
+                    matches!(e.origin, Origin::Type)
+                        && e.selection_after.primary().head == selection_before.primary().head
+                })
                 .unwrap_or(false);
         if coalesce {
             if let Some(prev) = self.undo.pop() {

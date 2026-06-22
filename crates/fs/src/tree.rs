@@ -479,6 +479,42 @@ impl Workspace {
                 }
             }
         }
+
+        // Re-parent on a CROSS-DIRECTORY move (M1): a same-dir rename keeps the parent, but a move
+        // to another directory must detach `id` from its old parent and attach it to the new one —
+        // otherwise it renders nested under the old directory at the wrong depth while `node_at_path`
+        // resolves it at the new path (incremental apply != fresh rebuild). Same-dir renames (the
+        // common case, and the only in-app one) skip this block entirely.
+        if old_path.parent() != new_path.parent() {
+            // Detach from the old parent's children.
+            if let Some(old_parent_id) = self.get(id).and_then(|node| node.parent) {
+                if let Some(parent) = self.get_mut(old_parent_id) {
+                    if let Children::Loaded(ref mut ch) = parent.children {
+                        ch.retain(|&c| c != id);
+                    }
+                }
+            }
+            // Attach to the new parent when it is a known, loaded directory; otherwise the node has
+            // moved out of the visible tree — tombstone it (it reappears when that dir is expanded).
+            let new_parent = new_path
+                .parent()
+                .and_then(|p| self.node_at_path(p))
+                .filter(|np| self.get(*np).is_some_and(|n| n.children.is_loaded()));
+            match new_parent {
+                Some(np) => {
+                    if let Some(node) = self.get_mut(id) {
+                        node.parent = Some(np);
+                    }
+                    if let Some(parent) = self.get_mut(np) {
+                        if let Children::Loaded(ref mut ch) = parent.children {
+                            ch.push(id);
+                        }
+                    }
+                    self.sort_children(np);
+                }
+                None => self.remove_subtree(id),
+            }
+        }
     }
 
     // ── Remove subtree ────────────────────────────────────────────────────────
@@ -557,9 +593,16 @@ impl Workspace {
                     }
                 }
                 WatchKind::Removed => {
-                    if let Some(node_id) = self.node_at_path(&event.path) {
-                        self.remove_subtree(node_id);
-                        delta.changed = true;
+                    // M2: a delayed/duplicate `Removed` echo for a path that was removed-then-
+                    // recreated would otherwise tombstone the NEW node (unlike `Created`/`Renamed`,
+                    // a path-only `Removed` is not self-idempotent). Validate against disk truth:
+                    // only remove when the path is genuinely gone (a recreated file still `stat`s OK,
+                    // so the stale echo is a no-op and the new node survives).
+                    if self.provider.metadata(&event.path).is_err() {
+                        if let Some(node_id) = self.node_at_path(&event.path) {
+                            self.remove_subtree(node_id);
+                            delta.changed = true;
+                        }
                     }
                 }
                 WatchKind::Renamed { from, to } => {
@@ -1773,8 +1816,18 @@ mod tests {
 
     #[test]
     fn apply_events_removed_removes_node() {
-        let mut ws = events_workspace();
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.write(Path::new("/r/Cargo.toml"), b"[package]").unwrap();
+        let mut ws = Workspace::open(
+            PathBuf::from("/r"),
+            Arc::new(fs.clone()),
+            Box::new(NoIgnore),
+        );
+        ws.expand(ws.root_id()).unwrap();
 
+        // A `Removed` event means the file is actually gone on disk (the M2 guard re-stats).
+        fs.remove(Path::new("/r/Cargo.toml")).unwrap();
         let delta = ws.apply_events(&[crate::WatchEvent {
             path: PathBuf::from("/r/Cargo.toml"),
             kind: crate::WatchKind::Removed,
@@ -1785,6 +1838,102 @@ mod tests {
         assert!(
             !names.contains(&"Cargo.toml".to_string()),
             "Cargo.toml should be gone; got {names:?}"
+        );
+    }
+
+    /// M2 regression: a STALE/duplicate `Removed` echo for a path that was removed-then-recreated
+    /// must NOT tombstone the new node (the recreated file still exists on disk, so the echo is a
+    /// no-op).
+    #[test]
+    fn stale_removed_echo_does_not_tombstone_recreated_node() {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/r")).unwrap();
+        fs.write(Path::new("/r/a.txt"), b"v1").unwrap();
+        let mut ws = Workspace::open(
+            PathBuf::from("/r"),
+            Arc::new(fs.clone()),
+            Box::new(NoIgnore),
+        );
+        ws.expand(ws.root_id()).unwrap();
+
+        // Remove a.txt (real) + apply the Removed event.
+        fs.remove(Path::new("/r/a.txt")).unwrap();
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/a.txt"),
+            kind: crate::WatchKind::Removed,
+        }]);
+        // Recreate a.txt (real) + apply the Created event — a NEW node.
+        fs.write(Path::new("/r/a.txt"), b"v2").unwrap();
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/a.txt"),
+            kind: crate::WatchKind::Created,
+        }]);
+        let new_id = ws.node_at_path(Path::new("/r/a.txt"));
+        assert!(new_id.is_some(), "a.txt must be back after recreate");
+
+        // A DELAYED duplicate Removed echo (from the first delete) arrives — file exists again.
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/r/a.txt"),
+            kind: crate::WatchKind::Removed,
+        }]);
+        assert_eq!(
+            ws.node_at_path(Path::new("/r/a.txt")),
+            new_id,
+            "the stale Removed echo must NOT remove the recreated node"
+        );
+    }
+
+    /// M1 regression: a CROSS-DIRECTORY rename (a move) must re-parent the node — it keeps its
+    /// NodeId but becomes a child of the new directory at the new depth, matching a fresh rebuild.
+    #[test]
+    fn cross_dir_rename_reparents_the_node() {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/root")).unwrap();
+        fs.create_dir(Path::new("/root/src")).unwrap();
+        fs.write(Path::new("/root/src/main.rs"), b"fn main(){}")
+            .unwrap();
+        let mut ws = Workspace::open(
+            PathBuf::from("/root"),
+            Arc::new(fs.clone()),
+            Box::new(NoIgnore),
+        );
+        ws.expand(ws.root_id()).unwrap();
+        let src_id = ws.node_at_path(Path::new("/root/src")).unwrap();
+        ws.expand(src_id).unwrap();
+        let main_id = ws.node_at_path(Path::new("/root/src/main.rs")).unwrap();
+
+        // External move: /root/src/main.rs -> /root/main.rs (different parent dir).
+        fs.rename(Path::new("/root/src/main.rs"), Path::new("/root/main.rs"))
+            .unwrap();
+        ws.apply_events(&[crate::WatchEvent {
+            path: PathBuf::from("/root/src/main.rs"),
+            kind: crate::WatchKind::Renamed {
+                from: PathBuf::from("/root/src/main.rs"),
+                to: PathBuf::from("/root/main.rs"),
+            },
+        }]);
+
+        // Same NodeId, but now parented under root at depth 0 (not nested under src).
+        let node = ws.get(main_id).expect("node survives the move");
+        assert_eq!(node.path, PathBuf::from("/root/main.rs"));
+        assert_eq!(
+            node.parent,
+            Some(ws.root_id()),
+            "the moved node must be re-parented to root"
+        );
+        let row = ws
+            .flatten()
+            .into_iter()
+            .find(|r| r.id == main_id)
+            .expect("moved node is visible");
+        assert_eq!(
+            row.depth, 0,
+            "moved file renders at root depth, got {row:?}"
+        );
+        // It is no longer a child of src.
+        assert!(
+            ws.node_at_path(Path::new("/root/src/main.rs")).is_none(),
+            "old path must not resolve"
         );
     }
 

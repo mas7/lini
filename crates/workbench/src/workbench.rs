@@ -31,7 +31,7 @@ use gpui::{
     div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, IntoElement, Render,
     Subscription, Window,
 };
-use lini_fs::{FileSystemProvider, NoIgnore, Workspace};
+use lini_fs::{FileSystemProvider, GitignoreMatcher, Workspace};
 
 use crate::buffer_store::{BufferStore, SaveOutcome, WorkbenchError};
 use crate::explorer::{ExplorerEvent, ExplorerView};
@@ -91,8 +91,13 @@ impl Workbench {
         // Step 1: shared BufferStore over the provider.
         let store = cx.new(|_| BufferStore::new(provider.clone()));
 
-        // Step 2: shared Workspace (same provider) + ExplorerView.
-        let workspace = Workspace::open(root, provider, Box::new(NoIgnore));
+        // Step 2: shared Workspace (same provider) + ExplorerView. Honor the root `.gitignore`
+        // (M5) — the previous `NoIgnore` flooded every real repo with target/.git/node_modules.
+        // `GitignoreMatcher::new` returns an empty matcher when there is no `.gitignore` (so an
+        // in-memory test workspace behaves exactly as before). Root-level only for now (a
+        // documented fs limitation; nested .gitignore is a later refinement).
+        let ignore = Box::new(GitignoreMatcher::new(&root));
+        let workspace = Workspace::open(root, provider, ignore);
         let explorer = cx.new(|cx| ExplorerView::new(workspace, cx));
 
         // Step 3: SplitView backed by the same store.
@@ -116,6 +121,17 @@ impl Workbench {
                         sv.focus_active_editor(window, cx);
                     });
                 }
+                ExplorerEvent::Deleted(path) => {
+                    // Reconcile a delete (CF1): close every tab showing the deleted path (or a
+                    // descendant) across all panes, releasing the shared buffer so a later Cmd-S
+                    // cannot write it back and resurrect the file. Pruning drops the now-dead
+                    // BufferStore entry.
+                    let path = path.clone();
+                    this.splits.update(cx, |sv, cx| {
+                        sv.close_path(&path, cx);
+                    });
+                    this.store.update(cx, |s, _| s.prune_dead());
+                }
             },
         );
 
@@ -133,9 +149,10 @@ impl Workbench {
     /// Spawn the live filesystem-watcher pump. Call this ONCE, after construction — the
     /// binary does (see `crates/lini/src/main.rs`); the gpui tests deliberately do not.
     ///
-    /// It watches `root` through `provider` and forwards each [`WatchEvent`] to the
-    /// [`ExplorerView`] on the UI thread, where [`Workspace::apply_events`] reconciles it.
-    /// The echo of the explorer's own create/rename/delete is deduped there by
+    /// It watches `root` through `provider` and forwards [`WatchEvent`]s to the
+    /// [`ExplorerView`] on the UI thread — coalescing each burst into one batch (m13) so a
+    /// multi-file change is reconciled by a single [`Workspace::apply_events`] + render rather
+    /// than one per event. The echo of the explorer's own create/rename/delete is deduped there by
     /// `apply_events` idempotency, so no separate echo-suppression is needed.
     ///
     /// # Why event-driven, and why bin-only / not gpui-tested
@@ -167,23 +184,34 @@ impl Workbench {
         let explorer = self.explorer.downgrade();
         cx.spawn(async move |_this, cx| {
             loop {
-                // Block for the next event on a background thread, handing the stream in and
-                // getting it back so it survives across iterations (the std mpsc receiver is
-                // neither `Clone` nor `Sync`). The UI thread is never blocked.
-                let (returned, event) = cx
+                // Block for the next event on a background thread, then COALESCE the burst: drain
+                // everything already queued (`try_recv`) into one batch, handing the stream in and
+                // getting it back so it survives across iterations (the std mpsc receiver is neither
+                // `Clone` nor `Sync`). A multi-file change (a branch switch, a bulk save) thus costs
+                // ONE `apply_events` + flatten + render instead of N. The UI thread is never blocked,
+                // and an empty batch means the sender was dropped (shutdown). m13: this is event
+                // coalescing, not a timed debounce — a quiet-period window is intentionally not added
+                // (the drain handles the dominant burst case without a timer).
+                let (returned, batch) = cx
                     .background_executor()
                     .spawn(async move {
-                        let event = stream.recv();
-                        (stream, event)
+                        let mut batch = Vec::new();
+                        if let Some(first) = stream.recv() {
+                            batch.push(first);
+                            while let Some(next) = stream.try_recv() {
+                                batch.push(next);
+                            }
+                        }
+                        (stream, batch)
                     })
                     .await;
                 stream = returned;
-                match event {
-                    // Forward to the explorer; bail out if it has been dropped.
-                    Some(event) => {
+                match batch.is_empty() {
+                    // A non-empty batch: forward to the explorer; bail out if it has been dropped.
+                    false => {
                         if explorer
                             .update(cx, |explorer, cx| {
-                                explorer.apply_watch_events(&[event], cx);
+                                explorer.apply_watch_events(&batch, cx);
                             })
                             .is_err()
                         {
@@ -191,7 +219,7 @@ impl Workbench {
                         }
                     }
                     // The sender was dropped (watcher shut down) — stop the pump.
-                    None => break,
+                    true => break,
                 }
             }
         })
@@ -219,10 +247,15 @@ impl Workbench {
     fn on_toggle_sidebar(
         &mut self,
         _: &ToggleSidebar,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.toggle_sidebar(cx);
+        if !self.sidebar_open {
+            // Re-home focus to the workbench root when the sidebar closes, so cmd-b can reopen it —
+            // otherwise closing it orphaned the focused explorer element and the binding went dead (n1).
+            self.focus.focus(window, cx);
+        }
     }
 
     /// Action handler for [`SaveFile`] (`cmd-s`).
@@ -240,6 +273,10 @@ impl Workbench {
                 }
                 Ok(SaveOutcome::NotDirty) => {
                     // Nothing to write.
+                }
+                Ok(SaveOutcome::InFlight) => {
+                    // A write is already in flight; this save coalesced (m1). The buffer
+                    // stays dirty if it advanced, so the next Cmd-S persists the latest.
                 }
                 Ok(SaveOutcome::Conflict) => {
                     eprintln!("[lini-workbench] save: external conflict detected for {path:?}");
@@ -538,10 +575,11 @@ mod tests {
         let editor_count = lini_editor::default_keymap().len();
         let explorer_count = crate::explorer::explorer_keymap().len();
         let pane_count = crate::pane::pane_keymap().len();
+        let split_count = crate::split::splits_keymap().len();
         let workbench_own = 2; // SaveFile + ToggleSidebar
 
         let all = default_keymap();
-        let expected = editor_count + explorer_count + pane_count + workbench_own;
+        let expected = editor_count + explorer_count + pane_count + split_count + workbench_own;
         assert_eq!(
             all.len(),
             expected,

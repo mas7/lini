@@ -351,6 +351,52 @@ mod tests {
     }
 
     #[test]
+    fn caret_jump_splits_undo_steps() {
+        // m7: two Type bursts in different regions must NOT coalesce — a caret jump between them
+        // breaks the undo group, so each undoes separately (the old origin-only rule merged them).
+        use crate::{Origin, Selection, Transaction};
+        let mut b = Buffer::new("abcdef");
+        b.set_selection(Selection::cursor(1));
+        b.apply(Transaction::edit(6, 1..1, "X", Origin::Type).unwrap())
+            .unwrap(); // "aXbcdef"
+                       // Jump the caret to a different region, then type again.
+        b.set_selection(Selection::cursor(5));
+        b.apply(Transaction::edit(7, 5..5, "Y", Origin::Type).unwrap())
+            .unwrap(); // "aXbcdYef"
+        assert_eq!(b.text(), "aXbcdYef");
+        assert!(b.undo());
+        assert_eq!(
+            b.text(),
+            "aXbcdef",
+            "first undo removes only the jumped (second) edit"
+        );
+        assert!(b.undo());
+        assert_eq!(b.text(), "abcdef", "second undo removes the first edit");
+    }
+
+    #[test]
+    fn newline_breaks_undo_coalescing() {
+        // m7: an Enter starts a fresh undo group instead of folding into the surrounding typing.
+        use crate::{Origin, Transaction};
+        let mut b = Buffer::new("");
+        b.apply(Transaction::edit(0, 0..0, "a", Origin::Type).unwrap())
+            .unwrap();
+        b.apply(Transaction::edit(1, 1..1, "\n", Origin::Type).unwrap())
+            .unwrap();
+        b.apply(Transaction::edit(2, 2..2, "b", Origin::Type).unwrap())
+            .unwrap();
+        assert_eq!(b.text(), "a\nb");
+        assert!(b.undo());
+        assert_eq!(
+            b.text(),
+            "a",
+            "the newline starts a new group: the \\n and the 'b' after it undo together"
+        );
+        assert!(b.undo());
+        assert_eq!(b.text(), "", "then the initial 'a' undoes on its own");
+    }
+
+    #[test]
     fn undo_restores_selection() {
         use crate::{Origin, Selection, Transaction};
         let mut b = Buffer::new("hello");

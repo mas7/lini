@@ -39,6 +39,8 @@ pub fn default_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("right", MoveRight, Some("Editor")),
         KeyBinding::new("up", MoveUp, Some("Editor")),
         KeyBinding::new("down", MoveDown, Some("Editor")),
+        KeyBinding::new("alt-left", WordLeft, Some("Editor")),
+        KeyBinding::new("alt-right", WordRight, Some("Editor")),
         KeyBinding::new("home", LineStart, Some("Editor")),
         KeyBinding::new("end", LineEnd, Some("Editor")),
         KeyBinding::new("ctrl-home", DocStart, Some("Editor")),
@@ -149,13 +151,17 @@ pub fn line_end(buf: &Buffer, sel: &Selection) -> Selection {
     Selection::new(vec![SelectionRange { anchor: head, head }], 0)
 }
 
-/// Move the caret one row up (`delta = -1`) or down (`delta = +1`), preserving the byte-column
-/// offset within the line.  The delta magnitude is honored (e.g. `delta = -25` moves up 25 rows),
+/// Move the caret one row up (`delta = -1`) or down (`delta = +1`), preserving the **grapheme**
+/// column within the line.  The delta magnitude is honored (e.g. `delta = -25` moves up 25 rows),
 /// which makes PageUp/PageDown work correctly.  The target column is clamped to the target line's
-/// CONTENT end (before any trailing `\n`/`\r\n`), then snapped to the nearest grapheme boundary
-/// at-or-before that position so the caret never lands on a trailing newline or mid-grapheme.
-/// When `extend` is `true` the anchor is kept (shift+arrow selection); when `false` the result is
-/// a collapsed cursor.
+/// CONTENT end (before any trailing `\n`/`\r\n`) and lands on a grapheme boundary, so the caret
+/// never sits on a trailing newline or mid-grapheme.  When `extend` is `true` the anchor is kept
+/// (shift+arrow selection); when `false` the result is a collapsed cursor.
+///
+/// The column is counted in grapheme clusters, NOT bytes (m5): `Point::col` is a raw byte offset, so
+/// reusing it across lines made a single Up/Down jump several visual columns whenever the source line
+/// held multibyte text (accented Latin, CJK, emoji) — a 4-byte emoji advanced `col` by 4. Counting
+/// graphemes keeps the caret under the same on-screen cell in this monospace editor.
 ///
 /// **Goal-column memory** (remembering the *widest* column across a sequence of vertical moves
 /// through short intervening lines) is deferred to a later phase; passing through a line that is
@@ -170,6 +176,9 @@ pub fn move_vertical(buf: &Buffer, sel: &Selection, delta: isize, extend: bool) 
     } else {
         p.row + n // point_to_byte clamps the row to the last real line
     };
+    // The goal column in graphemes on the SOURCE line (byte `col` → grapheme count).
+    let source_line_start = buf.point_to_byte(lini_core::Point { row: p.row, col: 0 });
+    let goal_col = grapheme_col(buf, source_line_start, head);
     // Compute the content end of the target line (before any trailing '\n'/'\r\n') so the caret
     // cannot land on the newline character itself.  `buf.line_end(line_start)` returns the byte
     // offset immediately before the line terminator (or the document end for the last line).
@@ -178,14 +187,9 @@ pub fn move_vertical(buf: &Buffer, sel: &Selection, delta: isize, extend: bool) 
         col: 0,
     });
     let target_content_end = buf.line_end(target_line_start);
-    // Convert (target_row, same col) to a byte offset, then clamp to the content end so we never
-    // land on the newline, then snap to a grapheme boundary.
-    let raw = buf
-        .point_to_byte(lini_core::Point {
-            row: target_row,
-            col: p.col,
-        })
-        .min(target_content_end);
+    // Walk `goal_col` graphemes into the target line, clamped to its content end. The result is
+    // already grapheme-aligned, but clip defensively.
+    let raw = byte_at_grapheme_col(buf, target_line_start, target_content_end, goal_col);
     let new_head = buf.clip_to_grapheme(raw);
     if extend {
         Selection::new(
@@ -204,6 +208,39 @@ pub fn move_vertical(buf: &Buffer, sel: &Selection, delta: isize, extend: bool) 
             0,
         )
     }
+}
+
+/// Grapheme column of `byte` within its line: the number of grapheme clusters between `line_start`
+/// and `byte`. Used by [`move_vertical`] to preserve the visual column across lines (m5).
+fn grapheme_col(buf: &Buffer, line_start: usize, byte: usize) -> usize {
+    let mut at = line_start;
+    let mut col = 0;
+    while at < byte {
+        let next = buf.next_grapheme_boundary(at);
+        if next <= at {
+            break; // defensive: never loop on a non-advancing boundary
+        }
+        at = next;
+        col += 1;
+    }
+    col
+}
+
+/// The byte offset `col` graphemes into the line starting at `line_start`, clamped to `content_end`
+/// (the line's content end, before any trailing newline). The inverse of [`grapheme_col`] (m5).
+fn byte_at_grapheme_col(buf: &Buffer, line_start: usize, content_end: usize, col: usize) -> usize {
+    let mut at = line_start;
+    for _ in 0..col {
+        if at >= content_end {
+            return content_end;
+        }
+        let next = buf.next_grapheme_boundary(at);
+        if next > content_end || next <= at {
+            return content_end.min(next.max(at));
+        }
+        at = next;
+    }
+    at.min(content_end)
 }
 
 /// Extend the selection one grapheme to the left (keep anchor, move head).  Used by SelectLeft;
@@ -415,24 +452,23 @@ mod tests {
 
     #[test]
     fn vertical_motion_lands_on_grapheme_boundary() {
-        // Row 0: "a😀b" (a=1 byte, 😀=4 bytes, b=1 byte → 6 bytes total)
+        // Row 0: "a😀b" (a=1 byte, 😀=4 bytes, b=1 byte → 6 bytes, 3 graphemes)
         // Row 1: "abcdef" (all single-byte)
-        // Caret at row 1, col 3 (byte 10 = 'd'); moving up should land at col 3 on row 0.
-        // Col 3 on row 0 = start byte 3 = mid-emoji (byte offset 3 within the emoji).
-        // clip_to_grapheme(3) should snap back to byte 1 (start of 'a' → actually it snaps to
-        // the boundary *at or before* the offset: the emoji starts at byte 1, so boundary 1).
+        // Caret at row 1, grapheme col 3 (byte 10 = 'd'); moving up lands at grapheme col 3 of row 0.
         let b = Buffer::new("a😀b\nabcdef");
-        // Row 0 bytes:  0='a', 1..4='😀' (4 bytes, boundaries 0,1,5), 5='b' → len=6, row ends at \n byte 6
-        // Row 1 starts at byte 7.
-        // col 3 on row 1 = byte 7+3 = 10 = 'd'
+        // Row 0 bytes:  0='a', 1..4='😀' (boundaries 0,1,5), 5='b' → len 6, row ends at '\n' byte 6.
+        // Row 0 graphemes: col0='a'@0, col1='😀'@1, col2='b'@5, col3=end@6.
+        // Row 1 starts at byte 7; grapheme col 3 = byte 10 ('d').
         let sel = Selection::cursor(10);
         let next = move_vertical(&b, &sel, -1, false);
-        // col 3 on row 0: point_to_byte({row:0, col:3}) = byte 3 (mid-😀 at byte offset 3 within the line? no:
-        // col is the byte offset within the line, so byte 0+3 = 3 (absolute)).
-        // clip_to_grapheme(3) → mid-😀 → snaps to boundary 1.
-        assert_eq!(next.primary().head, 1);
-        // Verify it IS a grapheme boundary by checking the next move is correct.
-        assert!(next.primary().head <= b.len_bytes());
+        // Grapheme col 3 on row 0 is the content end (after 'b') = byte 6 — a grapheme boundary, never
+        // mid-emoji. (Byte-column motion would have landed at byte 3, mid-😀, clamped down to byte 1.)
+        assert_eq!(next.primary().head, 6);
+        assert_eq!(
+            b.clip_to_grapheme(next.primary().head),
+            next.primary().head,
+            "result must be a grapheme boundary"
+        );
     }
 
     // ── Fix 1 tests: move_vertical honors the delta magnitude ────────────────
@@ -462,6 +498,23 @@ mod tests {
     }
 
     // ── Fix 2 tests: move_vertical clamps to content end, not past the '\n' ──
+
+    #[test]
+    fn move_vertical_grapheme_column_not_byte_column() {
+        // "é\nabcdef" — "é" is 2 bytes (1 grapheme). The caret sits at the END of row 0 (byte 2,
+        // grapheme column 1). Moving DOWN must land at grapheme column 1 of row 1 — byte 4, just
+        // after 'a' — NOT at byte column 2 (byte 5, after 'b'), which is where reusing the raw byte
+        // column would wrongly place it (m5).
+        let b = Buffer::new("é\nabcdef");
+        // byte 0-1: "é"  byte 2: '\n'  byte 3:'a' 4:'b' 5:'c' 6:'d' 7:'e' 8:'f'
+        let sel = Selection::cursor(2); // end of row 0's content
+        let next = move_vertical(&b, &sel, 1, false);
+        assert_eq!(
+            next.primary().head,
+            4,
+            "down from grapheme col 1 must land after 'a' (byte 4), not after 'b' (byte 5)"
+        );
+    }
 
     #[test]
     fn move_vertical_onto_shorter_non_last_line_stays_before_newline() {

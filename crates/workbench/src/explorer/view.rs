@@ -84,6 +84,10 @@ pub enum ExplorerOpError {
 pub enum ExplorerEvent {
     /// The user confirmed a file selection; the workbench should open this path.
     OpenPath(std::path::PathBuf),
+    /// The user deleted this path (a file, or a directory and everything under it). The workbench
+    /// must reconcile: close any tab showing it (or a descendant) and drop the matching open
+    /// buffer, so a later save cannot resurrect the deleted file (CF1).
+    Deleted(std::path::PathBuf),
 }
 
 // ── ExplorerView ──────────────────────────────────────────────────────────────
@@ -187,6 +191,10 @@ impl ExplorerView {
         }
 
         self.rows_cache = Rc::new(filtered);
+        // Re-clamp scroll: when the row list shrinks (filter / delete / collapse / watcher-remove)
+        // below the current offset, `scroll_top_rows >= row_count` makes `visible_rows` yield an
+        // empty window and the panel renders fully BLANK (M4). Pull the offset back into range.
+        self.scroll_top_rows = self.clamp_scroll(self.scroll_top_rows);
     }
 
     // ── Filter ────────────────────────────────────────────────────────────────
@@ -315,18 +323,26 @@ impl ExplorerView {
         let sel = self
             .selected
             .ok_or_else(|| FsError::NotFound(std::path::PathBuf::new()))?;
+        // Capture the path BEFORE removal so the workbench can reconcile open tabs / the
+        // BufferStore (CF1): otherwise a deleted-but-still-open file's buffer survives and a
+        // later Cmd-S writes it back, resurrecting the file on disk.
+        let deleted_path = self.workspace.get(sel).map(|n| n.path.clone());
         self.workspace.remove(sel)?;
         self.rebuild_rows();
         cx.notify();
+        if let Some(path) = deleted_path {
+            cx.emit(ExplorerEvent::Deleted(path));
+        }
         Ok(())
     }
 
     /// Apply a batch of [`WatchEvent`]s from the OS watcher, rebuild the row
     /// cache, and call `cx.notify()`.
     ///
-    /// This is the **seam** the live watcher-event pump (Task 16) will drive:
-    /// the pump receives debounced events from the background `WatchStream`
-    /// thread, crosses to the UI thread, and calls this method. It is also used
+    /// This is the **seam** the live watcher-event pump drives: the pump blocks for
+    /// the next event on the background `WatchStream` thread, drains the rest of the
+    /// burst into one batch (coalescing — see [`crate::Workbench::start_file_watcher`]),
+    /// crosses to the UI thread, and calls this method ONCE per burst. It is also used
     /// in tests to inject synthetic events (external changes, echo verification).
     ///
     /// Explorer-initiated mutations (create/rename/delete) already route through
@@ -334,6 +350,18 @@ impl ExplorerView {
     /// same paths is deduped by `apply_events` idempotency — no separate
     /// echo-suppression mechanism is needed or used.
     pub fn apply_watch_events(&mut self, events: &[WatchEvent], cx: &mut Context<Self>) {
+        // Self-heal an empty explorer (m12). The root is never a selectable row, so
+        // it can never be deliberately collapsed — an unexpanded root can only mean
+        // the open-time `expand` failed (a transient read error, a permission since
+        // granted). Without this retry the explorer would stay permanently empty,
+        // because `apply_events` can't load children into a root it never expanded.
+        // Any watcher activity now re-attempts the expand.
+        let root = self.workspace.root_id();
+        if !self.workspace.is_expanded(root) {
+            if let Err(e) = self.workspace.expand(root) {
+                eprintln!("explorer: root re-expand on watch event failed: {e}");
+            }
+        }
         self.workspace.apply_events(events);
         self.rebuild_rows();
         cx.notify();
@@ -508,6 +536,7 @@ impl ExplorerView {
             Some(child) => {
                 // Already expanded: move to first child.
                 self.selected = Some(child);
+                self.ensure_selected_visible();
                 cx.notify();
             }
             None => {
@@ -541,6 +570,7 @@ impl ExplorerView {
                 let parent_visible = self.rows_cache.iter().any(|r| r.id == parent);
                 if parent_visible {
                     self.selected = Some(parent);
+                    self.ensure_selected_visible();
                     cx.notify();
                 }
             }
@@ -637,8 +667,9 @@ impl ExplorerView {
         self.selected = Some(id);
 
         match self.workspace.get(id).map(|n| n.kind) {
-            // A directory toggles on a single click (standard tree behavior).
-            Some(FileKind::Dir) => {
+            // A directory toggles on the FIRST press only; gating to click_count == 1 stops a
+            // double-click from toggling twice (expand-then-collapse flicker, m10).
+            Some(FileKind::Dir) if ev.click_count == 1 => {
                 if let Err(e) = self.workspace.toggle(id) {
                     eprintln!("explorer: toggle failed: {e}");
                 }
@@ -777,7 +808,8 @@ mod tests {
         {
             let opens = opens.clone();
             vcx.update(|_window, app| {
-                // `ExplorerEvent` has a single variant (`OpenPath`), so every event is an open.
+                // This test only drives clicks (which emit `OpenPath`, never `Deleted`), so every
+                // event observed here is an open.
                 app.subscribe(&view, move |_e, _ev: &ExplorerEvent, _app| {
                     *opens.borrow_mut() += 1;
                 })
@@ -994,6 +1026,7 @@ mod tests {
             ExplorerEvent::OpenPath(path) => {
                 assert_eq!(path, &file_path, "emitted path must match the file's path");
             }
+            other => panic!("expected OpenPath, got {other:?}"),
         }
     }
 
@@ -1222,6 +1255,44 @@ mod tests {
         assert_eq!(count, 1, "exactly one z.rs row after echo");
     }
 
+    /// m12: when the open-time root expand fails (here `/root` doesn't exist yet),
+    /// the explorer starts empty but must self-heal — once the directory becomes
+    /// readable and any watch event arrives, the retry in `apply_watch_events`
+    /// re-expands the root and the tree populates instead of staying empty forever.
+    #[gpui::test]
+    fn empty_root_self_heals_on_watch_event(cx: &mut gpui::TestAppContext) {
+        let fs = InMemoryFs::new();
+        let fs_clone = fs.clone();
+        // `/root` deliberately does not exist yet → the initial expand fails.
+        let ws = Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore));
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        assert_eq!(
+            view.read_with(cx, |v, _| v.rows().len()),
+            0,
+            "explorer must start empty when the open-time expand fails"
+        );
+
+        // The directory becomes readable and a file appears.
+        fs_clone.create_dir(Path::new("/root")).unwrap();
+        fs_clone.write(Path::new("/root/a.rs"), b"").unwrap();
+
+        view.update(cx, |v, cx| {
+            v.apply_watch_events(
+                &[WatchEvent {
+                    path: std::path::PathBuf::from("/root/a.rs"),
+                    kind: WatchKind::Created,
+                }],
+                cx,
+            );
+        });
+
+        assert!(
+            view.read_with(cx, |v, _| v.rows().iter().any(|r| r.name == "a.rs")),
+            "explorer must self-heal and show a.rs after the watch event"
+        );
+    }
+
     /// An external event (path not created by any op) merges into the tree.
     #[gpui::test]
     fn external_event_merges_into_view(cx: &mut gpui::TestAppContext) {
@@ -1250,6 +1321,54 @@ mod tests {
             found,
             "external.rs must appear after external Created event"
         );
+    }
+
+    /// m13: the watcher pump coalesces a burst into a single `apply_watch_events` call carrying many
+    /// events. This guards that batch contract: several Created events applied in ONE call all land.
+    #[gpui::test]
+    fn coalesced_burst_applies_every_event(cx: &mut gpui::TestAppContext) {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/root")).unwrap();
+        let fs_clone = fs.clone();
+        let ws = Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore));
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        // A bulk change (e.g. a branch switch) writes several files; the provider sees them all.
+        for name in ["x.rs", "y.rs", "z.rs"] {
+            fs_clone
+                .write(Path::new(&format!("/root/{name}")), b"")
+                .unwrap();
+        }
+
+        // The pump would deliver these as ONE coalesced batch — apply them in a single call.
+        view.update(cx, |v, cx| {
+            v.apply_watch_events(
+                &[
+                    WatchEvent {
+                        path: std::path::PathBuf::from("/root/x.rs"),
+                        kind: WatchKind::Created,
+                    },
+                    WatchEvent {
+                        path: std::path::PathBuf::from("/root/y.rs"),
+                        kind: WatchKind::Created,
+                    },
+                    WatchEvent {
+                        path: std::path::PathBuf::from("/root/z.rs"),
+                        kind: WatchKind::Created,
+                    },
+                ],
+                cx,
+            );
+        });
+
+        let names: Vec<String> =
+            view.read_with(cx, |v, _| v.rows().iter().map(|r| r.name.clone()).collect());
+        for name in ["x.rs", "y.rs", "z.rs"] {
+            assert!(
+                names.iter().any(|n| n == name),
+                "{name} must appear after the coalesced burst; got {names:?}"
+            );
+        }
     }
 
     /// `reveal` expands ancestors and selects the target node.
