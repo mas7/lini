@@ -21,7 +21,10 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::SystemTime,
 };
 
@@ -68,6 +71,12 @@ pub enum SaveOutcome {
     Conflict,
     /// The document was not dirty; no write was performed.
     NotDirty,
+    /// A write for this file is already in flight; this save was coalesced and did
+    /// nothing (m1 single-flight). The buffer stays dirty if it advanced past the
+    /// in-flight write, so the next save persists the latest content. This prevents
+    /// two overlapping detached writes from racing and leaving the older bytes on
+    /// disk while the document reports clean.
+    InFlight,
 }
 
 // ── DiskBaseline ─────────────────────────────────────────────────────────────
@@ -110,6 +119,12 @@ struct OpenEntry {
     /// `None` baseline means "skip conflict check" (e.g. metadata was not
     /// available at open time).
     disk_baseline: Arc<Mutex<Option<DiskBaseline>>>,
+    /// Single-flight guard (m1): `true` while a background write for this entry is
+    /// dispatched but not yet complete. A second `save` flips this and finds it
+    /// already set, so it coalesces (returns [`SaveOutcome::InFlight`]) instead of
+    /// spawning a second detached write that could land out of order and clobber
+    /// the newer bytes. Cleared by the write task's completion.
+    writing: Arc<AtomicBool>,
 }
 
 // ── BufferStore ───────────────────────────────────────────────────────────────
@@ -219,6 +234,7 @@ impl BufferStore {
                 line_ending,
                 language,
                 disk_baseline: Arc::new(Mutex::new(baseline)),
+                writing: Arc::new(AtomicBool::new(false)),
             },
         );
 
@@ -289,12 +305,14 @@ impl BufferStore {
     /// # Flow
     ///
     /// 1. Resolve the canonical key; error if not open ([`WorkbenchError::NotOpen`]).
-    /// 2. **Conflict check**: read current on-disk metadata and compare to the stored
+    /// 2. If the document is not dirty, return [`SaveOutcome::NotDirty`] early. This
+    ///    precedes the conflict check (m2): a clean buffer has nothing to write, so an
+    ///    external change underneath it is not a conflict.
+    /// 3. **Conflict check**: read current on-disk metadata and compare to the stored
     ///    [`DiskBaseline`].  If the file has been externally modified (len or mtime
     ///    changed) return [`SaveOutcome::Conflict`] **without writing** (D11 no-clobber).
     ///    If metadata cannot be read (e.g. the file was deleted), skip the check and
     ///    proceed to write.
-    /// 3. If the document is not dirty, return [`SaveOutcome::NotDirty`] early.
     /// 4. Serialize `snapshot.text()` with the entry's detected [`LineEnding`] — LF
     ///    internal → CRLF on disk for Windows files, LF on disk for Unix files.
     /// 5. **Dispatch the write off-thread**: spawn `provider.write` on the background
@@ -341,7 +359,16 @@ impl BufferStore {
             .upgrade()
             .ok_or_else(|| WorkbenchError::NotOpen(key.clone()))?;
 
-        // Step 2: conflict check — compare current on-disk metadata to the baseline.
+        // Step 2: early-return when not dirty. This MUST precede the conflict check
+        // (m2): a clean buffer has nothing to write, so an external change to the
+        // file underneath it is not a save conflict — it's simply "nothing to do".
+        // Checking conflict first would spuriously report `Conflict` for a buffer the
+        // user never edited (and still write nothing either way).
+        if !cx.read_entity(&doc_entity, |d, _| d.is_dirty()) {
+            return Ok(SaveOutcome::NotDirty);
+        }
+
+        // Step 3: conflict check — compare current on-disk metadata to the baseline.
         // A missing current metadata (file deleted) or an absent baseline both mean
         // "nothing to compare against" → proceed to write.
         let current_meta = self.provider.metadata(&key).ok();
@@ -356,9 +383,15 @@ impl BufferStore {
             return Ok(SaveOutcome::Conflict);
         }
 
-        // Step 3: early-return when not dirty.
-        if !cx.read_entity(&doc_entity, |d, _| d.is_dirty()) {
-            return Ok(SaveOutcome::NotDirty);
+        // Step 3.5: single-flight gate (m1). If a background write for this entry is
+        // already in flight, coalesce: do NOT spawn a second detached write. Two
+        // concurrent writes can land in either order on the background executor, so a
+        // later-dispatched (newer) write could be overtaken by an earlier one, leaving
+        // the OLDER bytes on disk while the doc reports clean. By writing at most one at
+        // a time and leaving the buffer dirty when it advanced, the latest content is
+        // persisted by the next save instead of being silently lost.
+        if entry.writing.swap(true, Ordering::AcqRel) {
+            return Ok(SaveOutcome::InFlight);
         }
 
         // Step 4: snapshot + serialize with the file's original line-ending. This
@@ -381,6 +414,7 @@ impl BufferStore {
         // executor; on success we hop back to the UI thread to clear dirty + baseline.
         let provider = Arc::clone(&self.provider);
         let baseline = Arc::clone(&entry.disk_baseline);
+        let writing = Arc::clone(&entry.writing);
         let doc = doc_entity.downgrade();
         let write_key = key.clone();
         cx.spawn(async move |cx| {
@@ -409,6 +443,9 @@ impl BufferStore {
                 // (version > saved_at_version) correctly keeps the buffer dirty.
                 let _ = doc.update(cx, |d, _| d.mark_saved(saved_at_version));
             }
+            // Release the single-flight slot (m1) whether or not the write succeeded, so a
+            // failed write doesn't wedge the file as permanently un-saveable.
+            writing.store(false, Ordering::Release);
         })
         .detach();
 
@@ -980,6 +1017,62 @@ mod tests {
         );
     }
 
+    /// m1 single-flight: a save dispatched while a write is still in flight must coalesce
+    /// (return `InFlight`) instead of spawning a second racing write. The buffer stays
+    /// dirty, and the next save persists the latest content — nothing is lost or clobbered.
+    #[gpui::test]
+    fn overlapping_save_coalesces_single_flight(cx: &mut gpui::TestAppContext) {
+        let fs = Arc::new(InMemoryFs::new());
+        seed(&fs, "/r/a.txt", "hello\n");
+
+        let mut store = make_store(Arc::clone(&fs));
+        let entity = store.open(Path::new("/r/a.txt"), cx).unwrap();
+
+        // First edit + save: write task spawned, NOT yet parked (the slot is now taken).
+        make_dirty(&entity, cx);
+        let first = cx
+            .update(|app| store.save(Path::new("/r/a.txt"), app))
+            .unwrap();
+        assert!(matches!(first, SaveOutcome::Saved), "first save: {first:?}");
+
+        // A second edit, then a second save BEFORE the first write lands. The single-flight
+        // gate must coalesce it (no second detached write) rather than race the first.
+        make_dirty(&entity, cx);
+        let second = cx
+            .update(|app| store.save(Path::new("/r/a.txt"), app))
+            .unwrap();
+        assert!(
+            matches!(second, SaveOutcome::InFlight),
+            "overlapping save must coalesce to InFlight, got {second:?}"
+        );
+
+        // Let the first write land and release the slot. The doc stays dirty (v2 > v1).
+        cx.run_until_parked();
+        assert!(
+            entity.read_with(cx, |d, _| d.is_dirty()),
+            "buffer must remain dirty after a coalesced save (latest edit not yet written)"
+        );
+
+        // The slot is free again: the next save persists the latest content.
+        let third = cx
+            .update(|app| store.save(Path::new("/r/a.txt"), app))
+            .unwrap();
+        assert!(matches!(third, SaveOutcome::Saved), "third save: {third:?}");
+        cx.run_until_parked();
+
+        assert!(
+            !entity.read_with(cx, |d, _| d.is_dirty()),
+            "buffer must be clean once the latest content is persisted"
+        );
+        // Disk must hold the final buffer content, never an older-bytes clobber.
+        let on_disk = match fs.read(Path::new("/r/a.txt")).unwrap() {
+            lini_fs::FileRead::Text(t) => t,
+            lini_fs::FileRead::Large { .. } => panic!("unexpected Large"),
+        };
+        let buf = entity.read_with(cx, |d, _| d.snapshot().text());
+        assert_eq!(on_disk, buf, "disk must match the latest buffer content");
+    }
+
     #[gpui::test]
     fn external_change_returns_conflict(cx: &mut gpui::TestAppContext) {
         let fs = Arc::new(InMemoryFs::new());
@@ -1015,6 +1108,31 @@ mod tests {
         assert_eq!(
             on_disk, "externally changed!\n",
             "conflict must not clobber the externally-changed content"
+        );
+    }
+
+    /// m2 regression: a CLEAN buffer over an externally-changed file must report `NotDirty`,
+    /// not `Conflict`. The user never edited it, so there is nothing to write and nothing to
+    /// clobber — the old check ordering raised a spurious conflict.
+    #[gpui::test]
+    fn clean_buffer_over_changed_file_is_not_dirty(cx: &mut gpui::TestAppContext) {
+        let fs = Arc::new(InMemoryFs::new());
+        seed(&fs, "/r/a.txt", "original\n");
+
+        let mut store = make_store(Arc::clone(&fs));
+        let _entity = store.open(Path::new("/r/a.txt"), cx).unwrap();
+
+        // Do NOT make the buffer dirty. Change the file underneath it externally.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        fs.write(Path::new("/r/a.txt"), b"externally changed!\n")
+            .unwrap();
+
+        let outcome = cx
+            .update(|app| store.save(Path::new("/r/a.txt"), app))
+            .unwrap();
+        assert!(
+            matches!(outcome, SaveOutcome::NotDirty),
+            "a clean buffer must report NotDirty, not Conflict, got {outcome:?}"
         );
     }
 

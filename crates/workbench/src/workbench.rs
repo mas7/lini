@@ -251,6 +251,10 @@ impl Workbench {
                 Ok(SaveOutcome::NotDirty) => {
                     // Nothing to write.
                 }
+                Ok(SaveOutcome::InFlight) => {
+                    // A write is already in flight; this save coalesced (m1). The buffer
+                    // stays dirty if it advanced, so the next Cmd-S persists the latest.
+                }
                 Ok(SaveOutcome::Conflict) => {
                     eprintln!("[lini-workbench] save: external conflict detected for {path:?}");
                 }
