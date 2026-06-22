@@ -21,19 +21,23 @@ debounces keystrokes, and epoch-supersedes stale results via the `SearchToken` (
 
 ## Public API contract
 
-*(Filled in Task 2 — types + FuzzyMatcher; Task 3 — ContentSearch; Task 4 — candidate
-enumeration.  This section MUST be updated in the same commit as each new public item.)*
+*(Task 2 LANDED — types + FuzzyMatcher shipped.  Task 3 — ContentSearch; Task 4 — candidate
+enumeration still pending.  This section MUST be updated in the same commit as each new public item.)*
 
-Reserved surface for Tasks 2–4:
+### Task 2 — shipped (`crates/search/src/{types.rs, fuzzy.rs}`)
 
 - `Query { pattern: String, kind: QueryKind }` / `QueryKind::{Literal, Word, Regex}`
-- `SearchOpts { case_sensitive: bool, gitignore: bool, include_globs, exclude_globs }`
-- `Match { path: PathBuf, line: u32, col: u32, byte_range: Range<usize>, line_text: String }`
-- `Candidate { id: u32, text: String }` / `Scored { candidate_id: u32, score: u32, match_indices: Vec<u32> }`
-- `SearchToken` — cheap clonable cancel/epoch token (`Arc<AtomicBool>` + monotonic `epoch: u64`)
-- `SearchError` — `thiserror` enum covering `Regex`, `Glob`, `Walk`, `Io` variants; never panics
-- `FuzzyMatcher::match(candidates: &[Candidate], pattern: &str) -> Vec<Scored>` — pure, no disk
-- `ContentSearch::run(root, query, opts, token, sink)` — blocking; workbench spawns off-thread
+- `SearchOpts { case_sensitive: bool, gitignore: bool /* default true — D9 */, include_globs: Vec<String>, exclude_globs: Vec<String> }` — `Default` impl sets `gitignore: true`
+- `Match { path: PathBuf, line: u32, col: u32, byte_range: Range<usize>, line_text: String }` — `line`/`col` are 1-based
+- `Candidate { id: u32, text: String }` — opaque; ids must be unique and stable within a set
+- `Scored { candidate_id: u32, score: u32, match_indices: Vec<u32> }` — `match_indices` are UTF-32 char positions, in-range and strictly increasing
+- `SearchToken { epoch: u64 }` — cheap clonable cancel/epoch token (`Arc<AtomicBool>` + `epoch: u64`); `SearchToken::new(epoch)`, `cancel()`, `is_cancelled()`
+- `SearchError` — `thiserror` enum: `Regex(regex::Error)`, `Glob(String)`, `Walk(String)`, `Io(std::io::Error)`; never panics
+- **`FuzzyMatcher::match_candidates(candidates: &[Candidate], pattern: &str) -> Vec<Scored>`** — pure, no disk; empty pattern returns all in input order; non-empty returns matches sorted descending score then ascending `candidate_id`; `match_indices` strictly increasing and in-range
+
+### Tasks 3–4 — pending
+
+- `ContentSearch::run(root: &Path, query: &Query, opts: SearchOpts, token: &SearchToken, sink: &mut dyn FnMut(Vec<Match>))` — blocking; workbench spawns off-thread
 - `file_candidates(ws: &fs::Workspace) -> Vec<Candidate>` — pure over the in-memory Workspace tree
 
 ## Allowed dependencies
