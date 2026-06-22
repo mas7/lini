@@ -4,7 +4,14 @@
 use std::process::{Command, ExitCode};
 
 /// Library crates the coverage gate applies to (must stay GPU-free / headless).
-const PURE_CRATES: &[&str] = &["core", "text", "syntax", "search", "config", "commands"];
+///
+/// `fs` is included: although its `LocalFs` adapter does real `std::fs`/`notify`/`trash` IO, that
+/// surface is exercised by `tempfile` fixtures + a real `watch` integration test, and the crate as a
+/// whole clears the 90% line bar (its pure tree/diff model is oracle-proptested). It is GPU-free and
+/// headless like the other pure crates.
+const PURE_CRATES: &[&str] = &[
+    "core", "text", "fs", "config", "syntax", "search", "commands",
+];
 
 /// Run the coverage gate. Returns SUCCESS if all present pure crates meet 90% (or none exist yet).
 pub fn run(root: &std::path::Path) -> ExitCode {
