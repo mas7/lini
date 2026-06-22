@@ -18,7 +18,7 @@ use std::path::Path;
 
 use gpui::{
     actions, div, prelude::*, App, Context, Entity, FocusHandle, Focusable, IntoElement,
-    KeyBinding, Render, Window,
+    KeyBinding, Render, Subscription, Window,
 };
 use lini_config::default_dark_theme;
 use lini_editor::{Document, EditorView};
@@ -57,6 +57,12 @@ pub(crate) struct TabItem {
     pub(crate) doc: Entity<Document>,
     /// The editor surface for this tab.
     pub(crate) editor: Entity<EditorView>,
+    /// The document-observe subscription that re-renders the pane on edits (m11).
+    /// Held here — not detached — so it is dropped when this tab closes. Detaching
+    /// it would Pane-scope the observer: with the document kept alive by a sibling
+    /// pane in a split, every close+reopen would add another live observer (the
+    /// pane would fire N `notify`s per edit, unbounded).
+    _observer: Subscription,
 }
 
 // ── Pane ──────────────────────────────────────────────────────────────────────
@@ -75,6 +81,11 @@ pub struct Pane {
     pub(crate) active: Option<usize>,
     /// Keyboard focus handle (minted once in [`Pane::new`]).
     focus: FocusHandle,
+    /// Test-only counter: how many times a tab's document-observe callback has fired.
+    /// gpui coalesces the downstream `notify` per entity per cycle, so the leaked-observer
+    /// regression (m11) is only observable by counting the callback itself, not renders.
+    #[cfg(test)]
+    observe_fires: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 impl Pane {
@@ -88,7 +99,15 @@ impl Pane {
             tabs: Vec::new(),
             active: None,
             focus: cx.focus_handle(),
+            #[cfg(test)]
+            observe_fires: std::rc::Rc::new(std::cell::Cell::new(0)),
         }
+    }
+
+    /// Test-only: total document-observe callback firings across this pane's tabs.
+    #[cfg(test)]
+    pub(crate) fn observe_fires(&self) -> usize {
+        self.observe_fires.get()
     }
 
     /// Open the file at `path` in this pane, or activate the existing tab if already
@@ -130,13 +149,22 @@ impl Pane {
             EditorView::with_language(doc.clone(), language, default_dark_theme(), window, cx)
         });
 
-        // Observe the document so any edit triggers a re-render of the pane.
-        cx.observe(&doc, |_, _, cx| cx.notify()).detach();
+        // Observe the document so any edit triggers a re-render of the pane. The
+        // subscription is stored on the TabItem (NOT detached) so it is dropped when
+        // the tab closes — otherwise it leaks one observer per close+reopen (m11).
+        #[cfg(test)]
+        let fires = std::rc::Rc::clone(&self.observe_fires);
+        let observer = cx.observe(&doc, move |_pane, _doc, cx| {
+            #[cfg(test)]
+            fires.set(fires.get() + 1);
+            cx.notify();
+        });
 
         self.tabs.push(TabItem {
             path: path.to_path_buf(),
             doc,
             editor,
+            _observer: observer,
         });
         self.active = Some(self.tabs.len() - 1);
         cx.notify();
@@ -506,5 +534,62 @@ mod tests {
             pane.read_with(vcx, |p, cx| p.tab_is_dirty(0, cx)),
             "tab must be dirty after editing the document"
         );
+    }
+
+    /// m11: the per-document observe subscription is owned by the `TabItem`, so it is
+    /// dropped when the tab closes. Closing + reopening a file that another handle keeps
+    /// alive (the split case — `BufferStore` dedups to one entity) must NOT accumulate
+    /// observers: every edit fires exactly one callback regardless of how many
+    /// close+reopen cycles preceded it. The old `.detach()` leaked one observer per cycle.
+    #[gpui::test]
+    fn observer_does_not_leak_across_close_reopen(cx: &mut gpui::TestAppContext) {
+        use lini_text::{Origin, Transaction};
+
+        let fs = seed_fs();
+        let store = make_store_cx(fs, cx);
+
+        let (pane, vcx) = cx.add_window_view(|window, cx| {
+            let mut p = Pane::new(store.clone(), cx);
+            p.open(Path::new("/r/a.rs"), window, cx).unwrap();
+            p
+        });
+
+        // Hold a strong handle to the shared document so it survives paneA's close+reopen,
+        // exactly as a sibling pane in a split would (both panes observe one entity).
+        let doc = pane.read_with(vcx, |p, _| p.tab_doc(0).unwrap());
+
+        // Edit the shared doc and notify, mirroring the editor's edit→notify path; then
+        // let effects flush so the pane's observer runs.
+        let edit = |vcx: &mut gpui::VisualTestContext| {
+            doc.update(vcx, |d, c| {
+                let len = d.snapshot().len_bytes();
+                let tx = Transaction::edit(len, len..len, "x", Origin::Type).unwrap();
+                d.apply(tx).unwrap();
+                c.notify();
+            });
+            vcx.run_until_parked();
+        };
+
+        edit(vcx);
+        assert_eq!(
+            pane.read_with(vcx, |p, _| p.observe_fires()),
+            1,
+            "the first edit must fire the single live observer once"
+        );
+
+        // Close + reopen repeatedly. The doc stays alive via `doc`, so reopen dedups to
+        // the same entity. Each edit must add EXACTLY ONE firing — a leak would over-count.
+        for expected in 2..=4 {
+            pane.update(vcx, |p, cx| p.close(0, cx));
+            pane.update_in(vcx, |p, window, cx| {
+                p.open(Path::new("/r/a.rs"), window, cx).unwrap()
+            });
+            edit(vcx);
+            assert_eq!(
+                pane.read_with(vcx, |p, _| p.observe_fires()),
+                expected,
+                "each edit must fire exactly one observer; a leaked observer would over-count"
+            );
+        }
     }
 }
