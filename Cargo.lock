@@ -3016,9 +3016,9 @@ dependencies = [
  "anyhow",
  "gpui",
  "gpui_platform",
- "lini-config",
- "lini-editor",
- "lini-syntax",
+ "lini-fs",
+ "lini-workbench",
+ "tempfile",
 ]
 
 [[package]]

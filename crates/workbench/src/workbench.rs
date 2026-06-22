@@ -33,7 +33,7 @@ use gpui::{
 };
 use lini_fs::{FileSystemProvider, NoIgnore, Workspace};
 
-use crate::buffer_store::{BufferStore, SaveOutcome};
+use crate::buffer_store::{BufferStore, SaveOutcome, WorkbenchError};
 use crate::explorer::{ExplorerEvent, ExplorerView};
 use crate::keymap::{SaveFile, ToggleSidebar};
 use crate::split::SplitView;
@@ -242,6 +242,22 @@ impl Workbench {
                 }
             }
         }
+    }
+
+    /// Open `path` in the currently focused pane.
+    ///
+    /// Delegates to [`SplitView::open_in_focused`].  The binary calls this once
+    /// immediately after construction when the user passes a single-file path argument.
+    /// Returns an error when the file cannot be read or the provider signals a problem;
+    /// the caller is responsible for surface-level error reporting (e.g. `eprintln!`).
+    pub fn open_path(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), WorkbenchError> {
+        self.splits
+            .update(cx, |sv, cx| sv.open_in_focused(path, window, cx))
     }
 
     // ── Test accessors ─────────────────────────────────────────────────────────

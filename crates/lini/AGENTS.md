@@ -2,32 +2,36 @@
 
 ## Purpose
 
-The Lini binary (L6): the thin entry point that boots the GPUI application, opens the editor window,
-and mounts an `EditorView` over one `Document`. It owns process startup, window options, and the
-dev-only CLI file-load (a `std::fs` read into the buffer to exercise the perf gate on a real large
-file). It does NOT own editor logic, layout, input translation, or any file-management UI (the
-explorer/tabs are Phase 4; the production `fs` provider is Phase 4).
+The Lini binary (L6): the thin entry point that boots the GPUI application, opens a window, and
+mounts the full [`Workbench`] IDE shell over a [`LocalFs`]-backed workspace.  It owns process
+startup, window options, CLI argument resolution (no arg → cwd; dir arg → workspace root; file arg
+→ parent dir as root + open file), the single `bind_keys` call, and the one-time
+`start_file_watcher` call.  It does NOT own editor logic, layout, input translation, or any
+file-management logic (all of that is in `lini-workbench`).
 
 ## Public API contract
 
-A binary crate: no stable library surface. `main()` is the only entry point. Everything else is
-private to the binary.
+A binary crate: no stable library surface. `main()` is the only public entry point. Everything else
+is private to the binary (`resolve_target` is a documented private helper).
 
 ## Allowed dependencies
 
-- `lini-editor` (L4 — the editor view/element/document; wired in task 6)
-- `lini-syntax` (L2 — the binary picks a language by file extension via `language_for_path` and
-  passes it to `EditorView::with_language` so `.rs` files highlight on open)
-- `lini-config` (L1 — the binary loads `default_dark_theme()` to construct the themed `EditorView`)
+- `lini-fs` (L1 — `LocalFs`, `FileSystemProvider`; the binary constructs the shared provider and
+  passes it to `Workbench::new` and `Workbench::start_file_watcher`)
+- `lini-workbench` (L5 — `Workbench`, `default_keymap`; the binary mounts the full IDE shell)
 - `gpui`, `gpui_platform` (the GPU app/window/text backend; pinned at one git rev — see workspace
   `Cargo.toml`)
 - `anyhow` (binary-edge error handling only)
 
 ## Invariants
 
-- The binary is thin: it constructs entities and opens a window; it contains no editor logic.
-- All rope mutation still flows through `Document::apply` → `Buffer::apply` (the single chokepoint);
-  the CLI load builds the initial `Document` and never mutates the rope directly thereafter.
+- The binary is thin: it constructs the provider and the `Workbench`, opens one window, and exits.
+  No editor logic, no fs logic, no layout logic lives here.
+- `cx.bind_keys(lini_workbench::default_keymap())` is called ONCE before any window opens.
+  `default_keymap()` already includes the editor keymap — do NOT call `lini_editor::default_keymap()`
+  separately.
+- `Workbench::start_file_watcher` is called ONCE, immediately after `Workbench::new`, inside the
+  window builder closure.  It is NOT called in tests (the blocking `recv` hangs `run_until_parked`).
 - Building requires full Xcode (Metal shader compilers) or `--features runtime_shaders`.
 - GPUI is pinned at rev `f99df1a155673598965d35b73528557cedcfe6f2` (validated for build + launch by
   Phase 2 task 1; this rev post-dates the 120 fps frame-pacing work — CADisplayLink + triple-buffering
@@ -36,12 +40,24 @@ private to the binary.
 
 ## Patterns
 
-`gpui_platform::application().run(|cx| { … cx.open_window(opts, |window, cx| cx.new(|cx|
-EditorView::new(document, window, cx))) … })`. Hold the editor core as `Entity<Document>`.
-
-Language-by-extension + theme wiring: call `lini_syntax::language_for_path(path)` before entering
-the app closure, then pass the `Option<LanguageId>` and `lini_config::default_dark_theme()` into
-`EditorView::with_language` so the opened file highlights immediately (e.g. `.rs` → Rust).
+```rust
+application().run(move |cx: &mut App| {
+    cx.bind_keys(lini_workbench::default_keymap());
+    let provider: Arc<dyn FileSystemProvider> = Arc::new(LocalFs::new());
+    let (root, initial_file) = resolve_target(std::env::args().nth(1));
+    let _ = cx.open_window(opts, move |window, cx| {
+        cx.new(|cx| {
+            let mut wb = Workbench::new(provider.clone(), root.clone(), window, cx);
+            wb.start_file_watcher(provider.clone(), root.clone(), cx);
+            if let Some(ref file) = initial_file {
+                if let Err(e) = wb.open_path(file, window, cx) { eprintln!(...); }
+            }
+            wb
+        })
+    });
+    cx.activate(true);
+});
+```
 
 Spike API findings vs the research brief (rev `f99df1a1`), recorded for tasks 5/8/9:
 
@@ -65,9 +81,13 @@ Spike API findings vs the research brief (rev `f99df1a1`), recorded for tasks 5/
 
 ## Anti-patterns
 
-- Do NOT put editor/layout/input logic here — it belongs in `lini-editor`.
+- Do NOT put editor/layout/input logic here — it belongs in `lini-editor` / `lini-workbench`.
 - Do NOT abstract GPUI behind a wrapper; accept it directly (the seam is core/projection, spec D5).
-- Do NOT read files through anything but `std::fs` yet (the `fs` provider is Phase 4).
+- Do NOT construct `EditorView` or `Document` directly — mount `Workbench` and let it own the
+  editor surface.
+- Do NOT call `start_file_watcher` in tests — the blocking `recv` hangs `run_until_parked`.
+- Do NOT call `lini_editor::default_keymap()` separately — `lini_workbench::default_keymap()`
+  already includes it.
 
 ## How to extend
 
@@ -75,6 +95,8 @@ New windows/panels arrive with `workbench` (Phase 4+); see `docs/workflows/add-a
 
 ## Tests
 
-A headless `gpui::test` smoke (window/view builds; empty + loaded `Document` renders) under
-`crates/lini/tests/`. The binary's GPU presentation is validated manually (120 Hz on ProMotion), not
-in a unit test (pixel output is not headlessly assertable).
+A headless `gpui::test` smoke under `crates/lini/tests/smoke.rs`: the `Workbench` builds and
+renders over a real `LocalFs` / `tempfile::TempDir` workspace without panicking.
+`start_file_watcher` is NOT called in the tests (see Anti-patterns).
+The binary's GPU presentation is validated manually (120 Hz on ProMotion), not in a unit test
+(pixel output is not headlessly assertable).
