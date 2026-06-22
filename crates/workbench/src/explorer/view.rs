@@ -84,6 +84,10 @@ pub enum ExplorerOpError {
 pub enum ExplorerEvent {
     /// The user confirmed a file selection; the workbench should open this path.
     OpenPath(std::path::PathBuf),
+    /// The user deleted this path (a file, or a directory and everything under it). The workbench
+    /// must reconcile: close any tab showing it (or a descendant) and drop the matching open
+    /// buffer, so a later save cannot resurrect the deleted file (CF1).
+    Deleted(std::path::PathBuf),
 }
 
 // ── ExplorerView ──────────────────────────────────────────────────────────────
@@ -319,9 +323,16 @@ impl ExplorerView {
         let sel = self
             .selected
             .ok_or_else(|| FsError::NotFound(std::path::PathBuf::new()))?;
+        // Capture the path BEFORE removal so the workbench can reconcile open tabs / the
+        // BufferStore (CF1): otherwise a deleted-but-still-open file's buffer survives and a
+        // later Cmd-S writes it back, resurrecting the file on disk.
+        let deleted_path = self.workspace.get(sel).map(|n| n.path.clone());
         self.workspace.remove(sel)?;
         self.rebuild_rows();
         cx.notify();
+        if let Some(path) = deleted_path {
+            cx.emit(ExplorerEvent::Deleted(path));
+        }
         Ok(())
     }
 
@@ -796,7 +807,8 @@ mod tests {
         {
             let opens = opens.clone();
             vcx.update(|_window, app| {
-                // `ExplorerEvent` has a single variant (`OpenPath`), so every event is an open.
+                // This test only drives clicks (which emit `OpenPath`, never `Deleted`), so every
+                // event observed here is an open.
                 app.subscribe(&view, move |_e, _ev: &ExplorerEvent, _app| {
                     *opens.borrow_mut() += 1;
                 })
@@ -1013,6 +1025,7 @@ mod tests {
             ExplorerEvent::OpenPath(path) => {
                 assert_eq!(path, &file_path, "emitted path must match the file's path");
             }
+            other => panic!("expected OpenPath, got {other:?}"),
         }
     }
 

@@ -489,6 +489,22 @@ impl SplitView {
         pane.update(cx, |p, cx| p.open(path, window, cx))
     }
 
+    /// Close every tab showing `path` (or a descendant) across ALL panes. Returns `true` if any
+    /// tab was closed. The workbench calls this when the explorer deletes a path (CF1) so the
+    /// deleted file's buffer is released everywhere — not just in the focused pane — which frees the
+    /// shared document and prevents a later save from resurrecting it.
+    pub fn close_path(&mut self, path: &std::path::Path, cx: &mut Context<Self>) -> bool {
+        let panes: Vec<Entity<Pane>> = self.panes.values().cloned().collect();
+        let mut closed = false;
+        for pane in panes {
+            closed |= pane.update(cx, |p, cx| p.close_path(path, cx));
+        }
+        if closed {
+            cx.notify();
+        }
+        closed
+    }
+
     /// Give keyboard focus to the focused pane's active editor (a no-op if there is none).
     ///
     /// Called after opening a file so the editor — not the explorer — receives keystrokes.

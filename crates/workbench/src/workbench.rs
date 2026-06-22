@@ -121,6 +121,17 @@ impl Workbench {
                         sv.focus_active_editor(window, cx);
                     });
                 }
+                ExplorerEvent::Deleted(path) => {
+                    // Reconcile a delete (CF1): close every tab showing the deleted path (or a
+                    // descendant) across all panes, releasing the shared buffer so a later Cmd-S
+                    // cannot write it back and resurrect the file. Pruning drops the now-dead
+                    // BufferStore entry.
+                    let path = path.clone();
+                    this.splits.update(cx, |sv, cx| {
+                        sv.close_path(&path, cx);
+                    });
+                    this.store.update(cx, |s, _| s.prune_dead());
+                }
             },
         );
 

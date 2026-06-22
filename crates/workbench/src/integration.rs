@@ -165,3 +165,79 @@ fn dod_open_folder_open_split_edit_save(cx: &mut TestAppContext) {
         "saved file must contain the edit, got {on_disk:?}"
     );
 }
+
+/// CF1: deleting an open (and dirty) file through the explorer must close its tab and release the
+/// buffer, so a subsequent save cannot write the buffer back and resurrect the deleted file.
+#[gpui::test]
+fn deleting_an_open_file_closes_its_tab_and_does_not_resurrect(cx: &mut TestAppContext) {
+    let fs = seed_workspace();
+    let provider: Arc<dyn FileSystemProvider> = fs.clone();
+
+    let (wb, vcx) = cx
+        .add_window_view(|window, cx| Workbench::new(provider, PathBuf::from("/proj"), window, cx));
+    let explorer = wb.read_with(vcx, |w, _| w.explorer().clone());
+    let splits = wb.read_with(vcx, |w, _| w.splits().clone());
+    let store = wb.read_with(vcx, |w, _| w.store().clone());
+
+    // Open main.rs in the focused pane.
+    explorer.update(vcx, |_, cx| {
+        cx.emit(ExplorerEvent::OpenPath(PathBuf::from(MAIN_RS)));
+    });
+    vcx.run_until_parked();
+    let focused = splits.read_with(vcx, |sv, _| sv.focused_id());
+    assert_eq!(
+        splits.read_with(vcx, |sv, cx| sv
+            .pane(focused)
+            .map(|p| p.read(cx).tab_count())
+            .unwrap_or(0)),
+        1,
+        "sanity: the file is open in one tab"
+    );
+
+    // Make the buffer dirty WITHOUT keeping a strong handle (a lingering handle would keep the
+    // document alive and defeat the close-frees-the-buffer reconciliation that production relies on).
+    {
+        let doc = splits
+            .read_with(vcx, |sv, cx| {
+                sv.pane(focused).and_then(|p| p.read(cx).tab_doc(0))
+            })
+            .unwrap();
+        doc.update(vcx, |d, _| {
+            let len = d.snapshot().len_bytes();
+            d.apply(Transaction::edit(len, len..len, "x", Origin::Type).unwrap())
+                .unwrap();
+        });
+    }
+
+    // Delete main.rs through the explorer (removes it from the provider and emits Deleted).
+    explorer.update(vcx, |e, cx| e.reveal(Path::new(MAIN_RS), cx));
+    explorer.update(vcx, |e, cx| e.delete_selected(cx).unwrap());
+    vcx.run_until_parked();
+
+    // The tab must be gone (the workbench reconciled the delete).
+    assert_eq!(
+        splits.read_with(vcx, |sv, cx| sv
+            .pane(focused)
+            .map(|p| p.read(cx).tab_count())
+            .unwrap_or(99)),
+        0,
+        "deleting the open file must close its tab"
+    );
+
+    // A save now finds no open buffer → NotOpen, so nothing is written back.
+    let outcome = store.update(vcx, |s, cx| s.save(Path::new(MAIN_RS), cx));
+    assert!(
+        matches!(outcome, Err(crate::WorkbenchError::NotOpen(_))),
+        "save after delete must not resurrect the file, got {outcome:?}"
+    );
+    vcx.run_until_parked();
+
+    // The file stays deleted on disk.
+    assert!(
+        matches!(
+            fs.read(Path::new(MAIN_RS)),
+            Err(lini_fs::FsError::NotFound(_))
+        ),
+        "the deleted file must not be resurrected on disk"
+    );
+}

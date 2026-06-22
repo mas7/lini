@@ -199,6 +199,23 @@ impl Pane {
         cx.notify();
     }
 
+    /// Close every tab whose path is `path` or lives under it (a deleted directory closes the tabs
+    /// of all files beneath it). Returns `true` if any tab was closed. Used by the workbench to
+    /// reconcile open tabs when the explorer deletes a path (CF1): dropping the tabs releases the
+    /// strong document handles, so the shared buffer is freed and a later save cannot resurrect it.
+    pub fn close_path(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        // Walk high→low so each removal leaves the lower indices (and `close`'s active-index math)
+        // valid.
+        let mut closed = false;
+        for i in (0..self.tabs.len()).rev() {
+            if self.tabs[i].path == path || self.tabs[i].path.starts_with(path) {
+                self.close(i, cx);
+                closed = true;
+            }
+        }
+        closed
+    }
+
     /// Activate (bring to front) the tab at `index`.
     ///
     /// If `index` is out of bounds the call is a no-op.
