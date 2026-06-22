@@ -24,7 +24,7 @@ use std::rc::Rc;
 
 use gpui::{
     actions, div, prelude::*, App, Context, FocusHandle, Focusable, IntoElement, KeyBinding,
-    Render, Window,
+    MouseButton, MouseDownEvent, Render, Window,
 };
 use lini_fs::{FileKind, FsError, NodeId, VisibleRow, WatchEvent, Workspace};
 
@@ -106,6 +106,10 @@ pub struct ExplorerView {
     /// Rows currently visible in the viewport; written by `ExplorerElement::prepaint`.
     /// Initialized to 1.0 so page-motion has a safe fallback before the first frame.
     viewport_rows: Rc<Cell<f32>>,
+    /// The row area's absolute top `y` (logical px); written by `ExplorerElement::prepaint` and
+    /// read by [`ExplorerView::on_mouse_down`] to map a click's window `y` to a row index.
+    /// Initialized to 0.0 — correct for a root-level explorer before the first paint.
+    content_top: Rc<Cell<f32>>,
     /// Pre-computed (and optionally filtered) flat row list. Shared with `ExplorerElement`
     /// via cheap `Rc` clone; never rebuilt inside `render`.
     rows_cache: Rc<Vec<VisibleRow>>,
@@ -136,6 +140,7 @@ impl ExplorerView {
             filter: String::new(),
             scroll_top_rows: 0.0,
             viewport_rows: Rc::new(Cell::new(1.0)),
+            content_top: Rc::new(Cell::new(0.0)),
             rows_cache: Rc::new(rows),
             focus: cx.focus_handle(),
         };
@@ -554,6 +559,31 @@ impl ExplorerView {
             eprintln!("explorer: delete_selected failed: {e}");
         }
     }
+
+    /// Left mouse-button click on a row: select it, give the explorer keyboard focus, then act —
+    /// a directory toggles expand/collapse, a file opens (single-click, like the keyboard `Enter`).
+    ///
+    /// The clicked row is derived from the click's window `y`: `(y - content_top) / ROW_HEIGHT +
+    /// scroll_top_rows`, where `content_top` is the row area's absolute top written by the element's
+    /// `prepaint`. Clicks below the last row (empty space) are ignored.
+    fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Always take keyboard focus on click so subsequent arrow/Enter keys reach the explorer.
+        self.focus.focus(window, cx);
+
+        let y = f32::from(ev.position.y) - self.content_top.get();
+        if y < 0.0 {
+            return;
+        }
+        let row = (y / crate::explorer::projection::ROW_HEIGHT_PX + self.scroll_top_rows) as usize;
+        let Some(visible) = self.rows_cache.get(row) else {
+            return; // click landed in the empty area below the last row
+        };
+
+        self.selected = Some(visible.id);
+        cx.notify();
+        // Reuse the keyboard activation path: dir → toggle, file → emit `OpenPath`.
+        self.do_open_selected(cx);
+    }
 }
 
 impl Focusable for ExplorerView {
@@ -574,11 +604,13 @@ impl Render for ExplorerView {
             .on_action(cx.listener(Self::on_collapse_row))
             .on_action(cx.listener(Self::on_open_selected))
             .on_action(cx.listener(Self::on_delete))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .child(ExplorerElement::new(
                 self.rows_cache.clone(),
                 self.scroll_top_rows,
                 self.selected,
                 self.viewport_rows.clone(),
+                self.content_top.clone(),
             ))
     }
 }
@@ -625,6 +657,40 @@ mod tests {
     }
 
     // ── Tests ─────────────────────────────────────────────────────────────────
+
+    /// A left-click maps its window `y` to the right row and selects it. `content_top`
+    /// defaults to 0 for a root-level view, so row `i` spans `y ∈ [i·ROW_HEIGHT, (i+1)·ROW_HEIGHT)`.
+    #[gpui::test]
+    fn click_selects_row_at_click_y(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, Modifiers, MouseButton, MouseDownEvent};
+
+        let ws = make_workspace();
+        let (view, vcx) = cx.add_window_view(|_w, cx| ExplorerView::new(ws, cx));
+
+        let ids: Vec<_> = view.read_with(vcx, |v, _| v.rows().iter().map(|r| r.id).collect());
+        assert!(
+            ids.len() >= 3,
+            "fixture must have at least 3 rows, got {}",
+            ids.len()
+        );
+
+        // Click in the middle of row 2.
+        let row2_mid_y = crate::explorer::projection::ROW_HEIGHT_PX * 2.0 + 4.0;
+        let ev = MouseDownEvent {
+            position: point(px(8.0), px(row2_mid_y)),
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        view.update_in(vcx, |v, window, cx| v.on_mouse_down(&ev, window, cx));
+
+        assert_eq!(
+            view.read_with(vcx, |v, _| v.selected()),
+            Some(ids[2]),
+            "clicking row 2's y must select row 2"
+        );
+    }
 
     /// Navigating down advances `selected()` by one row; navigating up returns it.
     #[gpui::test]

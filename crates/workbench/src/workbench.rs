@@ -59,6 +59,9 @@ pub struct Workbench {
     focus: FocusHandle,
     /// Stored subscriptions — dropping a [`Subscription`] silently stops it.
     _subscriptions: Vec<Subscription>,
+    /// Whether the explorer has been given keyboard focus yet. The first `render` focuses it
+    /// (a window has no focused element on open, so keyboard nav would otherwise reach nothing).
+    initial_focus_done: bool,
 }
 
 impl Workbench {
@@ -120,6 +123,7 @@ impl Workbench {
             sidebar_open: true,
             focus: cx.focus_handle(),
             _subscriptions: vec![sub],
+            initial_focus_done: false,
         }
     }
 
@@ -288,7 +292,16 @@ impl Focusable for Workbench {
 }
 
 impl Render for Workbench {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Focus the explorer on the first frame: a freshly-opened window has no focused element,
+        // so the `"Explorer"`-context key bindings would otherwise reach nothing until the user
+        // clicked into the tree. One-shot, so it never fights a later user focus change.
+        if !self.initial_focus_done {
+            self.initial_focus_done = true;
+            let handle = self.explorer.focus_handle(cx);
+            handle.focus(window, cx);
+        }
+
         let sidebar = if self.sidebar_open {
             div()
                 .w(px(SIDEBAR_WIDTH_PX))
@@ -364,6 +377,39 @@ mod tests {
         assert!(
             tab_count >= 1,
             "focused pane must have at least one tab after open"
+        );
+    }
+
+    /// The explorer is focused on the first render, so a real keystroke reaches it on open —
+    /// the end-to-end check that "keyboard works without first clicking", which the unit tests
+    /// (that focus explicitly or call handlers directly) do not exercise.
+    #[gpui::test]
+    fn explorer_focused_on_open_so_keyboard_nav_works(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(crate::keymap::default_keymap()));
+
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+        vcx.run_until_parked(); // first render runs → focuses the explorer
+
+        let explorer = wb.read_with(vcx, |w, _| w.explorer().clone());
+        let ids: Vec<_> = explorer.read_with(vcx, |e, _| e.rows().iter().map(|r| r.id).collect());
+        assert!(ids.len() >= 2, "fixture must have >= 2 rows");
+        assert_eq!(
+            explorer.read_with(vcx, |e, _| e.selected()),
+            ids.first().copied(),
+            "first row selected on open"
+        );
+
+        // No explicit focus() in the test — if the workbench didn't auto-focus the explorer,
+        // this 'down' would reach nothing and selection would not move.
+        vcx.simulate_keystrokes("down");
+        assert_eq!(
+            explorer.read_with(vcx, |e, _| e.selected()),
+            ids.get(1).copied(),
+            "arrow-down on open moved selection — keyboard reaches the auto-focused explorer"
         );
     }
 
