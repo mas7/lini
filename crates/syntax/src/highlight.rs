@@ -7,9 +7,6 @@ use std::ops::Range;
 use std::sync::Arc;
 use tree_sitter::StreamingIterator as _;
 
-/// Per-frame query bound (Zed `MAX_BYTES_TO_QUERY`): the highlight pass never queries more than this
-/// many bytes around the viewport, capping pathological per-frame cost.
-const MAX_BYTES_TO_QUERY: usize = 16 * 1024;
 /// Per-frame match cap (Zed `set_match_limit`): bounds the cursor's in-flight match set, a secondary
 /// defense against a pathological query exploding match state within the byte window.
 const MATCH_LIMIT: u32 = 64;
@@ -61,7 +58,8 @@ impl TokenCache {
 }
 
 /// Highlight the rows overlapping `viewport` (a byte range). Runs a raw `QueryCursor` with
-/// `set_byte_range` over the (precompiled) highlights `query` (bounded by `MAX_BYTES_TO_QUERY`),
+/// `set_byte_range` over the (precompiled) highlights `query` (covering the full visible
+/// viewport; per-pass cost is bounded by the viewport row count and the degraded-mode guard),
 /// walking captures into per-row run lists tagged with `HighlightMap`-resolved `StyleId`s.
 /// Captures are clamped at row and capture boundaries; gaps are filled with `StyleId::DEFAULT`
 /// runs so each row's runs tile its full glyph byte length.
@@ -74,9 +72,14 @@ pub fn highlight(
 ) -> TokenCache {
     let doc_len = text.len_bytes();
     let q_start = viewport.start.min(doc_len);
-    let q_end = (q_start + MAX_BYTES_TO_QUERY)
-        .min(viewport.end.max(q_start))
-        .min(doc_len);
+    // Cover the FULL visible viewport (M3). The row span MUST match what the paint loop
+    // renders; a byte cap below `viewport.end` left the lower rows outside the cache, so
+    // `runs(row)` returned `&[]` and they painted plain (and never self-healed on scroll).
+    // Per-pass cost stays bounded without a separate byte cap: the viewport is intrinsically
+    // limited by the display's row count, and a *highlightable* document is already bounded by
+    // the degraded-mode guard (≤ MAX_HIGHLIGHT_BYTES total, ≤ MAX_LINE_BYTES per line), so the
+    // visible byte span can never exceed the whole (small) document.
+    let q_end = viewport.end.max(q_start).min(doc_len);
     let first_row = text.byte_to_point(q_start).row;
     let last_row = text.byte_to_point(q_end.saturating_sub(1).max(q_start)).row;
     let row_count = last_row + 1 - first_row;
@@ -286,6 +289,49 @@ mod tests {
         assert!(
             row0.iter().any(|r| r.style != StyleId::DEFAULT),
             "at least one styled run"
+        );
+    }
+
+    /// M3 regression: a viewport spanning more than the old 16 KiB query cap must highlight its
+    /// bottom rows. Before the fix, `q_end` was capped at `q_start + 16 KiB`, so rows past
+    /// ~16384/line_len fell outside the cache and `runs(row)` returned `&[]` → plain text that
+    /// never self-healed on scroll. The cache now covers the full visible viewport.
+    #[test]
+    fn viewport_beyond_16kib_still_highlights_bottom_rows() {
+        // 80 lines of ~338 bytes each → ~27 KiB, well past the old 16 KiB cap (≈ row 48).
+        let line = format!("fn {}() {{}}", "x".repeat(330));
+        assert!(line.len() > 320, "sanity: each line is long");
+        let src = vec![line.as_str(); 80].join("\n");
+        assert!(
+            src.len() > 16 * 1024,
+            "sanity: viewport exceeds the old cap"
+        );
+
+        let snap = Buffer::new(&src).snapshot();
+        let tree = reparse(&snap, None, LanguageId::Rust, &|| false).unwrap();
+        let (lang, query_src) = grammar(LanguageId::Rust);
+        let query = tree_sitter::Query::new(&lang, query_src).unwrap();
+        let names: Vec<&str> = query.capture_names().to_vec();
+        let map = HighlightMap::build(&names, capture_resolver(&names));
+
+        let cache = highlight(&tree, &snap, 0..src.len(), &query, &map);
+
+        // Row 60 (≈ byte 20 340) is well past the old cap row; its `fn` keyword must be styled.
+        let row60 = cache.runs(60);
+        assert!(
+            !row60.is_empty(),
+            "row 60 must be in the cache (was empty under the 16 KiB cap)"
+        );
+        assert!(
+            row60.iter().any(|r| r.style != StyleId::DEFAULT),
+            "row 60's `fn` keyword must carry a non-default style"
+        );
+        // And the runs still tile the row exactly.
+        let total: u32 = row60.iter().map(|r| r.len).sum();
+        assert_eq!(
+            total as usize,
+            line.len(),
+            "row 60 runs must tile its length"
         );
     }
 
