@@ -187,6 +187,10 @@ impl ExplorerView {
         }
 
         self.rows_cache = Rc::new(filtered);
+        // Re-clamp scroll: when the row list shrinks (filter / delete / collapse / watcher-remove)
+        // below the current offset, `scroll_top_rows >= row_count` makes `visible_rows` yield an
+        // empty window and the panel renders fully BLANK (M4). Pull the offset back into range.
+        self.scroll_top_rows = self.clamp_scroll(self.scroll_top_rows);
     }
 
     // ── Filter ────────────────────────────────────────────────────────────────
@@ -508,6 +512,7 @@ impl ExplorerView {
             Some(child) => {
                 // Already expanded: move to first child.
                 self.selected = Some(child);
+                self.ensure_selected_visible();
                 cx.notify();
             }
             None => {
@@ -541,6 +546,7 @@ impl ExplorerView {
                 let parent_visible = self.rows_cache.iter().any(|r| r.id == parent);
                 if parent_visible {
                     self.selected = Some(parent);
+                    self.ensure_selected_visible();
                     cx.notify();
                 }
             }
@@ -637,8 +643,9 @@ impl ExplorerView {
         self.selected = Some(id);
 
         match self.workspace.get(id).map(|n| n.kind) {
-            // A directory toggles on a single click (standard tree behavior).
-            Some(FileKind::Dir) => {
+            // A directory toggles on the FIRST press only; gating to click_count == 1 stops a
+            // double-click from toggling twice (expand-then-collapse flicker, m10).
+            Some(FileKind::Dir) if ev.click_count == 1 => {
                 if let Err(e) = self.workspace.toggle(id) {
                     eprintln!("explorer: toggle failed: {e}");
                 }

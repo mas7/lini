@@ -242,6 +242,9 @@ impl EditorView {
             let buf = doc.buffer_ref();
             let sel = buf.selection().clone();
             match build(buf, &sel) {
+                // A content-neutral edit (backspace at doc start / delete at doc end) is skipped so
+                // it doesn't bump the version, push a phantom undo step, or clear redo (m3).
+                Ok(tx) if tx.changes.is_identity() => {}
                 Ok(tx) => match doc.apply(tx) {
                     Ok(change) => {
                         let after = doc.snapshot();
@@ -517,6 +520,11 @@ impl EditorView {
         let Some(ref ch) = ev.keystroke.key_char else {
             return;
         };
+        // An empty key_char (null-layout / dead-key edge) is not a printable char — inserting "" over
+        // a selection would silently DELETE it (m4). Ignore it.
+        if ch.is_empty() {
+            return;
+        }
         // Skip if any modifier (other than shift, which is already in key_char) is held.
         let m = &ev.keystroke.modifiers;
         if m.control || m.platform || m.alt || m.function {

@@ -203,6 +203,14 @@ impl ChangeSet {
         }
     }
 
+    /// True when applying this change-set leaves the document unchanged (no `Insert`/`Remove`, or
+    /// only empty ones). Used to skip a content-neutral edit — e.g. backspace at the document start
+    /// or delete at the end — so it does not bump the version, push a phantom undo step, or clear
+    /// the redo stack.
+    pub fn is_identity(&self) -> bool {
+        self.edited_byte_range() == (0, 0, 0)
+    }
+
     /// Remap a byte position from the old document to the new one. A position strictly inside a
     /// removed run collapses to the deletion point; at an insertion boundary, `bias` decides
     /// whether it lands before (`Left`) or after (`Right`) the inserted text.
