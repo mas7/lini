@@ -189,8 +189,11 @@ mod tests {
     #[test]
     fn longest_dotted_prefix_resolves() {
         let t = fixture();
-        // exact + child fall back to longest dotted prefix.
-        assert_eq!(t.resolve("keyword.control"), t.resolve("keyword.control"));
+        // An exact scope resolves to its own interned style (kwc: bold, blue) — not the default,
+        // not the parent `keyword` style.
+        let kwc = t.style(t.resolve("keyword.control"));
+        assert!(kwc.bold, "keyword.control resolves to the bold kwc style");
+        assert_eq!(kwc.color, Rgba::rgb(0x56, 0x9c, 0xd6));
         assert_ne!(t.resolve("keyword.control"), t.resolve("keyword"));
         assert_eq!(
             t.resolve("keyword.control.conditional"),

@@ -10,16 +10,16 @@ explorer, tabs, and split panes into a workspace. It owns:
   `lini-fs` write → supersede-checked `mark_saved`) and dirty queries.
 - **Explorer:** a custom virtualizing tree `Element` (request_layout → prepaint → paint, O(visible)
   realization) over `lini-fs`'s `Workspace` tree entity. Keyboard nav (up/down/Home/End/left=
-  collapse/right=expand), create/rename/delete/reveal file system actions, inline filter, and
-  "open editors" section. A `rows_realized()` perf-probe (analogous to the editor's `lines_shaped()`)
+  collapse/right=expand), create/rename/delete/reveal file system actions, and inline filter. A
+  `rows_realized()` perf-probe (analogous to the editor's `lines_shaped()`)
   asserts O(visible) realization as a deterministic CI gate.
 - **Tabs + split panes:** a `Pane` = tab strip + active `EditorView`; panes compose into a recursive
   H/V `SplitTree`. The same `Entity<Document>` appears in many panes — one shared buffer, two views.
   Pure split/tab geometry (insert/close/split/focus/activate) is proptestable headlessly; GPUI only
   at the render edge.
 - **Panel-host sidebar + `Workbench` root view:** the activity-bar + sidebar (explorer now, search
-  Phase 5), the pane area, `default_keymap()` (D10), and the `Panel` trait + minimal built-in
-  registry seam.
+  Phase 5), the pane area, `default_keymap()` (D10), and the `Panel` trait seam (D10 — minimal
+  one-method interface; panel contribution registry deferred to Phase 6).
 
 It does NOT own the editor surface itself (that is `lini-editor`), the filesystem seam
 (`lini-fs`), the syntax/highlighting engine (`lini-syntax`), the theme definitions
@@ -28,16 +28,18 @@ extension contribution registry (`lini-extension`, Phase 6).
 
 ## Public API contract
 
-Items are planned (Phase 4 Tasks 9–16); they land in later tasks. Nothing is public yet beyond the
-empty lib. The planned surface is documented here so the charter is complete on creation.
+**As-built public surface (Phase 4):**
 
-**Planned public surface:**
-
-- `BufferStore` — `open(path, cx) -> Entity<Document>` (provider supplied at construction;
-  deduplicated via canonicalized path→entity map — `LocalFs` uses `std::fs::canonicalize` to
-  resolve symlinks and case; `InMemoryFs` uses lexical normalization), `save(path, cx) ->
-  Task<Result<(), WorkbenchError>>` (snapshot → off-thread `lini-fs` write → supersede-checked
-  `mark_saved`), `is_dirty(path) -> bool`, `open_paths()`.
+- `BufferStore` — constructed via `BufferStore::new(provider: Arc<dyn FileSystemProvider>) -> Self`.
+  Public methods:
+  - `open<C: AppContext>(&mut self, path: &Path, cx: &mut C) -> Result<Entity<Document>, WorkbenchError>` — deduplicated via canonicalized path→entity map (`LocalFs` uses `std::fs::canonicalize`; `InMemoryFs` uses lexical normalization); returns the existing live entity if already open.
+  - `save(&mut self, path: &Path, cx: &mut App) -> Result<SaveOutcome, WorkbenchError>` — snapshot → conflict check → off-thread `lini-fs` write → supersede-checked `mark_saved`. Returns immediately with `SaveOutcome::Saved` once the write is dispatched; dirty flag clears after background write completes.
+  - `is_open(&self, path: &Path) -> bool` — true when `path` has a live (upgradable) entry.
+  - `language(&self, path: &Path) -> Option<LanguageId>` — language detected at open time.
+  - `line_ending(&self, path: &Path) -> Option<LineEnding>` — line-ending style detected at open time.
+  - `prune_dead(&mut self)` — removes entries whose weak handle no longer upgrades.
+  - `SaveOutcome` — `enum { Saved, Conflict, NotDirty }` (returned by `save`).
+  - `WorkbenchError` — `thiserror` enum: `Fs(FsError)`, `FileTooLarge { size: u64 }`, `NotOpen(PathBuf)`.
 - `Explorer` — the explorer GPUI view (`impl Render`), its tree `Element` (`ExplorerElement`
   implementing the three-method GPUI element lifecycle), and `rows_realized()` /
   `rows_realized_reset()` (exposed only under `#[cfg(any(test, feature = "perf-probe"))]`).
@@ -72,13 +74,19 @@ empty lib. The planned surface is documented here so the charter is complete on 
     Renders a horizontal row of tab chips (label area + dirty dot + close button ×),
     each with separate `on_click` handlers for activate and close.  Named constants
     govern all sizes and colors (no magic numbers).
-- `Workbench` — the root GPUI view (`impl Render`); mounts the sidebar + pane area;
-  `Workbench::new(workspace: Entity<Workspace>, store: Entity<BufferStore>, …)`;
-  `default_keymap() -> Vec<gpui::KeyBinding>` (the hardcoded Phase-4 keymap; D10).
-- `Panel` trait (D10 seam) — `fn id(&self) -> PanelId`, `fn render(&self, cx: &mut WindowContext)
-  -> impl IntoElement` (the minimal shape Phase 6 will replace with the extension contribution
-  path); `register_panel(…)` + `BuiltinPanelRegistry` (the tiny Phase-4 built-in registry).
-- `WorkbenchError` — `thiserror` enum (save failures, fs errors, path not found, …).
+- `Workbench` — the root GPUI view (`impl Render`); mounts the sidebar + pane area.
+  - `Workbench::new(provider: Arc<dyn FileSystemProvider>, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self` — constructs the workbench, creating a shared `BufferStore` and `ExplorerView` over the same `provider`, wiring the `ExplorerEvent::OpenPath` subscription.
+  - `open_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> Result<(), WorkbenchError>` — opens `path` in the focused pane.
+  - `toggle_sidebar(&mut self, cx: &mut Context<Self>)` — flips sidebar visibility.
+  - `sidebar_open(&self) -> bool` — returns current sidebar visibility.
+  - `start_file_watcher(&mut self, provider: Arc<dyn FileSystemProvider>, root: PathBuf, cx: &mut Context<Self>)` — spawns the live filesystem-watcher pump (binary-only; not called in tests).
+  - `default_keymap() -> Vec<gpui::KeyBinding>` — re-exported from `crate::keymap`; the hardcoded Phase-4 keymap (D10).
+- `Panel` trait (D10 seam) — `pub trait Panel { fn title(&self) -> &str; }`. The minimal one-method
+  interface built-in panels implement. `ExplorerView` implements it (`title() -> "Explorer"`). The
+  `Workbench` mounts the explorer directly as `Entity<ExplorerView>` — there is no `BuiltinPanelRegistry`,
+  no `register_panel`, and no `PanelId` in Phase 4. The full contribution/extension registry is
+  deferred to Phase 6 (D10). The `Panel` trait lives in `crates/workbench/src/panel.rs` and is the
+  documented seam Phase 6 will replace.
 
 `EditorElement` and the internal projection helpers are crate-private. The `rows_realized` probe
 is not a release surface.
@@ -202,9 +210,10 @@ entity's view in every other pane to re-render. No explicit invalidation threadi
 ## How to extend
 
 - **Adding a new panel:** `docs/workflows/add-a-workbench-panel.md`. NOTE: Phase 4 uses the
-  built-in `Panel` trait + registry seam (D10). Step 2 of that playbook says "register as a
-  contribution" — until Phase 6 this means registering with the built-in `BuiltinPanelRegistry`
-  in `workbench`, not the `lini-extension` contribution registry.
+  minimal `Panel` trait seam (D10) — implement `Panel` for your view, then mount it as a typed
+  `Entity<YourView>` field in `Workbench`. There is no `BuiltinPanelRegistry` in Phase 4.
+  Step 2 of the playbook ("register as a contribution") applies only from Phase 6 onward when
+  the `lini-extension` contribution registry is available.
 - **Adding a workbench keybinding:** `docs/workflows/add-a-keybinding.md`. Phase 4 adds bindings
   to `default_keymap()` in `workbench`. Phase 5 migrates this to the `lini-commands` crate.
 - **Adding a command:** `docs/workflows/add-a-command.md`. Phase 4 wires commands directly.
@@ -216,14 +225,17 @@ entity's view in every other pane to re-render. No explicit invalidation threadi
 `docs/workflows/add-a-workbench-panel.md` step 2 mandates panels register through the `extension`
 contribution registry (L3). That registry arrives in Phase 6.
 
-**Phase 4 deviation:** `lini-workbench` stands up a MINIMAL `Panel` trait + a tiny
-`BuiltinPanelRegistry` directly in `workbench`. Built-in panels (explorer, future search) register
-with this registry. The workbench also provides a hardcoded `default_keymap()` (the Phase-2
-precedent from `lini-editor`) until the L2 `lini-commands` crate arrives in Phase 5.
+**Phase 4 deviation (as-built):** `lini-workbench` defines a MINIMAL `Panel` trait with a single
+method (`fn title(&self) -> &str`) in `crates/workbench/src/panel.rs`. Built-in panels implement
+this trait directly; the `Workbench` mounts them as typed `Entity<T>` fields (currently
+`Entity<ExplorerView>` for the explorer sidebar). There is **no** `BuiltinPanelRegistry` and **no**
+`register_panel` function in Phase 4 — the workbench wires panels at construction time. The
+workbench also provides a hardcoded `default_keymap()` (the Phase-2 precedent from `lini-editor`)
+until the L2 `lini-commands` crate arrives in Phase 5.
 
 **Phase 5** replaces `default_keymap()` with data-driven bindings from `lini-commands`.
-**Phase 6** replaces the `BuiltinPanelRegistry` + `Panel` seam with the real `lini-extension`
-contribution registry, removing this deviation entirely.
+**Phase 6** replaces the minimal `Panel` seam with the real `lini-extension` contribution registry,
+removing this deviation entirely.
 
 This deviation is intentional, documented, and bounded. No Constitution edit is needed.
 

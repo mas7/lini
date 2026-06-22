@@ -119,6 +119,13 @@ pub struct ExplorerView {
 
 impl gpui::EventEmitter<ExplorerEvent> for ExplorerView {}
 
+impl crate::panel::Panel for ExplorerView {
+    /// The activity-bar / panel-header title for the file explorer.
+    fn title(&self) -> &str {
+        "Explorer"
+    }
+}
+
 impl ExplorerView {
     /// Construct a new `ExplorerView` over `workspace`.
     ///
@@ -226,7 +233,7 @@ impl ExplorerView {
                     Some(n) => n,
                     None => return self.workspace.root_id(),
                 };
-                if node.kind == FileKind::Dir && self.workspace.expanded.contains(&sel) {
+                if node.kind == FileKind::Dir && self.workspace.is_expanded(sel) {
                     sel
                 } else {
                     node.parent.unwrap_or_else(|| self.workspace.root_id())
@@ -887,7 +894,7 @@ mod tests {
         );
 
         // The workspace expanded set must contain sub.
-        let sub_expanded = view.read_with(cx, |v, _| v.workspace().expanded.contains(&sub_id));
+        let sub_expanded = view.read_with(cx, |v, _| v.workspace().is_expanded(sub_id));
         assert!(sub_expanded, "sub must be in expanded set after ExpandRow");
 
         // Collapse: children disappear.
