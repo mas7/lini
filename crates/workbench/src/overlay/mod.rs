@@ -47,15 +47,51 @@ pub use element::OverlayElement;
 pub use element::{
     overlay_realized, overlay_realized_reset, picker_materialized, picker_materialized_reset,
 };
+// corpus_materialized / corpus_materialized_reset are defined in this module (below) and
+// re-exported by lib.rs via `pub use overlay::{corpus_materialized, corpus_materialized_reset, …}`.
 pub use projection::{
     floor_char_boundary, row_top, visible_rows, Viewport, VisibleRows, FONT_SIZE_PX, ROW_HEIGHT_PX,
 };
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{Context, EventEmitter, IntoElement, Render, Window};
 use lini_search::{Candidate, FuzzyMatcher, Scored};
+
+// ── perf-probe: corpus_materialized counter (R2) ──────────────────────────
+//
+// Incremented once per FULL `Vec<Candidate>` corpus rebuild (only in `set_items`). A
+// per-keystroke `dispatch_filter` must NOT increment it — it only bumps an `Arc<[Candidate]>`
+// refcount. The gate asserts O(1) per keystroke (the overlay/mod.rs:236 MEDIUM fix).
+// Compiled out of release.
+#[cfg(any(test, feature = "perf-probe"))]
+thread_local! {
+    static CORPUS_MATERIALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the corpus-materialization probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn corpus_materialized_reset() {
+    CORPUS_MATERIALIZED.with(|c| c.set(0));
+}
+
+/// Read the corpus-materialization probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn corpus_materialized() -> usize {
+    CORPUS_MATERIALIZED.with(std::cell::Cell::get)
+}
+
+/// Increment the corpus-materialization probe. No-op when compiled out.
+#[cfg(any(test, feature = "perf-probe"))]
+#[inline]
+fn note_corpus_materialized() {
+    CORPUS_MATERIALIZED.with(|c| c.set(c.get() + 1));
+}
+#[cfg(not(any(test, feature = "perf-probe")))]
+#[inline]
+fn note_corpus_materialized() {}
 
 use crate::async_query::QueryEpoch;
 
@@ -113,8 +149,9 @@ pub struct FuzzyOverlay<K: Clone + 'static> {
 
     /// The parallel `Candidate` list derived from `items` (one per item, in
     /// the same order). Pre-built so `set_query` doesn't rebuild it on every
-    /// keystroke — only `set_items` triggers a rebuild.
-    candidates: Vec<Candidate>,
+    /// keystroke — only `set_items` triggers a rebuild. Stored as `Arc<[Candidate]>`
+    /// so `dispatch_filter` pays only an O(1) refcount bump, never a deep clone.
+    candidates: Arc<[Candidate]>,
 
     /// The current filtered + ranked result, produced by `FuzzyMatcher`. An
     /// empty query yields all items in input order (matcher contract). Each
@@ -144,7 +181,7 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
         Self {
             query: String::new(),
             items: Rc::from(Vec::new()),
-            candidates: Vec::new(),
+            candidates: Arc::from(Vec::new()),
             scored: Vec::new(),
             selected: 0,
             query_epoch: QueryEpoch::new(),
@@ -158,7 +195,7 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
     /// Called by the host when the file list / symbol list / command list
     /// changes. For large corpora the filter re-run is dispatched off-thread.
     pub fn set_items(&mut self, items: Vec<PickerItem<K>>, cx: &mut Context<Self>) {
-        self.candidates = items
+        let candidates: Vec<Candidate> = items
             .iter()
             .enumerate()
             .map(|(i, it)| Candidate {
@@ -166,6 +203,8 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
                 text: it.label.clone(),
             })
             .collect();
+        note_corpus_materialized();
+        self.candidates = candidates.into(); // Vec<Candidate> → Arc<[Candidate]>, built once
         self.items = Rc::from(items);
         self.selected = 0;
         // Re-run the current query against the new corpus.
@@ -240,7 +279,7 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
     fn dispatch_filter(&mut self, cx: &mut Context<Self>) {
         let epoch = self.query_epoch.advance();
         let token = self.query_epoch.debounce_token();
-        let candidates = self.candidates.clone();
+        let candidates = Arc::clone(&self.candidates); // O(1) refcount bump — never a deep clone
         let query = self.query.clone();
 
         cx.spawn(async move |this, cx| {
@@ -617,6 +656,37 @@ mod tests {
         let ev = events.borrow();
         assert_eq!(ev.len(), 1, "exactly one activate event");
         assert_eq!(ev[0], 2, "y=22.5 must map to the SECOND row (key 2)");
+    }
+
+    // ── C4: corpus-materialization probe (Arc<[Candidate]> gate) ─────────
+
+    /// Per-keystroke fuzzy dispatch must NOT deep-clone the candidate corpus —
+    /// only bump an Arc refcount (O(1)). The corpus-materialization probe must
+    /// stay flat across keystrokes regardless of corpus size (R2).
+    #[gpui::test]
+    async fn keystrokes_do_not_materialize_the_corpus(cx: &mut TestAppContext) {
+        use crate::overlay::{corpus_materialized, corpus_materialized_reset};
+
+        let overlay = cx.new(|cx| {
+            let mut o = FuzzyOverlay::<u32>::new(cx);
+            let big: Vec<(&str, Option<&str>, u32)> =
+                (0..5000).map(|i| ("candidate", None, i as u32)).collect();
+            o.set_items(items(&big), cx);
+            o
+        });
+        cx.run_until_parked();
+
+        corpus_materialized_reset();
+        for q in ["c", "ca", "can", "cand"] {
+            overlay.update(cx, |o, cx| o.set_query(q, cx));
+            cx.run_until_parked();
+        }
+        // Four keystrokes over a 5000-item corpus → zero full-corpus clones (Arc bumps only).
+        assert_eq!(
+            corpus_materialized(),
+            0,
+            "per-keystroke dispatch must not deep-clone the 5000-item corpus"
+        );
     }
 
     // ── O(visible) gate: 20 visible rows from 5000 candidates ────────────
