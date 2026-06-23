@@ -699,9 +699,8 @@ impl Render for SplitView {
 /// Log a non-fatal `WorkbenchError` from within `SplitView` methods.
 ///
 /// This avoids silently discarding errors while keeping the call sites readable.
-/// Production builds use `eprintln!`; a proper tracing integration arrives in Phase 5.
 fn log_workbench_error(context: &str, err: WorkbenchError) {
-    eprintln!("[lini-workbench] {context}: {err}");
+    lini_editor::diag::error(context, &err);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

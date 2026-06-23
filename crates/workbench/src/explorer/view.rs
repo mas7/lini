@@ -17,7 +17,7 @@
 //! - **Filter**: when non-empty, case-insensitive substring match on the bare `name` field.
 //!   `selected` is clamped to the first visible row after every filter change.
 //! - **No `unwrap`/`expect` outside tests**: `FsError` results from `expand`/`toggle` are logged
-//!   via `eprintln!`.
+//!   via [`lini_editor::diag::error`].
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -159,7 +159,7 @@ impl ExplorerView {
     pub fn new(mut workspace: Workspace, cx: &mut Context<Self>) -> Self {
         // Expand the root so the tree has content on first render.
         if let Err(e) = workspace.expand(workspace.root_id()) {
-            eprintln!("explorer: failed to expand root on open: {e}");
+            lini_editor::diag::error("explorer expand root on open", &e);
         }
 
         let rows = workspace.flatten();
@@ -379,7 +379,7 @@ impl ExplorerView {
         let root = self.workspace.root_id();
         if !self.workspace.is_expanded(root) {
             if let Err(e) = self.workspace.expand(root) {
-                eprintln!("explorer: root re-expand on watch event failed: {e}");
+                lini_editor::diag::error("explorer root re-expand on watch event", &e);
             }
         }
         self.workspace.apply_events(events);
@@ -423,7 +423,7 @@ impl ExplorerView {
         for ancestor in ancestors.iter().take(ancestors.len().saturating_sub(1)) {
             if let Some(id) = self.workspace.node_at_path(ancestor) {
                 if let Err(e) = self.workspace.expand(id) {
-                    eprintln!("explorer: reveal expand failed for {ancestor:?}: {e}");
+                    lini_editor::diag::error("explorer reveal expand", &e);
                 }
             }
         }
@@ -547,7 +547,7 @@ impl ExplorerView {
             Some(t) if t == sel => {
                 // Collapsed dir: expand it.
                 if let Err(e) = self.workspace.expand(sel) {
-                    eprintln!("explorer: expand failed: {e}");
+                    lini_editor::diag::error("explorer expand", &e);
                     return;
                 }
                 self.rebuild_rows();
@@ -613,7 +613,7 @@ impl ExplorerView {
         match kind {
             FileKind::Dir => {
                 if let Err(e) = self.workspace.toggle(sel) {
-                    eprintln!("explorer: toggle failed: {e}");
+                    lini_editor::diag::error("explorer toggle", &e);
                     return;
                 }
                 self.rebuild_rows();
@@ -654,12 +654,12 @@ impl ExplorerView {
 
     /// Action handler for [`Delete`] (delete / backspace key).
     ///
-    /// Delegates to [`delete_selected`]; logs any error via `eprintln!`.
+    /// Delegates to [`delete_selected`]; logs any error via [`lini_editor::diag::error`].
     ///
     /// [`delete_selected`]: ExplorerView::delete_selected
     fn on_delete(&mut self, _: &Delete, _window: &mut Window, cx: &mut Context<Self>) {
         if let Err(e) = self.delete_selected(cx) {
-            eprintln!("explorer: delete_selected failed: {e}");
+            lini_editor::diag::error("explorer delete_selected", &e);
         }
     }
 
@@ -691,7 +691,7 @@ impl ExplorerView {
             // double-click from toggling twice (expand-then-collapse flicker, m10).
             Some(FileKind::Dir) if ev.click_count == 1 => {
                 if let Err(e) = self.workspace.toggle(id) {
-                    eprintln!("explorer: toggle failed: {e}");
+                    lini_editor::diag::error("explorer toggle", &e);
                 }
                 self.rebuild_rows();
             }

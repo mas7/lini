@@ -3,6 +3,7 @@
 //! Module map: `projection` (pure layout math, no gpui) · `document` (the `Document` state) ·
 //! `element` (the custom GPUI `Element`) · `view` (`EditorView` + scroll) · `input` (keyboard).
 
+pub mod diag;
 pub mod projection;
 
 mod document;

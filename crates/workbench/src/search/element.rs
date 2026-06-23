@@ -373,8 +373,7 @@ impl Element for SearchResultsElement {
 /// `anyhow::Error`) so this module needs no direct `anyhow` dependency. A dropped row is preferable
 /// to a crash (AGENTS.md error rule — no `unwrap`/`expect` on the draw path).
 fn log_paint_error(_e: &impl std::fmt::Display) {
-    #[cfg(not(test))]
-    eprintln!("search: results row paint failed (frame row skipped): {_e}");
+    lini_editor::diag::error("search row paint", _e);
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────────

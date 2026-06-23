@@ -643,10 +643,7 @@ pub(crate) fn build_text_runs(
 /// `Display` (gpui's `paint` returns `anyhow::Error`, which is `Display`) so this module needs no
 /// direct `anyhow` dependency.
 fn log_paint_error(_e: &impl std::fmt::Display) {
-    // Phase 2 has no logging stack; eprintln keeps it visible without a crash. Replaced by the
-    // workbench logger later. (No `unwrap`/`expect` on the draw path — AGENTS.md error rule.)
-    #[cfg(not(test))]
-    eprintln!("editor: line paint failed (frame line skipped): {_e}");
+    crate::diag::error("line paint", _e);
 }
 
 #[cfg(test)]

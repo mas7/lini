@@ -341,8 +341,7 @@ impl Element for ExplorerElement {
 /// `anyhow::Error`) so this module needs no direct `anyhow` dependency. A dropped row is
 /// preferable to a crash (AGENTS.md error rule — no `unwrap`/`expect` on the draw path).
 fn log_paint_error(_e: &impl std::fmt::Display) {
-    #[cfg(not(test))]
-    eprintln!("explorer: row paint failed (frame row skipped): {_e}");
+    lini_editor::diag::error("explorer row paint", _e);
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────

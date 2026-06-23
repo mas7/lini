@@ -112,7 +112,7 @@ impl EditorView {
         let syntax = language.and_then(|l| match EditorSyntax::new(l, &theme) {
             Ok(s) => Some(s),
             Err(e) => {
-                eprintln!("lini: syntax disabled: {e}");
+                crate::diag::error("syntax disabled", &e);
                 None
             }
         });
@@ -302,9 +302,9 @@ impl EditorView {
                         let after = doc.snapshot();
                         applied = Some((change, before, after));
                     }
-                    Err(e) => eprintln!("lini: edit rejected: {e}"),
+                    Err(e) => crate::diag::error("edit rejected", &e),
                 },
-                Err(e) => eprintln!("lini: failed to build transaction: {e}"),
+                Err(e) => crate::diag::error("build transaction", &e),
             }
             cx.notify();
         });

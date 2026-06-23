@@ -163,7 +163,7 @@ pub fn default_keymap_with_user(user_keymap_toml: Option<&str>) -> Vec<KeyBindin
     let layers = keymap_layers(user_keymap_toml);
     let (keymap, errors) = Keymap::parse_layered(&layers);
     for err in &errors {
-        eprintln!("[lini-workbench] keymap parse error: {err}");
+        lini_editor::diag::error("keymap parse", err);
     }
 
     let mut bindings = Vec::new();
@@ -171,11 +171,12 @@ pub fn default_keymap_with_user(user_keymap_toml: Option<&str>) -> Vec<KeyBindin
         let context = match when_to_context(&binding.when) {
             Ok(ctx) => ctx,
             Err(()) => {
-                eprintln!(
-                    "[lini-workbench] keymap: skipping binding for {:?} — unmappable `when` {:?}",
+                let msg = format!(
+                    "skipping binding for {:?} — unmappable `when` {:?}",
                     binding.command.as_str(),
                     binding.when
                 );
+                lini_editor::diag::error("keymap", &msg);
                 continue;
             }
         };
@@ -183,10 +184,11 @@ pub fn default_keymap_with_user(user_keymap_toml: Option<&str>) -> Vec<KeyBindin
         match compile_binding(binding.command.as_str(), &keystroke, context) {
             Some(kb) => bindings.push(kb),
             None => {
-                eprintln!(
-                    "[lini-workbench] keymap: skipping unregistered command {:?} (key {keystroke:?})",
+                let msg = format!(
+                    "skipping unregistered command {:?} (key {keystroke:?})",
                     binding.command.as_str()
                 );
+                lini_editor::diag::error("keymap", &msg);
             }
         }
     }

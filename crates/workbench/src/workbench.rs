@@ -162,7 +162,7 @@ impl Workbench {
         // Parse the bundled default keymap once — used to populate detail (binding) strings.
         let (keymap, keymap_errors) = Keymap::parse_layered(&[DEFAULT_KEYMAP_TOML]);
         for err in &keymap_errors {
-            eprintln!("[lini-workbench] keymap parse error during Workbench::new: {err}");
+            lini_editor::diag::error("keymap parse during Workbench::new", err);
         }
         let command_registry = build_registry();
         let dispatch_table = build_dispatch_table();
@@ -179,7 +179,7 @@ impl Workbench {
                     let mut focused_editor = false;
                     this.splits.update(cx, |sv, cx| {
                         if let Err(e) = sv.open_in_focused(&path, window, cx) {
-                            eprintln!("[lini-workbench] open_in_focused failed: {e}");
+                            lini_editor::diag::error("open_in_focused", &e);
                             return;
                         }
                         // Move focus to the editor so the user can type immediately.
@@ -213,20 +213,16 @@ impl Workbench {
         let search_sub = cx.subscribe_in(
             &search_panel,
             window,
-            |this: &mut Workbench,
-             _panel,
-             event: &SearchEvent,
-             window,
-             cx| match event {
+            |this: &mut Workbench, _panel, event: &SearchEvent, window, cx| match event {
                 SearchEvent::OpenMatch { path, byte_range } => {
                     let path = path.clone();
                     let byte_range = byte_range.clone();
                     // Open the file in the focused pane.
-                    let open_result = this.splits.update(cx, |sv, cx| {
-                        sv.open_in_focused(&path, window, cx)
-                    });
+                    let open_result = this
+                        .splits
+                        .update(cx, |sv, cx| sv.open_in_focused(&path, window, cx));
                     if let Err(e) = open_result {
-                        eprintln!("[lini-workbench] search open_in_focused failed: {e}");
+                        lini_editor::diag::error("search open_in_focused", &e);
                         return;
                     }
                     // Resolve the Document for this path via the BufferStore, then set the
@@ -245,9 +241,7 @@ impl Workbench {
                             });
                         }
                         Err(e) => {
-                            eprintln!(
-                                "[lini-workbench] search: failed to resolve document for selection: {e}"
-                            );
+                            lini_editor::diag::error("search resolve document for selection", &e);
                         }
                     }
                     // Give keyboard focus to the editor so the match is immediately editable.
@@ -384,7 +378,7 @@ impl Workbench {
         let mut stream = match provider.watch(&root) {
             Ok(stream) => stream,
             Err(e) => {
-                eprintln!("[lini-workbench] filesystem watch failed for {root:?}: {e}");
+                lini_editor::diag::error("filesystem watch", &e);
                 return;
             }
         };
@@ -456,7 +450,7 @@ impl Workbench {
     ///
     /// # Warnings (D7)
     ///
-    /// All [`ConfigWarning`]s are logged via `eprintln!` — never fatal.  A reload with warnings
+    /// All [`ConfigWarning`]s are logged via [`lini_editor::diag::error`] — never fatal.  A reload with warnings
     /// (e.g. a malformed layer) is still applied as far as it is valid; prior good state is
     /// preserved where the new config can't supply a value.
     ///
@@ -472,7 +466,7 @@ impl Workbench {
     ) {
         // Surface all load-time warnings immediately — non-fatal, never panic (D7).
         for w in &warnings {
-            eprintln!("[lini-workbench] config reload warning: {w}");
+            lini_editor::diag::error("config reload warning", w);
         }
 
         // ── (a) Theme reload ──────────────────────────────────────────────────
@@ -570,7 +564,7 @@ impl Workbench {
                         }
                     }
                     Err(e) => {
-                        eprintln!("[lini-workbench] config reload: load_from_dirs failed: {e}");
+                        lini_editor::diag::error("config reload load_from_dirs", &e);
                         // Keep the old config — the pump continues watching.
                     }
                 }
@@ -592,7 +586,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         for w in &warnings {
-            eprintln!("[lini-workbench] config reload warning: {w}");
+            lini_editor::diag::error("config reload warning", w);
         }
         let new_theme = config.theme().clone();
         let editors = self.splits.read(cx).all_editor_views(cx);
@@ -711,10 +705,7 @@ impl Workbench {
 
         match self.dispatch_table.get(id).cloned() {
             None => {
-                eprintln!(
-                    "[lini-workbench] palette: unknown command {:?} — no dispatch entry",
-                    id.as_str()
-                );
+                lini_editor::diag::error("palette unknown command", &id.as_str());
             }
             Some(action) => match action {
                 PaletteAction::ToggleSidebar => self.toggle_sidebar(cx),
@@ -724,7 +715,7 @@ impl Workbench {
                         match self.store.update(cx, |s, cx| s.save(&path, cx)) {
                             Ok(_) => {}
                             Err(e) => {
-                                eprintln!("[lini-workbench] palette save failed for {path:?}: {e}")
+                                lini_editor::diag::error("palette save", &e);
                             }
                         }
                     }
@@ -786,7 +777,7 @@ impl Workbench {
                 PaletteAction::ExplorerDelete => {
                     // Call delete_selected on the explorer; errors are logged inside.
                     if let Err(e) = self.explorer.update(cx, |e, cx| e.delete_selected(cx)) {
-                        eprintln!("[lini-workbench] palette delete failed: {e}");
+                        lini_editor::diag::error("palette delete", &e);
                     }
                 }
             },
@@ -863,7 +854,7 @@ impl Workbench {
     ///
     /// Resolves the focused pane's active path via [`SplitView::focused_active_path`].
     /// If the pane has no active file, this is a no-op. Errors and outcomes are logged
-    /// via `eprintln!`; a proper tracing integration arrives in Phase 5.
+    /// via [`lini_editor::diag::error`].
     fn on_save_file(&mut self, _: &SaveFile, _window: &mut Window, cx: &mut Context<Self>) {
         let path_opt = self.splits.read(cx).focused_active_path(cx);
         if let Some(path) = path_opt {
@@ -880,10 +871,10 @@ impl Workbench {
                     // stays dirty if it advanced, so the next Cmd-S persists the latest.
                 }
                 Ok(SaveOutcome::Conflict) => {
-                    eprintln!("[lini-workbench] save: external conflict detected for {path:?}");
+                    lini_editor::diag::error("save external conflict", &path.display());
                 }
                 Err(e) => {
-                    eprintln!("[lini-workbench] save failed for {path:?}: {e}");
+                    lini_editor::diag::error("save", &e);
                 }
             }
         }
@@ -894,7 +885,7 @@ impl Workbench {
     /// Delegates to [`SplitView::open_in_focused`].  The binary calls this once
     /// immediately after construction when the user passes a single-file path argument.
     /// Returns an error when the file cannot be read or the provider signals a problem;
-    /// the caller is responsible for surface-level error reporting (e.g. `eprintln!`).
+    /// the caller is responsible for surface-level error reporting.
     pub fn open_path(
         &mut self,
         path: &std::path::Path,

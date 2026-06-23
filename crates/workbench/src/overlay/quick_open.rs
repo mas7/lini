@@ -257,7 +257,7 @@ pub fn handle_activation(
             let path = path.clone();
             splits.update(cx, |sv, cx| {
                 if let Err(e) = sv.open_in_focused(&path, window, cx) {
-                    eprintln!("[lini-workbench] quick_open: open_in_focused failed: {e}");
+                    lini_editor::diag::error("quick_open open_in_focused", &e);
                     return;
                 }
                 sv.focus_active_editor(window, cx);
@@ -270,7 +270,7 @@ pub fn handle_activation(
             // Open the file in the focused pane.
             let open_result = splits.update(cx, |sv, cx| sv.open_in_focused(&path, window, cx));
             if let Err(e) = open_result {
-                eprintln!("[lini-workbench] quick_open symbol: open_in_focused failed: {e}");
+                lini_editor::diag::error("quick_open symbol open_in_focused", &e);
                 return;
             }
 
@@ -297,9 +297,7 @@ pub fn handle_activation(
                     });
                 }
                 Err(e) => {
-                    eprintln!(
-                        "[lini-workbench] quick_open symbol: failed to resolve document: {e}"
-                    );
+                    lini_editor::diag::error("quick_open symbol resolve document", &e);
                 }
             }
 
