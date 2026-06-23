@@ -36,7 +36,10 @@ pub use projection::{
     indent_x, row_top, visible_rows, Viewport, VisibleRows, FONT_SIZE_PX, INDENT_PER_DEPTH_PX,
     ROW_HEIGHT_PX,
 };
-pub use view::{explorer_keymap, ExplorerEvent, ExplorerOpError, ExplorerView};
+pub use view::{
+    bind_command as bind_explorer_command, explorer_keymap, ExplorerEvent, ExplorerOpError,
+    ExplorerView,
+};
 
 #[cfg(any(test, feature = "perf-probe"))]
 pub use element::{rows_realized, rows_realized_reset};

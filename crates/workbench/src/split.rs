@@ -351,6 +351,9 @@ use actions::{ClosePane, SplitDown, SplitRight};
 
 /// The split-pane keymap (bound in the `"Splits"` key context). Without these bindings the split
 /// feature is unreachable in the binary — a real user could never create a second pane (M6).
+///
+/// Retained as the Task-17 migration snapshot oracle. Production compiles the data-driven keymap
+/// via [`bind_command`].
 pub fn splits_keymap() -> Vec<gpui::KeyBinding> {
     use gpui::KeyBinding;
     vec![
@@ -358,6 +361,25 @@ pub fn splits_keymap() -> Vec<gpui::KeyBinding> {
         KeyBinding::new("cmd-shift-\\", SplitDown, Some("Splits")),
         KeyBinding::new("cmd-alt-w", ClosePane, Some("Splits")),
     ]
+}
+
+/// Compile one data-driven binding for a `splits.*` command into a gpui [`KeyBinding`].
+///
+/// Returns `None` for any id this surface does not own. `context` is the gpui key-context the
+/// caller derived from the binding's `when`-clause (normally `Some("Splits")`). The splits half of
+/// the Task-17 registration table; the `actions!` structs stay private to this module.
+pub fn bind_command(
+    command: &str,
+    keystroke: &str,
+    context: Option<&str>,
+) -> Option<gpui::KeyBinding> {
+    use gpui::KeyBinding;
+    Some(match command {
+        "splits.splitRight" => KeyBinding::new(keystroke, SplitRight, context),
+        "splits.splitDown" => KeyBinding::new(keystroke, SplitDown, context),
+        "splits.closePane" => KeyBinding::new(keystroke, ClosePane, context),
+        _ => return None,
+    })
 }
 
 /// The gpui render shell for a recursive split-pane layout.

@@ -10,4 +10,4 @@
 mod tab_bar;
 mod view;
 
-pub use view::{pane_keymap, Pane};
+pub use view::{bind_command as bind_pane_command, pane_keymap, Pane};

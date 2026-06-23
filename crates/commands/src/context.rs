@@ -21,6 +21,10 @@ pub mod keys {
     pub const EDITOR_FOCUSED: &str = "editorFocused";
     /// `true` when the file-explorer panel has keyboard focus.
     pub const EXPLORER_FOCUSED: &str = "explorerFocused";
+    /// `true` when the active pane (tab strip) has keyboard focus.
+    pub const PANE_FOCUSED: &str = "paneFocused";
+    /// `true` when the split-pane layout has keyboard focus.
+    pub const SPLITS_FOCUSED: &str = "splitsFocused";
     /// `true` when the editor has a non-empty text selection.
     pub const HAS_SELECTION: &str = "hasSelection";
     /// `true` when the command palette overlay is open.
@@ -84,6 +88,16 @@ impl ContextKeys {
         self.set(keys::EXPLORER_FOCUSED, value);
     }
 
+    /// Convenience: set `paneFocused`.
+    pub fn set_pane_focused(&mut self, value: bool) {
+        self.set(keys::PANE_FOCUSED, value);
+    }
+
+    /// Convenience: set `splitsFocused`.
+    pub fn set_splits_focused(&mut self, value: bool) {
+        self.set(keys::SPLITS_FOCUSED, value);
+    }
+
     /// Convenience: set `hasSelection`.
     pub fn set_has_selection(&mut self, value: bool) {
         self.set(keys::HAS_SELECTION, value);
@@ -124,12 +138,16 @@ mod tests {
         let mut ctx = ContextKeys::new();
         ctx.set_editor_focused(true);
         ctx.set_explorer_focused(false);
+        ctx.set_pane_focused(true);
+        ctx.set_splits_focused(false);
         ctx.set_has_selection(true);
         ctx.set_palette_open(false);
         ctx.set_search_panel_focused(true);
 
         assert!(ctx.get(keys::EDITOR_FOCUSED));
         assert!(!ctx.get(keys::EXPLORER_FOCUSED));
+        assert!(ctx.get(keys::PANE_FOCUSED));
+        assert!(!ctx.get(keys::SPLITS_FOCUSED));
         assert!(ctx.get(keys::HAS_SELECTION));
         assert!(!ctx.get(keys::PALETTE_OPEN));
         assert!(ctx.get(keys::SEARCH_PANEL_FOCUSED));
@@ -140,6 +158,8 @@ mod tests {
         let ctx = ContextKeys::default();
         assert!(!ctx.get(keys::EDITOR_FOCUSED));
         assert!(!ctx.get(keys::EXPLORER_FOCUSED));
+        assert!(!ctx.get(keys::PANE_FOCUSED));
+        assert!(!ctx.get(keys::SPLITS_FOCUSED));
         assert!(!ctx.get(keys::HAS_SELECTION));
         assert!(!ctx.get(keys::PALETTE_OPEN));
         assert!(!ctx.get(keys::SEARCH_PANEL_FOCUSED));

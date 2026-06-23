@@ -32,14 +32,29 @@ actions!(pane, [NextTab, PrevTab, CloseActiveTab]);
 
 /// Build the hardcoded Phase-4 keymap for the pane.
 ///
-/// Bindings are scoped to the `"Pane"` key context so they do not interfere with
-/// editor or global bindings.
+/// Retained as the Task-17 migration snapshot oracle. Bindings are scoped to the `"Pane"` key
+/// context so they do not interfere with editor or global bindings. Production compiles the
+/// data-driven keymap via [`bind_command`].
 pub fn pane_keymap() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("ctrl-tab", NextTab, Some("Pane")),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Pane")),
         KeyBinding::new("cmd-w", CloseActiveTab, Some("Pane")),
     ]
+}
+
+/// Compile one data-driven binding for a `pane.*` command into a gpui [`KeyBinding`].
+///
+/// Returns `None` for any id this surface does not own. `context` is the gpui key-context the
+/// caller derived from the binding's `when`-clause (normally `Some("Pane")`). The pane half of the
+/// Task-17 registration table; the `actions!` structs stay private to this module.
+pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Option<KeyBinding> {
+    Some(match command {
+        "pane.nextTab" => KeyBinding::new(keystroke, NextTab, context),
+        "pane.prevTab" => KeyBinding::new(keystroke, PrevTab, context),
+        "pane.closeActiveTab" => KeyBinding::new(keystroke, CloseActiveTab, context),
+        _ => return None,
+    })
 }
 
 // ── TabItem ───────────────────────────────────────────────────────────────────

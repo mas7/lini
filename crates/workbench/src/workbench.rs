@@ -52,9 +52,11 @@ use gpui::{
 use lini_fs::{FileSystemProvider, GitignoreMatcher, Workspace};
 use lini_text::{Selection, SelectionRange};
 
+use lini_commands::ContextKeys;
+
 use crate::buffer_store::{BufferStore, SaveOutcome, WorkbenchError};
 use crate::explorer::{ExplorerEvent, ExplorerView};
-use crate::keymap::{SaveFile, ToggleQuickOpen, ToggleSidebar};
+use crate::keymap::{FocusSearch, SaveFile, ToggleCommandPalette, ToggleQuickOpen, ToggleSidebar};
 use crate::overlay::quick_open::{collect_file_candidates, handle_activation, QuickOpen};
 use crate::search::{SearchEvent, SearchPanel};
 use crate::split::SplitView;
@@ -82,6 +84,11 @@ pub struct Workbench {
     sidebar_open: bool,
     /// Keyboard focus handle for the workbench container.
     focus: FocusHandle,
+    /// Reactive context-key snapshot driving the command palette's `when`-filtering (Task 18).
+    ///
+    /// Updated as focus, selection, and overlay state change. This does NOT drive keystroke
+    /// dispatch — gpui key-contexts do that; it feeds `list_for_palette` (Task 18).
+    context_keys: ContextKeys,
     /// Stored subscriptions — dropping a [`Subscription`] silently stops it.
     _subscriptions: Vec<Subscription>,
     /// Whether the explorer has been given keyboard focus yet. The first `render` focuses it
@@ -147,6 +154,7 @@ impl Workbench {
             |this: &mut Workbench, _explorer, event: &ExplorerEvent, window, cx| match event {
                 ExplorerEvent::OpenPath(path) => {
                     let path = path.clone();
+                    let mut focused_editor = false;
                     this.splits.update(cx, |sv, cx| {
                         if let Err(e) = sv.open_in_focused(&path, window, cx) {
                             eprintln!("[lini-workbench] open_in_focused failed: {e}");
@@ -154,7 +162,12 @@ impl Workbench {
                         }
                         // Move focus to the editor so the user can type immediately.
                         sv.focus_active_editor(window, cx);
+                        focused_editor = true;
                     });
+                    if focused_editor {
+                        // Reactive context: focus moved from the explorer to the editor.
+                        this.set_editor_focused_context();
+                    }
                 }
                 ExplorerEvent::Deleted(path) => {
                     // Reconcile a delete (CF1): close every tab showing the deleted path (or a
@@ -245,6 +258,12 @@ impl Workbench {
             },
         );
 
+        // Initial reactive context: the explorer is focused on first render (see `render`), so seed
+        // `explorerFocused`. The handlers below keep this in sync as focus / selection / overlay
+        // state changes.
+        let mut context_keys = ContextKeys::new();
+        context_keys.set_explorer_focused(true);
+
         Self {
             explorer,
             search_panel,
@@ -253,9 +272,42 @@ impl Workbench {
             store,
             sidebar_open: true,
             focus: cx.focus_handle(),
+            context_keys,
             _subscriptions: vec![explorer_sub, search_sub, quick_open_sub],
             initial_focus_done: false,
         }
+    }
+
+    // ── Reactive ContextKeys ─────────────────────────────────────────────────────
+
+    /// Mark the explorer as the focused surface in the reactive [`ContextKeys`] snapshot.
+    ///
+    /// Sets `explorerFocused` and clears the editor/pane/splits/search focus keys, so the
+    /// snapshot has a single active focus surface. This feeds the command palette's
+    /// `when`-filtering (Task 18); it does NOT affect keystroke dispatch.
+    fn set_explorer_focused_context(&mut self) {
+        self.context_keys.set_explorer_focused(true);
+        self.context_keys.set_editor_focused(false);
+        self.context_keys.set_pane_focused(false);
+        self.context_keys.set_splits_focused(false);
+        self.context_keys.set_search_panel_focused(false);
+    }
+
+    /// Mark the editor / active pane as the focused surface in the reactive snapshot.
+    ///
+    /// Sets `editorFocused`, `paneFocused`, and `splitsFocused` (a focused editor lives inside a
+    /// pane inside the split layout) and clears `explorerFocused` / `searchPanelFocused`.
+    fn set_editor_focused_context(&mut self) {
+        self.context_keys.set_editor_focused(true);
+        self.context_keys.set_pane_focused(true);
+        self.context_keys.set_splits_focused(true);
+        self.context_keys.set_explorer_focused(false);
+        self.context_keys.set_search_panel_focused(false);
+    }
+
+    /// Read access to the reactive [`ContextKeys`] snapshot (for tests and Task 18).
+    pub fn context_keys(&self) -> &ContextKeys {
+        &self.context_keys
     }
 
     /// Spawn the live filesystem-watcher pump. Call this ONCE, after construction — the
@@ -384,6 +436,39 @@ impl Workbench {
         self.open_quick_open(cx);
     }
 
+    /// Action handler for [`ToggleCommandPalette`] (`cmd-k`).
+    ///
+    /// Task 17 DEFINES the action and binds it so the chord is live; the command palette
+    /// view and its open/close behaviour are completed in Task 18. For now this records the
+    /// intent in the reactive [`ContextKeys`] snapshot (`paletteOpen`) so the wiring is
+    /// observable, without a real overlay to display.
+    fn on_toggle_command_palette(
+        &mut self,
+        _: &ToggleCommandPalette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now_open = !self
+            .context_keys
+            .get(lini_commands::context::keys::PALETTE_OPEN);
+        self.context_keys.set_palette_open(now_open);
+        cx.notify();
+    }
+
+    /// Action handler for [`FocusSearch`] (`cmd-shift-f`).
+    ///
+    /// Gives keyboard focus to the project-wide search panel and records
+    /// `searchPanelFocused` in the reactive [`ContextKeys`] snapshot. A no-op beyond the
+    /// context update if the search panel cannot take focus.
+    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.search_panel.focus_handle(cx);
+        handle.focus(window, cx);
+        self.context_keys.set_search_panel_focused(true);
+        self.context_keys.set_explorer_focused(false);
+        self.context_keys.set_editor_focused(false);
+        cx.notify();
+    }
+
     /// Programmatically open the Quick-Open panel (exposed for tests).
     ///
     /// Collects the active-snapshot tuple and workspace file candidates on the UI
@@ -418,6 +503,7 @@ impl Workbench {
         let is_open = self.quick_open.read(cx).is_open();
         if is_open {
             self.quick_open.update(cx, |qo, cx| qo.close(cx));
+            self.context_keys.set_palette_open(false);
         } else {
             let raw_candidates = collect_file_candidates(self.explorer.read(cx).workspace());
             let root = self
@@ -430,6 +516,8 @@ impl Workbench {
             self.quick_open.update(cx, |qo, cx| {
                 qo.open_panel_from_candidates(raw_candidates, root, active_snapshot, cx);
             });
+            // Reactive context: an overlay is now open (feeds the palette's `when`-filtering).
+            self.context_keys.set_palette_open(true);
         }
     }
 
@@ -475,12 +563,17 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), WorkbenchError> {
-        self.splits.update(cx, |sv, cx| {
+        let result = self.splits.update(cx, |sv, cx| {
             sv.open_in_focused(path, window, cx)?;
             // Focus the editor so the opened file is immediately editable.
             sv.focus_active_editor(window, cx);
             Ok(())
-        })
+        });
+        if result.is_ok() {
+            // Reactive context: focus is now on the editor.
+            self.set_editor_focused_context();
+        }
+        result
     }
 
     // ── Test accessors ─────────────────────────────────────────────────────────
@@ -532,9 +625,13 @@ impl Render for Workbench {
             if self.splits.read(cx).focused_active_path(cx).is_some() {
                 self.splits
                     .update(cx, |sv, cx| sv.focus_active_editor(window, cx));
+                // Reactive context: a launched-with-a-file window starts focused on the editor.
+                self.set_editor_focused_context();
             } else {
                 let handle = self.explorer.focus_handle(cx);
                 handle.focus(window, cx);
+                // Reactive context already seeded to explorerFocused in `new`; keep it explicit.
+                self.set_explorer_focused_context();
             }
         }
 
@@ -558,6 +655,8 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_save_file))
             .on_action(cx.listener(Self::on_toggle_quick_open))
+            .on_action(cx.listener(Self::on_toggle_command_palette))
+            .on_action(cx.listener(Self::on_focus_search))
             .child(sidebar)
             .child(div().flex_1().h_full().child(self.splits.clone()))
     }
@@ -709,6 +808,103 @@ mod tests {
         );
     }
 
+    // ── Task 17: reactive ContextKeys wiring ────────────────────────────────────
+
+    /// On first render the explorer is focused, so the reactive `ContextKeys` snapshot has
+    /// `explorerFocused` set and `editorFocused` clear.
+    #[gpui::test]
+    fn first_render_sets_explorer_focused_context(cx: &mut gpui::TestAppContext) {
+        use lini_commands::context::keys;
+
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+        vcx.run_until_parked(); // first render → focuses the explorer
+
+        wb.read_with(vcx, |w, _| {
+            let ctx = w.context_keys();
+            assert!(
+                ctx.get(keys::EXPLORER_FOCUSED),
+                "explorerFocused must be set"
+            );
+            assert!(
+                !ctx.get(keys::EDITOR_FOCUSED),
+                "editorFocused must be clear"
+            );
+            assert!(!ctx.get(keys::PALETTE_OPEN), "paletteOpen must be clear");
+        });
+    }
+
+    /// Opening a file moves focus to the editor: the reactive snapshot sets `editorFocused`
+    /// (and `paneFocused`/`splitsFocused`) and clears `explorerFocused`.
+    #[gpui::test]
+    fn opening_a_file_sets_editor_focused_context(cx: &mut gpui::TestAppContext) {
+        use lini_commands::context::keys;
+
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+        vcx.run_until_parked();
+
+        // Open a.rs the way Enter / a click does (the explorer emits OpenPath).
+        let explorer = wb.read_with(vcx, |w, _| w.explorer().clone());
+        explorer.update(vcx, |_, cx| {
+            cx.emit(ExplorerEvent::OpenPath(PathBuf::from("/root/a.rs")));
+        });
+        vcx.run_until_parked();
+
+        wb.read_with(vcx, |w, _| {
+            let ctx = w.context_keys();
+            assert!(
+                ctx.get(keys::EDITOR_FOCUSED),
+                "editorFocused must be set after open"
+            );
+            assert!(
+                ctx.get(keys::PANE_FOCUSED),
+                "paneFocused must be set after open"
+            );
+            assert!(
+                !ctx.get(keys::EXPLORER_FOCUSED),
+                "explorerFocused must clear after open"
+            );
+        });
+    }
+
+    /// Opening the Quick-Open overlay sets `paletteOpen`; toggling it shut clears it.
+    #[gpui::test]
+    fn opening_an_overlay_sets_palette_open_context(cx: &mut gpui::TestAppContext) {
+        use lini_commands::context::keys;
+
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+        vcx.run_until_parked();
+
+        assert!(
+            !wb.read_with(vcx, |w, _| w.context_keys().get(keys::PALETTE_OPEN)),
+            "paletteOpen must start clear"
+        );
+
+        wb.update(vcx, |w, cx| w.open_quick_open(cx));
+        assert!(
+            wb.read_with(vcx, |w, _| w.context_keys().get(keys::PALETTE_OPEN)),
+            "paletteOpen must be set after opening the overlay"
+        );
+
+        // Toggle shut.
+        wb.update(vcx, |w, cx| w.open_quick_open(cx));
+        assert!(
+            !wb.read_with(vcx, |w, _| w.context_keys().get(keys::PALETTE_OPEN)),
+            "paletteOpen must clear after closing the overlay"
+        );
+    }
+
     /// Open a file, edit the document (making it dirty), call the save handler, park,
     /// and assert the document is no longer dirty.
     #[gpui::test]
@@ -750,28 +946,6 @@ mod tests {
         assert!(
             !doc.read_with(vcx, |d, _| d.is_dirty()),
             "doc must be clean after save + park"
-        );
-    }
-
-    /// `default_keymap()` is non-empty and contains bindings from each sub-keymap.
-    #[test]
-    fn default_keymap_composition() {
-        use crate::keymap::default_keymap;
-
-        let editor_count = lini_editor::default_keymap().len();
-        let explorer_count = crate::explorer::explorer_keymap().len();
-        let pane_count = crate::pane::pane_keymap().len();
-        let split_count = crate::split::splits_keymap().len();
-        let workbench_own = crate::keymap::WORKBENCH_OWN_BINDINGS; // SaveFile + ToggleSidebar + ToggleQuickOpen
-
-        let all = default_keymap();
-        let expected = editor_count + explorer_count + pane_count + split_count + workbench_own;
-        assert_eq!(
-            all.len(),
-            expected,
-            "default_keymap must be the exact sum of all sub-keymaps; got {} expected {}",
-            all.len(),
-            expected
         );
     }
 
