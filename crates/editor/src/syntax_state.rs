@@ -124,6 +124,21 @@ impl EditorSyntax {
             )));
         }
     }
+
+    /// Rebuild the [`HighlightMap`] under `theme` (live theme reload, Task 19).
+    ///
+    /// Each capture name in the compiled query is re-resolved against the new theme so subsequent
+    /// `rehighlight` / `install_if_current` calls paint with the new colours.  The compiled `Query`
+    /// and the parse tree are unchanged; only the style lookup table is swapped.  The token cache is
+    /// also cleared so stale (now wrongly-coloured) cached runs are not rendered until the next
+    /// `rehighlight` call overwrites them.
+    pub fn rebuild_highlight_map(&mut self, theme: &Theme) {
+        let names: Vec<&str> = self.query.capture_names().to_vec();
+        self.map = HighlightMap::build(&names, |n| theme.resolve(n));
+        // Drop the stale cache: runs still reference the OLD style ids, which would render
+        // incorrectly. The caller (`EditorView::set_theme`) follows up with `rehighlight_visible`.
+        self.cache = None;
+    }
 }
 
 #[cfg(test)]

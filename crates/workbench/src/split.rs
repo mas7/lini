@@ -596,6 +596,24 @@ impl SplitView {
         self.panes.get(&id)
     }
 
+    /// Collect every open [`Entity<EditorView>`] across ALL panes and ALL their tabs.
+    ///
+    /// Used by [`crate::Workbench::apply_reloaded_config`] to push a new theme into every open
+    /// editor without needing to know the pane topology.  The order is left-to-right pane order
+    /// (matching [`SplitView::pane_ids`]), tab-order within each pane — deterministic for tests.
+    pub fn all_editor_views(&self, cx: &App) -> Vec<Entity<lini_editor::EditorView>> {
+        let mut out = Vec::new();
+        for id in self.splits.panes() {
+            if let Some(pane_entity) = self.panes.get(&id) {
+                let pane = pane_entity.read(cx);
+                for tab in &pane.tabs {
+                    out.push(tab.editor.clone());
+                }
+            }
+        }
+        out
+    }
+
     // ── Render helpers ────────────────────────────────────────────────────────
 
     /// Recursively render a `SplitTree` node into a GPUI element.
