@@ -23,6 +23,9 @@ unicode-segmentation = "1.12"
 thiserror = "2.0"
 anyhow = "1.0"
 toml = "1.1"
+# Phase 5 (lini-config layered loader). serde derive backs the typed `Config` schema; `toml`
+# (above) already pulls serde transitively — pinned here so the typed deserialize is explicit.
+serde = { version = "1.0", features = ["derive"] }
 proptest = "1.5"
 criterion = "0.8"
 # Temp-dir fixtures for filesystem-touching tests (lini-search content-search oracle proptests).

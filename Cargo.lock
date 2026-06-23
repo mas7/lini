@@ -3125,6 +3125,8 @@ version = "0.0.0"
 dependencies = [
  "lini-core",
  "proptest 1.11.0",
+ "serde",
+ "tempfile",
  "thiserror 2.0.18",
  "toml 1.1.2+spec-1.1.0",
 ]

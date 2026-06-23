@@ -11,6 +11,8 @@ workspace = true
 lini-core = { path = "../core" }
 toml = { workspace = true }
 thiserror = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+tempfile = { workspace = true }
