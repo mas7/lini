@@ -7,14 +7,29 @@
 //! - **A file** — the file's parent directory is the root; the file is opened in the focused pane.
 //! - **A non-existent path** — treated as if no argument was passed (a warning is emitted).
 //!
-//! The live filesystem watcher is started once immediately after the `Workbench` is mounted.
-//! The composed keymap (editor + explorer + pane + workbench actions) is registered with GPUI
-//! before the window is opened.
+//! # Boot sequence
+//!
+//! 1. CLI argument is resolved to `(root, initial_file)` via [`resolve_target`].
+//! 2. Config dirs are resolved: the macOS user-config dir (`~/Library/Application Support/lini/`)
+//!    and the workspace-local dir (`<root>/.lini/`).
+//! 3. [`lini_config::Config::load_from_dirs`] layers the bundled defaults → user → workspace TOML.
+//!    Any [`lini_config::ConfigWarning`]s are printed to stderr — non-fatal, never abort boot.
+//!    A hard [`lini_config::ConfigError`] (e.g. an unreadable-but-present file) is printed and
+//!    the binary falls back to a clean default config — never a panic.
+//! 4. `cx.bind_keys(lini_workbench::default_keymap())` registers the data-driven keymap ONCE.
+//! 5. `Workbench::new` mounts the full IDE shell; `apply_reloaded_config` immediately applies
+//!    the boot config (active theme → all open editors, keymap baseline).
+//! 6. `start_file_watcher` and `start_config_watcher` are each started ONCE, immediately after
+//!    `Workbench::new`.  Neither is called in tests (`run_until_parked` would hang).
+//!
+//! User-keymap layering (reading `config.keymap()` → injecting TOML layers) is deferred to a
+//! future task; the bundled default keymap is the sole keymap source for v1.
 
 use std::{path::PathBuf, sync::Arc};
 
 use gpui::{prelude::*, px, size, App, Bounds, WindowBounds, WindowOptions};
 use gpui_platform::application;
+use lini_config::{watch_existing, Config, DEFAULT_CONFIG_TOML};
 use lini_fs::{FileSystemProvider, LocalFs};
 use lini_workbench::Workbench;
 
@@ -57,16 +72,93 @@ fn resolve_target(arg: Option<String>) -> (PathBuf, Option<PathBuf>) {
     (cwd, None)
 }
 
+/// Resolve the user-config directory for Lini.
+///
+/// On macOS: `~/Library/Application Support/lini/`.
+/// Falls back to `$HOME/.config/lini/` on non-macOS or when `$HOME` is absent.
+/// Returns `None` when the home directory cannot be determined.
+fn resolve_user_config_dir() -> Option<PathBuf> {
+    // macOS standard: ~/Library/Application Support/<app>/
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return Some(
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("lini"),
+            );
+        }
+    }
+    // Fallback (Linux / CI / other): $HOME/.config/lini/
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config").join("lini"))
+}
+
+/// Load the layered config at boot and print any warnings to stderr.
+///
+/// On a hard [`lini_config::ConfigError`] (an unreadable-but-present file) the error is printed
+/// and a clean default config is returned — never panics, never aborts boot (D7).
+fn load_config(user_dir: Option<&PathBuf>, workspace_dir: Option<&PathBuf>) -> Config {
+    match Config::load_from_dirs(
+        DEFAULT_CONFIG_TOML,
+        user_dir.map(PathBuf::as_path),
+        workspace_dir.map(PathBuf::as_path),
+    ) {
+        Ok((config, warnings)) => {
+            for w in &warnings {
+                eprintln!("lini: config warning: {w}");
+            }
+            config
+        }
+        Err(e) => {
+            eprintln!("lini: config load error (falling back to defaults): {e}");
+            // `Config::load` with no optional layers is infallible.
+            let (config, warnings) = Config::load(DEFAULT_CONFIG_TOML, None, None);
+            for w in &warnings {
+                eprintln!("lini: config fallback warning: {w}");
+            }
+            config
+        }
+    }
+}
+
 fn main() {
     let arg = std::env::args().nth(1);
     let (root, initial_file) = resolve_target(arg);
 
+    // Resolve config dirs before entering the GPUI run loop (pure path arithmetic).
+    let user_dir: Option<PathBuf> = resolve_user_config_dir();
+    // Workspace-local config lives at `<root>/.lini/`.
+    let workspace_dir: Option<PathBuf> = Some(root.join(".lini"));
+
+    // Load the layered config before opening any window.  Warnings go to stderr; hard errors fall
+    // back to clean defaults — boot is never aborted.
+    let config = load_config(user_dir.as_ref(), workspace_dir.as_ref());
+
     application().run(move |cx: &mut App| {
-        // Register the full composed keymap exactly once.
+        // Register the full composed keymap exactly once, before any window opens.
         cx.bind_keys(lini_workbench::default_keymap());
 
         // A single Arc<dyn FileSystemProvider> shared by the Workbench and the watcher pump.
         let provider: Arc<dyn FileSystemProvider> = Arc::new(LocalFs::new());
+
+        // Start the ConfigWatcher before opening the window so it is alive for the whole session.
+        // `watch_existing` silently skips directories that do not exist yet (no `.lini/` dir on a
+        // fresh clone, no `~/Library/Application Support/lini/` on a fresh install) — never an error.
+        let watch_paths: Vec<PathBuf> = [user_dir.clone(), workspace_dir.clone()]
+            .into_iter()
+            .flatten()
+            .collect();
+
+        // The watcher must remain alive for the full process lifetime so the background thread keeps
+        // receiving `notify` events.  A `None` result means no existing dirs to watch — no-op.
+        let watcher_and_stream = match watch_existing(&watch_paths) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("lini: config watcher failed to start: {e}");
+                None
+            }
+        };
 
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
         let opened = cx.open_window(
@@ -78,13 +170,48 @@ fn main() {
                 let provider = provider.clone();
                 let root = root.clone();
                 let initial_file = initial_file.clone();
+                let config = config.clone();
+                let user_dir = user_dir.clone();
+                let workspace_dir = workspace_dir.clone();
                 move |window, cx| {
                     cx.new(|cx| {
                         let mut wb = Workbench::new(provider.clone(), root.clone(), window, cx);
 
+                        // Apply the boot config immediately so the first render uses the configured
+                        // theme.  Re-uses the Task-19 reconcile path — one authoritative apply
+                        // code path for both boot and live hot-reload.
+                        wb.apply_reloaded_config(config, Vec::new(), window, cx);
+
                         // Start the live fs-watcher pump (blocking recv on a background thread;
                         // do NOT call this in gpui tests — `run_until_parked` would hang).
                         wb.start_file_watcher(provider.clone(), root.clone(), cx);
+
+                        // Wire the config-watcher stream into the workbench pump (Task 19 seam).
+                        // If `watch_existing` found no dirs, `watcher_and_stream` is `None` and the
+                        // pump is simply not started (hot-reload is unavailable but boot is fine).
+                        if let Some((_watcher, stream)) = watcher_and_stream {
+                            // Keep the watcher alive for the process lifetime by parking it on its
+                            // own thread (its destructor tears down the `notify` subscription).
+                            // The stream is consumed by the pump — the pump owns the channel receiver.
+                            std::thread::Builder::new()
+                                .name("lini-config-watcher-keepalive".into())
+                                .spawn(move || {
+                                    // Block forever; the thread exits when the process does.
+                                    // Holding `_watcher` here keeps the notify watcher and the raw
+                                    // event thread alive for the process lifetime.
+                                    std::thread::park();
+                                    drop(_watcher);
+                                })
+                                .ok();
+
+                            wb.start_config_watcher(
+                                DEFAULT_CONFIG_TOML,
+                                user_dir,
+                                workspace_dir,
+                                stream,
+                                cx,
+                            );
+                        }
 
                         // If the user passed a file path, open it in the focused pane.
                         if let Some(ref file) = initial_file {

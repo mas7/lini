@@ -2,6 +2,14 @@
 //! user → workspace TOML (workspace wins) into a typed [`Config`] with friendly, non-fatal
 //! validation, and owns the `Theme`/`ResolvedStyle` model. See `AGENTS.md` for this crate's charter.
 
+/// The bundled default configuration TOML, embedded at compile time.
+///
+/// This is the base layer for [`Config::load_from_dirs`]: user and workspace config files override
+/// these values, but a clean install with no config files at all will use exactly this text. Exposing
+/// it here (mirroring [`lini_commands::DEFAULT_KEYMAP_TOML`]) lets the binary, the workbench, and
+/// any other caller pass the same constant without re-bundling it.
+pub const DEFAULT_CONFIG_TOML: &str = include_str!("../config/default.toml");
+
 mod theme;
 pub use theme::{ResolvedStyle, Rgba, Theme, ThemeBuilder, ThemeError};
 

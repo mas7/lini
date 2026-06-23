@@ -3114,6 +3114,7 @@ dependencies = [
  "anyhow",
  "gpui",
  "gpui_platform",
+ "lini-config",
  "lini-fs",
  "lini-workbench",
  "tempfile",
