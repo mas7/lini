@@ -1,0 +1,11 @@
+# Lini bundled default configuration (Phase 5, Task 20).
+# Workspace or user config.toml layers override these values.
+
+# The default active colour theme. "dark" and "light" are the two bundled themes.
+active_theme = "dark"
+
+[settings]
+# Editor font size in points.
+font_size = 14
+# Show line numbers in the gutter.
+line_numbers = true

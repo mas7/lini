@@ -4,34 +4,50 @@
 
 The Lini binary (L6): the thin entry point that boots the GPUI application, opens a window, and
 mounts the full [`Workbench`] IDE shell over a [`LocalFs`]-backed workspace.  It owns process
-startup, window options, CLI argument resolution (no arg → cwd; dir arg → workspace root; file arg
-→ parent dir as root + open file), the single `bind_keys` call, and the one-time
-`start_file_watcher` call.  It does NOT own editor logic, layout, input translation, or any
-file-management logic (all of that is in `lini-workbench`).
+startup, config loading, window options, CLI argument resolution, the single `bind_keys` call, the
+one-time `start_file_watcher` call, and the one-time `start_config_watcher` call.  It does NOT own
+editor logic, layout, input translation, or any file-management logic (all of that is in
+`lini-workbench`).
 
 ## Public API contract
 
 A binary crate: no stable library surface. `main()` is the only public entry point. Everything else
-is private to the binary (`resolve_target` is a documented private helper).
+is private to the binary (`resolve_target`, `resolve_user_config_dir`, `load_config` are documented
+private helpers).
 
 ## Allowed dependencies
 
+- `lini-config` (L1 — `Config`, `DEFAULT_CONFIG_TOML`, `watch_existing`, `ConfigWatcher`; the
+  binary loads the layered config at boot and starts the hot-reload watcher)
 - `lini-fs` (L1 — `LocalFs`, `FileSystemProvider`; the binary constructs the shared provider and
   passes it to `Workbench::new` and `Workbench::start_file_watcher`)
-- `lini-workbench` (L5 — `Workbench`, `default_keymap`; the binary mounts the full IDE shell)
+- `lini-workbench` (L5 — `Workbench`, `default_keymap`, `default_keymap_with_user`; the binary mounts the full IDE shell)
 - `gpui`, `gpui_platform` (the GPU app/window/text backend; pinned at one git rev — see workspace
   `Cargo.toml`)
 - `anyhow` (binary-edge error handling only)
 
 ## Invariants
 
-- The binary is thin: it constructs the provider and the `Workbench`, opens one window, and exits.
-  No editor logic, no fs logic, no layout logic lives here.
+- The binary is thin: it constructs the provider, loads config, mounts the `Workbench`, opens one
+  window, and exits the `main` body.  No editor logic, fs logic, or layout logic lives here.
+- `Config::load_from_dirs(DEFAULT_CONFIG_TOML, user_dir, workspace_dir)` is called ONCE before any
+  window opens.  Warnings are printed to stderr; a hard `ConfigError` falls back to clean defaults
+  — boot is never aborted (D7).
 - `cx.bind_keys(lini_workbench::default_keymap())` is called ONCE before any window opens.
   `default_keymap()` already includes the editor keymap — do NOT call `lini_editor::default_keymap()`
   separately.
+- `Workbench::apply_reloaded_config(config, vec![], window, cx)` is called immediately after
+  `Workbench::new` so the first render uses the configured theme.  It re-uses the Task-19 reconcile
+  path — one authoritative apply code path for both boot and live hot-reload.
 - `Workbench::start_file_watcher` is called ONCE, immediately after `Workbench::new`, inside the
   window builder closure.  It is NOT called in tests (the blocking `recv` hangs `run_until_parked`).
+- `Workbench::start_config_watcher` is called ONCE (if `watch_existing` found dirs to watch),
+  immediately after `start_file_watcher`, inside the window builder closure.  It is NOT called in
+  tests.  The `ConfigWatcher` is kept alive on a parked OS thread for the process lifetime.
+- User-keymap layering is **shipped** (Phase 5): `Config::user_keymap_toml()` resolves the
+  `KeymapSelector` from the loaded config, and `default_keymap_with_user(toml)` appends the user
+  layer after the bundled default (last-layer-wins). `cx.bind_keys(default_keymap_with_user(…))`
+  is called ONCE at boot; live keymap reload re-runs the same call via `apply_reloaded_config`.
 - Building requires full Xcode (Metal shader compilers) or `--features runtime_shaders`.
 - GPUI is pinned at rev `f99df1a155673598965d35b73528557cedcfe6f2` (validated for build + launch by
   Phase 2 task 1; this rev post-dates the 120 fps frame-pacing work — CADisplayLink + triple-buffering
@@ -41,14 +57,29 @@ is private to the binary (`resolve_target` is a documented private helper).
 ## Patterns
 
 ```rust
+// 1. Resolve CLI arg and config dirs (before application().run).
+let (root, initial_file) = resolve_target(std::env::args().nth(1));
+let user_dir = resolve_user_config_dir();
+let workspace_dir = Some(root.join(".lini"));
+let config = load_config(user_dir.as_ref(), workspace_dir.as_ref());
+
+// 2. Start the config watcher (before the window so it lives the full session).
+let watcher_and_stream = watch_existing(&[user_dir.clone(), workspace_dir.clone()]...).ok().flatten();
+
 application().run(move |cx: &mut App| {
     cx.bind_keys(lini_workbench::default_keymap());
     let provider: Arc<dyn FileSystemProvider> = Arc::new(LocalFs::new());
-    let (root, initial_file) = resolve_target(std::env::args().nth(1));
     let _ = cx.open_window(opts, move |window, cx| {
         cx.new(|cx| {
             let mut wb = Workbench::new(provider.clone(), root.clone(), window, cx);
+            // 3. Apply boot config (theme + keymap baseline) before first render.
+            wb.apply_reloaded_config(config, Vec::new(), window, cx);
+            // 4. Start watcher pumps (never in tests).
             wb.start_file_watcher(provider.clone(), root.clone(), cx);
+            if let Some((_watcher, stream)) = watcher_and_stream {
+                std::thread::spawn(move || { std::thread::park(); drop(_watcher); });
+                wb.start_config_watcher(DEFAULT_CONFIG_TOML, user_dir, workspace_dir, stream, cx);
+            }
             if let Some(ref file) = initial_file {
                 if let Err(e) = wb.open_path(file, window, cx) { eprintln!(...); }
             }
@@ -85,9 +116,11 @@ Spike API findings vs the research brief (rev `f99df1a1`), recorded for tasks 5/
 - Do NOT abstract GPUI behind a wrapper; accept it directly (the seam is core/projection, spec D5).
 - Do NOT construct `EditorView` or `Document` directly — mount `Workbench` and let it own the
   editor surface.
-- Do NOT call `start_file_watcher` in tests — the blocking `recv` hangs `run_until_parked`.
+- Do NOT call `start_file_watcher` or `start_config_watcher` in tests — the blocking `recv` hangs
+  `run_until_parked`.  Drive config reconcile in tests via `apply_reloaded_config` directly.
 - Do NOT call `lini_editor::default_keymap()` separately — `lini_workbench::default_keymap()`
   already includes it.
+- Do NOT abort boot on a `ConfigError` — print it and fall back to `Config::load(DEFAULT_CONFIG_TOML, None, None)`.
 
 ## How to extend
 
@@ -95,8 +128,19 @@ New windows/panels arrive with `workbench` (Phase 4+); see `docs/workflows/add-a
 
 ## Tests
 
-A headless `gpui::test` smoke under `crates/lini/tests/smoke.rs`: the `Workbench` builds and
-renders over a real `LocalFs` / `tempfile::TempDir` workspace without panicking.
-`start_file_watcher` is NOT called in the tests (see Anti-patterns).
-The binary's GPU presentation is validated manually (120 Hz on ProMotion), not in a unit test
-(pixel output is not headlessly assertable).
+A headless `gpui::test` suite under `crates/lini/tests/smoke.rs`:
+
+1. **`workbench_mounts_over_local_fs`** — the `Workbench` builds and renders over a real `LocalFs` /
+   `tempfile::TempDir` workspace without panicking.
+2. **`workbench_mounts_empty_workspace`** — an empty directory also boots cleanly.
+3. **`boot_with_layered_config_applies_cleanly`** — seeds a `.lini/config.toml` in the temp dir,
+   loads via `Config::load_from_dirs`, applies via `apply_reloaded_config`; asserts no panic,
+   sidebar open, render parks (D7 never-panic).
+4. **`malformed_workspace_config_degrades_gracefully`** — a deliberately malformed workspace TOML:
+   `load_from_dirs` returns `Ok((config, ≥1 warnings))` (not `Err`); the workbench still mounts
+   (D7 bin-edge never-panic guarantee).
+5. **`palette_quickopen_search_surfaces_are_mounted`** — the palette / Quick-Open / search panel
+   entities are accessible; the palette opens/closes programmatically (D5/D10 surfaces reachable).
+
+`start_file_watcher` and `start_config_watcher` are NOT called in any test (see Anti-patterns).
+GPU presentation is validated manually (120 Hz on ProMotion), not in unit tests.

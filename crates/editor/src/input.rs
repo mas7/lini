@@ -33,6 +33,10 @@ actions!(
 );
 
 /// The hardcoded Phase-2 keymap. Call `cx.bind_keys(default_keymap())` in the binary and in tests.
+///
+/// Retained for the Task-17 migration snapshot oracle (it is the authoritative set of editor
+/// bindings the data-driven keymap must reproduce). Production now compiles the data-driven keymap
+/// via [`bind_command`]; the workbench's `default_keymap()` is the live binding source.
 pub fn default_keymap() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("left", MoveLeft, Some("Editor")),
@@ -57,6 +61,40 @@ pub fn default_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("pageup", PageUp, Some("Editor")),
         KeyBinding::new("pagedown", PageDown, Some("Editor")),
     ]
+}
+
+/// Compile one data-driven binding for an `editor.*` command into a gpui [`KeyBinding`].
+///
+/// `command` is the dot-scoped command id (e.g. `"editor.moveLeft"`); `keystroke` is a gpui-style
+/// chord; `context` is the gpui key-context the caller derived from the binding's `when`-clause
+/// (normally `Some("Editor")`). Returns `None` for any id this surface does not own, so the
+/// workbench can try the next surface. This is the editor half of the Task-17 registration table —
+/// it keeps the `actions!` structs private to this crate while exposing a data-driven compile path.
+pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Option<KeyBinding> {
+    Some(match command {
+        "editor.moveLeft" => KeyBinding::new(keystroke, MoveLeft, context),
+        "editor.moveRight" => KeyBinding::new(keystroke, MoveRight, context),
+        "editor.moveUp" => KeyBinding::new(keystroke, MoveUp, context),
+        "editor.moveDown" => KeyBinding::new(keystroke, MoveDown, context),
+        "editor.wordLeft" => KeyBinding::new(keystroke, WordLeft, context),
+        "editor.wordRight" => KeyBinding::new(keystroke, WordRight, context),
+        "editor.lineStart" => KeyBinding::new(keystroke, LineStart, context),
+        "editor.lineEnd" => KeyBinding::new(keystroke, LineEnd, context),
+        "editor.docStart" => KeyBinding::new(keystroke, DocStart, context),
+        "editor.docEnd" => KeyBinding::new(keystroke, DocEnd, context),
+        "editor.selectLeft" => KeyBinding::new(keystroke, SelectLeft, context),
+        "editor.selectRight" => KeyBinding::new(keystroke, SelectRight, context),
+        "editor.selectUp" => KeyBinding::new(keystroke, SelectUp, context),
+        "editor.selectDown" => KeyBinding::new(keystroke, SelectDown, context),
+        "editor.backspace" => KeyBinding::new(keystroke, Backspace, context),
+        "editor.deleteForward" => KeyBinding::new(keystroke, DeleteForward, context),
+        "editor.insertNewline" => KeyBinding::new(keystroke, InsertNewline, context),
+        "editor.undo" => KeyBinding::new(keystroke, Undo, context),
+        "editor.redo" => KeyBinding::new(keystroke, Redo, context),
+        "editor.pageUp" => KeyBinding::new(keystroke, PageUp, context),
+        "editor.pageDown" => KeyBinding::new(keystroke, PageDown, context),
+        _ => return None,
+    })
 }
 
 /// Clamp a proposed scroll offset (fractional lines) to `[0, max_scroll]` where

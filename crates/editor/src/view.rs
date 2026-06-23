@@ -588,6 +588,51 @@ impl EditorView {
             cx,
         );
     }
+
+    /// Swap the active theme and re-apply syntax colors without a restart (live theme reload, D8/D10).
+    ///
+    /// Replaces the view's [`Theme`] `Rc`, rebuilds the syntax [`HighlightMap`] under the new theme
+    /// (so every token scope resolves to the new palette), invalidates the token cache, and then
+    /// re-highlights the current visible region from the existing parse tree.  A `cx.notify()` is
+    /// issued so GPUI schedules a repaint.
+    ///
+    /// In plain-text mode (`syntax` is `None`) only the theme `Rc` is swapped; the repaint
+    /// picks up the new background/foreground colours from the element's render pass.
+    ///
+    /// Called by [`crate::Workbench::apply_reloaded_config`] (Task 19) for every open
+    /// [`EditorView`] when the config watcher fires and the reload resolves a different active theme.
+    pub fn set_theme(&mut self, theme: &Theme, cx: &mut Context<Self>) {
+        // Replace the Rc so the element's next render uses the new palette.
+        self.theme = Rc::new(theme.clone());
+
+        if let Some(syntax) = self.syntax.as_mut() {
+            // Rebuild the HighlightMap under the new theme (each capture name re-resolves to the new
+            // style).  This modifies the map in-place on the EditorSyntax so the next highlight
+            // pass — triggered below — uses the fresh colours. The query is unchanged.
+            syntax.rebuild_highlight_map(theme);
+        }
+
+        // Re-highlight the current visible region from the existing tree (O(visible), no reparse).
+        // In plain-text mode this is a no-op (syntax is None / no tree); the repaint still picks
+        // up the new foreground from the element's per-run fallback.
+        self.rehighlight_visible(cx);
+
+        // `rehighlight_visible` issues `cx.notify()` when syntax is active; issue it here as well so
+        // plain-text editors also repaint (they skip the body of `rehighlight_visible`).
+        cx.notify();
+    }
+
+    /// Resolve a scope name to its [`lini_config::ResolvedStyle`] under the current theme.
+    ///
+    /// This is a lightweight, read-only accessor exposing the current theme's colour for `scope`.
+    /// Production callers (e.g. theme-preview logic) and tests can both use it; the element itself
+    /// renders by passing the `Rc<Theme>` directly.  The primary use-case is asserting live-reload
+    /// correctness: after [`Self::set_theme`] the resolved style for a known scope must change to
+    /// match the new theme.
+    pub fn resolve_scope(&self, scope: &str) -> lini_config::ResolvedStyle {
+        let id = self.theme.resolve(scope);
+        *self.theme.style(id)
+    }
 }
 
 impl Focusable for EditorView {
@@ -1474,5 +1519,81 @@ mod tests {
             row1_styled,
             "a sibling edit to the shared buffer must resync this view's syntax (M8)"
         );
+    }
+
+    // ── Task 19: EditorView::set_theme ────────────────────────────────────────
+
+    /// `set_theme` replaces the active theme: the resolved style for a known syntax scope
+    /// (e.g. "keyword") changes from the dark-theme colour to the light-theme colour.
+    ///
+    /// The test asserts the STYLE (as returned by `resolve_scope`) changes when the theme
+    /// switches — no pixel comparison needed (state-transition test).
+    #[gpui::test]
+    fn set_theme_changes_resolved_scope_style(cx: &mut gpui::TestAppContext) {
+        use lini_config::{default_dark_theme, default_light_theme};
+        use lini_syntax::LanguageId;
+
+        // Open a small Rust file with syntax highlighting so the HighlightMap is active.
+        let doc = cx.new(|_cx| Document::from_str("fn main() {}\n"));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(LanguageId::Rust),
+                default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+
+        // Snapshot the keyword style under the initial dark theme.
+        let dark_style = view.read_with(vcx, |v, _| v.resolve_scope("keyword"));
+        let dark_theme = default_dark_theme();
+        let expected_dark = *dark_theme.style(dark_theme.resolve("keyword"));
+        assert_eq!(
+            dark_style, expected_dark,
+            "initial theme must be dark (keyword style must match default_dark_theme)"
+        );
+
+        // Switch to the light theme via set_theme.
+        let light_theme = default_light_theme();
+        view.update(vcx, |v, cx| {
+            v.set_theme(&light_theme, cx);
+        });
+        vcx.run_until_parked();
+
+        // The keyword style must now match the light theme's style.
+        let new_style = view.read_with(vcx, |v, _| v.resolve_scope("keyword"));
+        let expected_light = *light_theme.style(light_theme.resolve("keyword"));
+        assert_eq!(
+            new_style, expected_light,
+            "after set_theme(light), keyword style must equal the light-theme style"
+        );
+        assert_ne!(
+            new_style, dark_style,
+            "the keyword style must have CHANGED after switching from dark to light"
+        );
+    }
+
+    /// `set_theme` in plain-text mode (no language) does not panic and the view remains usable.
+    #[gpui::test]
+    fn set_theme_plain_text_does_not_panic(cx: &mut gpui::TestAppContext) {
+        use lini_config::default_light_theme;
+
+        let doc = cx.new(|_cx| Document::from_str("hello world\n"));
+        // Plain-text: no language → syntax = None.
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.run_until_parked();
+
+        let light_theme = default_light_theme();
+        // Must not panic in plain-text mode.
+        view.update(vcx, |v, cx| {
+            v.set_theme(&light_theme, cx);
+        });
+        vcx.run_until_parked();
+
+        // View is still usable: resolve_scope in plain-text mode returns the default style.
+        let style = view.read_with(vcx, |v, _| v.resolve_scope("keyword"));
+        let _ = style; // just confirm it doesn't panic
     }
 }

@@ -351,6 +351,9 @@ use actions::{ClosePane, SplitDown, SplitRight};
 
 /// The split-pane keymap (bound in the `"Splits"` key context). Without these bindings the split
 /// feature is unreachable in the binary — a real user could never create a second pane (M6).
+///
+/// Retained as the Task-17 migration snapshot oracle. Production compiles the data-driven keymap
+/// via [`bind_command`].
 pub fn splits_keymap() -> Vec<gpui::KeyBinding> {
     use gpui::KeyBinding;
     vec![
@@ -358,6 +361,25 @@ pub fn splits_keymap() -> Vec<gpui::KeyBinding> {
         KeyBinding::new("cmd-shift-\\", SplitDown, Some("Splits")),
         KeyBinding::new("cmd-alt-w", ClosePane, Some("Splits")),
     ]
+}
+
+/// Compile one data-driven binding for a `splits.*` command into a gpui [`KeyBinding`].
+///
+/// Returns `None` for any id this surface does not own. `context` is the gpui key-context the
+/// caller derived from the binding's `when`-clause (normally `Some("Splits")`). The splits half of
+/// the Task-17 registration table; the `actions!` structs stay private to this module.
+pub fn bind_command(
+    command: &str,
+    keystroke: &str,
+    context: Option<&str>,
+) -> Option<gpui::KeyBinding> {
+    use gpui::KeyBinding;
+    Some(match command {
+        "splits.splitRight" => KeyBinding::new(keystroke, SplitRight, context),
+        "splits.splitDown" => KeyBinding::new(keystroke, SplitDown, context),
+        "splits.closePane" => KeyBinding::new(keystroke, ClosePane, context),
+        _ => return None,
+    })
 }
 
 /// The gpui render shell for a recursive split-pane layout.
@@ -552,12 +574,44 @@ impl SplitView {
         self.splits.focused()
     }
 
+    /// Close the active tab in the focused pane (no-op when the pane has no open tabs).
+    ///
+    /// Called by the command palette when the user activates `pane.closeActiveTab`.
+    pub fn close_active_tab_in_focused(&mut self, cx: &mut Context<Self>) {
+        let id = self.splits.focused();
+        if let Some(pane_entity) = self.panes.get(&id).cloned() {
+            pane_entity.update(cx, |pane, cx| {
+                if let Some(i) = pane.active {
+                    pane.close(i, cx);
+                }
+            });
+        }
+    }
+
     /// Return a reference to the `Entity<Pane>` for `id`, or `None` if not present.
     ///
     /// Available for test-only inspection (e.g. asserting `active_doc_id` equality).
     #[cfg(test)]
     pub fn pane(&self, id: PaneId) -> Option<&Entity<Pane>> {
         self.panes.get(&id)
+    }
+
+    /// Collect every open [`Entity<EditorView>`] across ALL panes and ALL their tabs.
+    ///
+    /// Used by [`crate::Workbench::apply_reloaded_config`] to push a new theme into every open
+    /// editor without needing to know the pane topology.  The order is left-to-right pane order
+    /// (matching [`SplitView::pane_ids`]), tab-order within each pane — deterministic for tests.
+    pub fn all_editor_views(&self, cx: &App) -> Vec<Entity<lini_editor::EditorView>> {
+        let mut out = Vec::new();
+        for id in self.splits.panes() {
+            if let Some(pane_entity) = self.panes.get(&id) {
+                let pane = pane_entity.read(cx);
+                for tab in &pane.tabs {
+                    out.push(tab.editor.clone());
+                }
+            }
+        }
+        out
     }
 
     // ── Render helpers ────────────────────────────────────────────────────────

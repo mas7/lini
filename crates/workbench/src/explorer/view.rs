@@ -47,8 +47,10 @@ actions!(
 
 /// Build the hardcoded Phase-4 keymap for the explorer panel.
 ///
-/// Bindings are scoped to the `"Explorer"` key context so they do not interfere
-/// with editor or global bindings.
+/// Retained as the Task-17 migration snapshot oracle (the authoritative explorer binding set the
+/// data-driven keymap must reproduce). Bindings are scoped to the `"Explorer"` key context so they
+/// do not interfere with editor or global bindings. Production compiles the data-driven keymap via
+/// [`bind_command`].
 pub fn explorer_keymap() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("up", SelectUp, Some("Explorer")),
@@ -59,6 +61,24 @@ pub fn explorer_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("delete", Delete, Some("Explorer")),
         KeyBinding::new("backspace", Delete, Some("Explorer")),
     ]
+}
+
+/// Compile one data-driven binding for an `explorer.*` command into a gpui [`KeyBinding`].
+///
+/// Returns `None` for any id this surface does not own. `context` is the gpui key-context the
+/// caller derived from the binding's `when`-clause (normally `Some("Explorer")`). This is the
+/// explorer half of the Task-17 registration table; the `actions!` structs stay private to this
+/// module.
+pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Option<KeyBinding> {
+    Some(match command {
+        "explorer.selectUp" => KeyBinding::new(keystroke, SelectUp, context),
+        "explorer.selectDown" => KeyBinding::new(keystroke, SelectDown, context),
+        "explorer.collapseRow" => KeyBinding::new(keystroke, CollapseRow, context),
+        "explorer.expandRow" => KeyBinding::new(keystroke, ExpandRow, context),
+        "explorer.openSelected" => KeyBinding::new(keystroke, OpenSelected, context),
+        "explorer.delete" => KeyBinding::new(keystroke, Delete, context),
+        _ => return None,
+    })
 }
 
 // ── ExplorerOpError ───────────────────────────────────────────────────────────

@@ -11,6 +11,12 @@ workspace = true
 lini-core = { path = "../core" }
 toml = { workspace = true }
 thiserror = { workspace = true }
+serde = { workspace = true }
+# Phase 5 (D8): the ConfigWatcher hot-reload watcher. Same pinned `notify` unit the `lini-fs`
+# workspace-tree watcher uses; `notify` is NOT the `lini-fs` crate, so depending on it here is no
+# layering violation (config stays L1 → core).
+notify = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+tempfile = { workspace = true }

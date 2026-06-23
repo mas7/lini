@@ -1,0 +1,243 @@
+# Lini bundled default keymap (Phase 5, D5/D6).
+#
+# This is the lowest-priority keymap layer, loaded via `include_str!` as
+# `lini_commands::DEFAULT_KEYMAP_TOML`. User and workspace TOML layers override it
+# (last layer wins for a same `(key, when)` conflict — see `Keymap::resolve`).
+#
+# Format (gpui-style keystrokes; see `Keystroke::parse`):
+#
+#   [[binding]]
+#   key     = "cmd-s"            # gpui-style chord; modifier order is irrelevant
+#   command = "workbench.saveFile"
+#   when    = "editorFocused"    # optional WhenClause; absent ⇒ always applicable
+#
+# ── Migration provenance (Task 17 wires each id to the gpui action) ──────────────
+#
+# Every binding below is transcribed verbatim from the hardcoded Phase-4 keymaps so
+# the Task-17 migration snapshot test can assert equivalence. Source → command-id map:
+#
+#   crates/editor/src/input.rs           `default_keymap()`  context "Editor"   → editor.*    (when = "editorFocused")
+#   crates/workbench/src/explorer/view.rs `explorer_keymap()` context "Explorer" → explorer.*  (when = "explorerFocused")
+#   crates/workbench/src/pane/view.rs    `pane_keymap()`     context "Pane"     → pane.*      (when = "paneFocused")
+#   crates/workbench/src/split.rs        `splits_keymap()`   context "Splits"   → splits.*    (when = "splitsFocused")
+#   crates/workbench/src/keymap.rs       `default_keymap()`  context "Workbench"→ workbench.* (no when — global)
+#
+# The `when` for each migrated binding mirrors its original gpui key-context:
+#   "Editor"   → editorFocused, "Explorer" → explorerFocused, "Pane" → paneFocused,
+#   "Splits"   → splitsFocused, "Workbench" → (always, no guard).
+#
+# Id namespacing: <surface>.<camelCaseAction>, where <surface> is the originating
+# gpui key-context lowercased (editor / explorer / pane / splits / workbench) and
+# <camelCaseAction> is the gpui action name lowercased-camel (MoveLeft → moveLeft).
+#
+# NEW Phase-5 overlay bindings (no hardcoded source — introduced here):
+#   cmd-p       → workbench.quickOpen       (⌘P file/symbol Quick-Open overlay)
+#   cmd-k       → workbench.commandPalette  (⌘K command palette overlay)
+#   cmd-shift-f → workbench.focusSearch     (focus the project-wide search panel)
+
+# ── Editor (context "Editor" → when = "editorFocused") ───────────────────────────
+# Source: crates/editor/src/input.rs `default_keymap()`.
+
+[[binding]]
+key = "left"
+command = "editor.moveLeft"
+when = "editorFocused"
+
+[[binding]]
+key = "right"
+command = "editor.moveRight"
+when = "editorFocused"
+
+[[binding]]
+key = "up"
+command = "editor.moveUp"
+when = "editorFocused"
+
+[[binding]]
+key = "down"
+command = "editor.moveDown"
+when = "editorFocused"
+
+[[binding]]
+key = "alt-left"
+command = "editor.wordLeft"
+when = "editorFocused"
+
+[[binding]]
+key = "alt-right"
+command = "editor.wordRight"
+when = "editorFocused"
+
+[[binding]]
+key = "home"
+command = "editor.lineStart"
+when = "editorFocused"
+
+[[binding]]
+key = "end"
+command = "editor.lineEnd"
+when = "editorFocused"
+
+[[binding]]
+key = "ctrl-home"
+command = "editor.docStart"
+when = "editorFocused"
+
+[[binding]]
+key = "ctrl-end"
+command = "editor.docEnd"
+when = "editorFocused"
+
+[[binding]]
+key = "shift-left"
+command = "editor.selectLeft"
+when = "editorFocused"
+
+[[binding]]
+key = "shift-right"
+command = "editor.selectRight"
+when = "editorFocused"
+
+[[binding]]
+key = "shift-up"
+command = "editor.selectUp"
+when = "editorFocused"
+
+[[binding]]
+key = "shift-down"
+command = "editor.selectDown"
+when = "editorFocused"
+
+[[binding]]
+key = "backspace"
+command = "editor.backspace"
+when = "editorFocused"
+
+[[binding]]
+key = "delete"
+command = "editor.deleteForward"
+when = "editorFocused"
+
+[[binding]]
+key = "enter"
+command = "editor.insertNewline"
+when = "editorFocused"
+
+[[binding]]
+key = "ctrl-z"
+command = "editor.undo"
+when = "editorFocused"
+
+[[binding]]
+key = "ctrl-shift-z"
+command = "editor.redo"
+when = "editorFocused"
+
+[[binding]]
+key = "pageup"
+command = "editor.pageUp"
+when = "editorFocused"
+
+[[binding]]
+key = "pagedown"
+command = "editor.pageDown"
+when = "editorFocused"
+
+# ── Explorer (context "Explorer" → when = "explorerFocused") ─────────────────────
+# Source: crates/workbench/src/explorer/view.rs `explorer_keymap()`.
+
+[[binding]]
+key = "up"
+command = "explorer.selectUp"
+when = "explorerFocused"
+
+[[binding]]
+key = "down"
+command = "explorer.selectDown"
+when = "explorerFocused"
+
+[[binding]]
+key = "left"
+command = "explorer.collapseRow"
+when = "explorerFocused"
+
+[[binding]]
+key = "right"
+command = "explorer.expandRow"
+when = "explorerFocused"
+
+[[binding]]
+key = "enter"
+command = "explorer.openSelected"
+when = "explorerFocused"
+
+[[binding]]
+key = "delete"
+command = "explorer.delete"
+when = "explorerFocused"
+
+[[binding]]
+key = "backspace"
+command = "explorer.delete"
+when = "explorerFocused"
+
+# ── Pane (context "Pane" → when = "paneFocused") ─────────────────────────────────
+# Source: crates/workbench/src/pane/view.rs `pane_keymap()`.
+
+[[binding]]
+key = "ctrl-tab"
+command = "pane.nextTab"
+when = "paneFocused"
+
+[[binding]]
+key = "ctrl-shift-tab"
+command = "pane.prevTab"
+when = "paneFocused"
+
+[[binding]]
+key = "cmd-w"
+command = "pane.closeActiveTab"
+when = "paneFocused"
+
+# ── Splits (context "Splits" → when = "splitsFocused") ───────────────────────────
+# Source: crates/workbench/src/split.rs `splits_keymap()`.
+
+[[binding]]
+key = "cmd-\\"
+command = "splits.splitRight"
+when = "splitsFocused"
+
+[[binding]]
+key = "cmd-shift-\\"
+command = "splits.splitDown"
+when = "splitsFocused"
+
+[[binding]]
+key = "cmd-alt-w"
+command = "splits.closePane"
+when = "splitsFocused"
+
+# ── Workbench (context "Workbench" → global, no guard) ───────────────────────────
+# Source: crates/workbench/src/keymap.rs `default_keymap()` + workbench.rs actions.
+
+[[binding]]
+key = "cmd-s"
+command = "workbench.saveFile"
+
+[[binding]]
+key = "cmd-b"
+command = "workbench.toggleSidebar"
+
+# ── New Phase-5 overlay bindings (global, no guard) ──────────────────────────────
+
+[[binding]]
+key = "cmd-p"
+command = "workbench.quickOpen"
+
+[[binding]]
+key = "cmd-k"
+command = "workbench.commandPalette"
+
+[[binding]]
+key = "cmd-shift-f"
+command = "workbench.focusSearch"

@@ -460,10 +460,34 @@ spec→plan→implement cycle, with this spec as the umbrella.
   keystones (tree diff, explorer virtualization, mutation dedup, split tree). **Deferred:** sticky
   folder headers (need an O(visible) ancestor-spine index), gitignore-by-default (`NoIgnore` for v1),
   inline rename/new-file widget, chunked large-file streaming.
-- **Phase 5 — Search + commands + customization.** `search` (ripgrep crates + `nucleo`), search panel
-  + Quick-Open + tree-sitter symbols; `commands` + keymap + `when`-clauses + palette; full layered
-  `config` + hot-reload. **Gate:** search parity/ranking; palette, rebinding, live theme/keymap
-  reload.
+- **Phase 5 — Search + commands + customization.** ✓ **LANDED.** `search` (L2): ripgrep-native
+  `ContentSearch` (gitignore-aware, epoch-superseded, batch-streaming sink, deterministic sequential
+  walk) + pure `nucleo` `FuzzyMatcher` + `file_candidates` enumeration over the loaded `Workspace`
+  tree. `syntax::symbols`: additive `tags.scm` document-symbol extraction for 7 grammars (Rust, JS,
+  Python, Go, C, PHP, TypeScript/TSX via a vendored augmented query); Json/Markdown/Html/Css return
+  `[]`. `config` (L1): full `Config::load` deep-merge (bundled defaults → user → workspace TOML),
+  friendly validation (`ConfigWarning`, never panics), `ThemeSet` multi-theme registry with bundled
+  dark and light ("Daylight") themes, `Config::user_keymap_toml()` resolving the `KeymapSelector`,
+  and `ConfigWatcher` hot-reload (debounced, cancel-on-drop). `commands` (L2): `CommandRegistry`
+  (metadata-only, no closures), `WhenClause` evaluator over a `ContextKeys` snapshot, and a
+  data-driven layered `Keymap` (TOML, last-layer-wins) with a bundled default migrating every
+  hardcoded Phase-4 binding plus the new ⌘P/⌘K/⌘⇧F overlay. `workbench` surfaces: streamed
+  content-search panel (`results_realized` epoch gate), reusable `FuzzyOverlay` powering Quick-Open
+  ⌘P (files + symbols) and command palette ⌘K (when-filtered), `ContextKeys` updated by views on
+  focus/selection change, data-driven keymap replacing all hardcoded bindings
+  (`default_keymap_with_user` — bundled default + user layer), and live theme + keymap reload
+  (`apply_reloaded_config` driven by the `ConfigWatcher` pump). Binary boot wiring: layered config
+  load → user-keymap resolution → `bind_keys` → `Workbench::new` → `apply_reloaded_config` →
+  file-watcher + config-watcher pumps started once.
+  **Gate met:** search parity/ranking (ripgrep-native, deterministic oracle proptests); palette
+  when-filter (WhenClause proptest, De Morgan's laws); rebinding end-to-end (user TOML layer parsed
+  and registered at boot, live-reload re-applies); live theme/keymap reload (`ConfigWatcher` signal
+  → `apply_reloaded_config` one authoritative path for boot and reload).
+  **Deferred:** buffer-local ⌘F find-in-file → Phase 6 (D12); settings/keybinding GUI → Phase 6
+  (D14); uneven tags-symbol coverage across grammars — Json/Markdown/Html/Css return `[]` (D4,
+  grammar crates ship no `tags.scm`); progressive search-result streaming (today: await-then-drain
+  via `results_realized` gate — results-as-found is a tracked follow-up); Quick-Open enumerates the
+  currently-loaded (expanded) tree only — unloaded directories contribute no candidates.
 - **Phase 6 — Extension scaffolding + polish.** `extension` (contribution registry; built-ins loaded
   *as* contributions; `lini.wit` v0 frozen; wasmtime host + one example extension end-to-end;
   capabilities + limits); status bar; AccessKit a11y; perf/fidelity polish vs `design-reference/`.

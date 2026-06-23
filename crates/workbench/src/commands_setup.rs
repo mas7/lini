@@ -1,0 +1,353 @@
+//! Built-in palette command registry and workbench-side dispatch table (Task 18, Phase 5).
+//!
+//! ## What is registered (and why)
+//!
+//! The palette shows commands that are **invocable by name** — actions the user intentionally
+//! triggers once (open a file, toggle a panel, save, split a pane). Excluded from the palette:
+//!
+//! - Raw cursor-motion primitives (`editor.moveLeft`, `editor.moveRight`, `editor.moveUp`, …)
+//!   and their selection variants. These are always bound via keystrokes; surfacing 21 entries
+//!   labeled "Move Left" / "Select to End of Line" / … would drown the palette in noise without
+//!   adding discoverability value. They remain **commands** (the keymap routes through them) — they
+//!   are simply not registered in the palette set. This is consistent with D5: "everything is a
+//!   command bound via the keymap; not everything need appear in the palette."
+//! - `editor.insertNewline` and the other raw insertion primitives (same reasoning).
+//! - Explorer modal operations (`explorer.newFile`, `explorer.newFolder`, `explorer.rename`) are
+//!   not included because they require follow-up name input — dispatching them as one-shot actions
+//!   would do nothing useful without the modal. They are accessible via the explorer panel directly.
+//!
+//! ## Dispatch
+//!
+//! The palette receives a `CommandId` on activation. It cannot dispatch a gpui `Action` directly
+//! because `Box<dyn gpui::Action>` is not object-safe for cloning. Instead, the workbench holds a
+//! [`DispatchTable`] mapping each `CommandId` → a [`PaletteAction`] enum variant that the workbench
+//! pattern-matches to call the appropriate handler. This keeps all mutable gpui state in the
+//! workbench and this module free of gpui lifetimes.
+//!
+//! ## `when` guards used in this module
+//!
+//! - No `when` / `None` → always available in the palette.
+//! - `WhenClause::Key("editorFocused")` → only shown when an editor pane has focus.
+
+use std::collections::HashMap;
+
+use lini_commands::{Command, CommandId, CommandRegistry, WhenClause};
+
+// ── Command ids (named constants — no magic strings) ─────────────────────────
+
+/// `workbench.saveFile` — save the active file (⌘S).
+pub const CMD_SAVE_FILE: &str = "workbench.saveFile";
+/// `workbench.toggleSidebar` — show / hide the file-explorer sidebar (⌘B).
+pub const CMD_TOGGLE_SIDEBAR: &str = "workbench.toggleSidebar";
+/// `workbench.quickOpen` — open the fuzzy file / symbol picker (⌘P).
+pub const CMD_QUICK_OPEN: &str = "workbench.quickOpen";
+/// `workbench.commandPalette` — open the command palette itself (⌘K).
+pub const CMD_COMMAND_PALETTE: &str = "workbench.commandPalette";
+/// `workbench.focusSearch` — move focus to the project-wide search panel (⌘⇧F).
+pub const CMD_FOCUS_SEARCH: &str = "workbench.focusSearch";
+/// `splits.splitRight` — split the active pane to the right (⌘\).
+pub const CMD_SPLIT_RIGHT: &str = "splits.splitRight";
+/// `splits.splitDown` — split the active pane downward (⌘⇧\).
+pub const CMD_SPLIT_DOWN: &str = "splits.splitDown";
+/// `splits.closePane` — close the active pane (⌘⌥W).
+pub const CMD_CLOSE_PANE: &str = "splits.closePane";
+/// `pane.closeActiveTab` — close the active tab in the focused pane (⌘W).
+pub const CMD_CLOSE_ACTIVE_TAB: &str = "pane.closeActiveTab";
+/// `editor.undo` — undo the last edit (⌘Z), gated on `editorFocused`.
+pub const CMD_EDITOR_UNDO: &str = "editor.undo";
+/// `editor.redo` — redo the last undone edit (⌘⇧Z), gated on `editorFocused`.
+pub const CMD_EDITOR_REDO: &str = "editor.redo";
+/// `explorer.delete` — delete the selected entry in the explorer (Delete / Backspace).
+pub const CMD_EXPLORER_DELETE: &str = "explorer.delete";
+
+// ── Registry builder ──────────────────────────────────────────────────────────
+
+/// Build the [`CommandRegistry`] of built-in palette-visible commands.
+///
+/// Registration order defines the default palette ordering (always-available
+/// workbench commands first, then splits/pane, then editor-gated, then explorer).
+pub fn build_registry() -> CommandRegistry {
+    let mut r = CommandRegistry::new();
+
+    // ── Workbench-level (always available) ────────────────────────────────────
+    r.register(Command::always(CMD_SAVE_FILE, "Save File"));
+    r.register(Command::always(CMD_TOGGLE_SIDEBAR, "Toggle Sidebar"));
+    r.register(Command::always(CMD_QUICK_OPEN, "Quick Open\u{2026}"));
+    r.register(Command::always(
+        CMD_COMMAND_PALETTE,
+        "Command Palette\u{2026}",
+    ));
+    r.register(Command::always(CMD_FOCUS_SEARCH, "Search in Files"));
+
+    // ── Splits / pane (always available) ─────────────────────────────────────
+    r.register(Command::always(CMD_SPLIT_RIGHT, "Split Right"));
+    r.register(Command::always(CMD_SPLIT_DOWN, "Split Down"));
+    r.register(Command::always(CMD_CLOSE_PANE, "Close Pane"));
+    r.register(Command::always(CMD_CLOSE_ACTIVE_TAB, "Close Tab"));
+
+    // ── Editor (only when an editor pane is focused) ──────────────────────────
+    //
+    // Undo and Redo are genuinely "invoke by name" commands (reversible edits) worth
+    // surfacing. The raw cursor-motion primitives (MoveLeft, MoveRight …) and insertion
+    // primitives are keystroke-only — see module-level documentation. SelectAll / Copy /
+    // Paste / Cut do not exist as editor actions in this phase (no clipboard layer yet),
+    // so they are intentionally excluded.
+    let editor_focused = WhenClause::Key("editorFocused".into());
+    r.register(Command::when(
+        CMD_EDITOR_UNDO,
+        "Undo",
+        editor_focused.clone(),
+    ));
+    r.register(Command::when(
+        CMD_EDITOR_REDO,
+        "Redo",
+        editor_focused.clone(),
+    ));
+
+    // ── Explorer (always available — works on the currently selected entry) ───
+    // Modal operations (New File, New Folder, Rename) are intentionally excluded:
+    // they require a follow-up name-input dialog to be useful and cannot be dispatched
+    // as one-shot actions. Delete is included because it acts on the selected entry
+    // immediately, matching the behavior of the Delete key in the Explorer panel.
+    r.register(Command::always(CMD_EXPLORER_DELETE, "Delete Selected"));
+
+    r
+}
+
+// ── Dispatch table ─────────────────────────────────────────────────────────────
+
+/// The workbench action that a palette command fires.
+///
+/// Using an enum instead of `Box<dyn Fn>` makes the table inspectable, satisfies the
+/// charter's `no unwrap` constraint cleanly, and avoids any object-safety concerns.
+/// The workbench's [`dispatch_palette_action`] matches on the variant and calls the
+/// appropriate handler.
+///
+/// [`dispatch_palette_action`]: crate::workbench::Workbench::dispatch_palette_action
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteAction {
+    /// Toggle the sidebar visibility.
+    ToggleSidebar,
+    /// Save the active file.
+    SaveFile,
+    /// Open the fuzzy Quick-Open overlay.
+    ToggleQuickOpen,
+    /// Open / close the command palette.
+    ToggleCommandPalette,
+    /// Give focus to the search panel.
+    FocusSearch,
+    /// Split the focused pane to the right.
+    SplitRight,
+    /// Split the focused pane downward.
+    SplitDown,
+    /// Close the focused pane.
+    ClosePane,
+    /// Close the active tab in the focused pane.
+    CloseActiveTab,
+    /// Undo the last edit in the focused editor.
+    EditorUndo,
+    /// Redo the last undone edit in the focused editor.
+    EditorRedo,
+    /// Delete the selected entry in the explorer.
+    ExplorerDelete,
+}
+
+/// A lookup table from [`CommandId`] to the workbench action it should fire.
+///
+/// Built once at workbench startup via [`build_dispatch_table`]. On palette activation
+/// the workbench calls [`DispatchTable::get`] and pattern-matches the returned
+/// [`PaletteAction`] variant.
+#[derive(Debug, Default)]
+pub struct DispatchTable {
+    inner: HashMap<CommandId, PaletteAction>,
+}
+
+impl DispatchTable {
+    /// Look up the action for a `CommandId`. Returns `None` when the id is not
+    /// in the table (unknown / extension command).
+    pub fn get(&self, id: &CommandId) -> Option<&PaletteAction> {
+        self.inner.get(id)
+    }
+}
+
+/// Build the [`DispatchTable`] that maps each palette `CommandId` to its [`PaletteAction`].
+///
+/// The table covers exactly the commands registered by [`build_registry`].
+pub fn build_dispatch_table() -> DispatchTable {
+    let mut t = DispatchTable::default();
+    let mut ins = |id: &'static str, act: PaletteAction| {
+        t.inner.insert(CommandId::from_static(id), act);
+    };
+
+    ins(CMD_SAVE_FILE, PaletteAction::SaveFile);
+    ins(CMD_TOGGLE_SIDEBAR, PaletteAction::ToggleSidebar);
+    ins(CMD_QUICK_OPEN, PaletteAction::ToggleQuickOpen);
+    ins(CMD_COMMAND_PALETTE, PaletteAction::ToggleCommandPalette);
+    ins(CMD_FOCUS_SEARCH, PaletteAction::FocusSearch);
+    ins(CMD_SPLIT_RIGHT, PaletteAction::SplitRight);
+    ins(CMD_SPLIT_DOWN, PaletteAction::SplitDown);
+    ins(CMD_CLOSE_PANE, PaletteAction::ClosePane);
+    ins(CMD_CLOSE_ACTIVE_TAB, PaletteAction::CloseActiveTab);
+    ins(CMD_EDITOR_UNDO, PaletteAction::EditorUndo);
+    ins(CMD_EDITOR_REDO, PaletteAction::EditorRedo);
+    ins(CMD_EXPLORER_DELETE, PaletteAction::ExplorerDelete);
+
+    t
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use lini_commands::{context::keys, ContextKeys};
+
+    use super::*;
+
+    // ── Registry: basic completeness ────────────────────────────────────────────
+
+    /// Every command id registered in `build_registry` must appear in the dispatch table.
+    #[test]
+    fn every_registered_command_has_a_dispatch_entry() {
+        let registry = build_registry();
+        let table = build_dispatch_table();
+        for cmd in registry.all() {
+            assert!(
+                table.get(&cmd.id).is_some(),
+                "command {:?} is registered in the palette but missing from the dispatch table",
+                cmd.id.as_str()
+            );
+        }
+    }
+
+    /// Every entry in the dispatch table must correspond to a registered command.
+    #[test]
+    fn every_dispatch_entry_has_a_registered_command() {
+        let registry = build_registry();
+        let table = build_dispatch_table();
+        for id in table.inner.keys() {
+            assert!(
+                registry.get(id).is_some(),
+                "dispatch table entry {:?} is NOT in the registry",
+                id.as_str()
+            );
+        }
+    }
+
+    /// No duplicate command ids in the registry (registration order is stable).
+    #[test]
+    fn registry_has_no_duplicate_ids() {
+        let registry = build_registry();
+        let mut seen = std::collections::HashSet::new();
+        for cmd in registry.all() {
+            assert!(
+                seen.insert(cmd.id.as_str()),
+                "duplicate command id {:?} in registry",
+                cmd.id.as_str()
+            );
+        }
+    }
+
+    // ── ContextKeys filtering ───────────────────────────────────────────────────
+
+    /// With no context keys set, editor-gated commands (Undo, Redo, …) must be absent.
+    #[test]
+    fn editor_gated_commands_hidden_when_no_editor_focus() {
+        let registry = build_registry();
+        let ctx = ContextKeys::new(); // all false
+        let visible: Vec<&str> = registry
+            .list_for_palette(&ctx)
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert!(
+            !visible.contains(&CMD_EDITOR_UNDO),
+            "editor.undo must be hidden when editorFocused=false"
+        );
+        assert!(
+            !visible.contains(&CMD_EDITOR_REDO),
+            "editor.redo must be hidden when editorFocused=false"
+        );
+        // copy/paste/selectAll are not registered (no clipboard layer) — verify the basics.
+    }
+
+    /// With `editorFocused=true`, all editor-gated commands must appear.
+    #[test]
+    fn editor_gated_commands_visible_when_editor_focused() {
+        let registry = build_registry();
+        let mut ctx = ContextKeys::new();
+        ctx.set(keys::EDITOR_FOCUSED, true);
+        let visible: Vec<&str> = registry
+            .list_for_palette(&ctx)
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert!(
+            visible.contains(&CMD_EDITOR_UNDO),
+            "editor.undo must be visible when editorFocused=true"
+        );
+        assert!(
+            visible.contains(&CMD_EDITOR_REDO),
+            "editor.redo must be visible when editorFocused=true"
+        );
+        // redo is also editor-gated.
+        assert!(
+            visible.contains(&CMD_EDITOR_REDO),
+            "editor.redo must be visible when editorFocused=true (2nd check)"
+        );
+    }
+
+    /// Always-available commands appear regardless of context.
+    #[test]
+    fn workbench_commands_always_visible() {
+        for ctx in [ContextKeys::new(), {
+            let mut ctx = ContextKeys::new();
+            ctx.set(keys::EDITOR_FOCUSED, true);
+            ctx
+        }] {
+            let registry = build_registry();
+            let visible: Vec<&str> = registry
+                .list_for_palette(&ctx)
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect();
+            assert!(
+                visible.contains(&CMD_SAVE_FILE),
+                "workbench.saveFile must always be visible"
+            );
+            assert!(
+                visible.contains(&CMD_TOGGLE_SIDEBAR),
+                "workbench.toggleSidebar must always be visible"
+            );
+            assert!(
+                visible.contains(&CMD_QUICK_OPEN),
+                "workbench.quickOpen must always be visible"
+            );
+        }
+    }
+
+    /// The cursor-motion primitives (explicitly excluded from palette) must NOT be registered.
+    #[test]
+    fn cursor_motion_primitives_are_not_in_palette() {
+        let registry = build_registry();
+        let motion_ids = [
+            "editor.moveLeft",
+            "editor.moveRight",
+            "editor.moveUp",
+            "editor.moveDown",
+            "editor.lineStart",
+            "editor.lineEnd",
+            "editor.selectLeft",
+            "editor.selectRight",
+        ];
+        for id in &motion_ids {
+            let cid = CommandId::from(id.to_string());
+            assert!(
+                registry.get(&cid).is_none(),
+                "cursor motion primitive {:?} must NOT be in the palette registry",
+                id
+            );
+        }
+    }
+}

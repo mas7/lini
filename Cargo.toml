@@ -23,12 +23,26 @@ unicode-segmentation = "1.12"
 thiserror = "2.0"
 anyhow = "1.0"
 toml = "1.1"
+# Phase 5 (lini-config layered loader). serde derive backs the typed `Config` schema; `toml`
+# (above) already pulls serde transitively — pinned here so the typed deserialize is explicit.
+serde = { version = "1.0", features = ["derive"] }
 proptest = "1.5"
 criterion = "0.8"
+# Temp-dir fixtures for filesystem-touching tests (lini-search content-search oracle proptests).
+tempfile = "3"
 # Phase 4 (lini-fs). Pinned as ONE locked unit — do not float without re-validating
 # watcher behaviour and gitignore walk.
 notify = "8.2"
 ignore = "0.4"
+# Phase 5 (lini-search). The ripgrep crate-set + nucleo are pinned as ONE locked unit.
+# Do not float any of these independently: grep/grep-searcher/grep-regex share a common ABI
+# (all from the ripgrep repo); regex is the underlying engine; nucleo pins the fuzzy scorer.
+# Re-validate content search + fuzzy ranking proptests after any version bump.
+grep          = "0.4"
+grep-searcher = "0.1"
+grep-regex    = "0.1"
+regex         = "1.12"
+nucleo        = "0.5"
 # Trash (lini-fs T6): move-to-trash is the spec-D11 preferred remove strategy.
 # Pinned at 5 — the first edition with stable cross-platform freedesktop support.
 trash = "5"

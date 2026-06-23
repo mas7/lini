@@ -1,10 +1,14 @@
 //! `lini-workbench` — see AGENTS.md for this crate's charter.
 
+pub mod async_query;
 pub mod buffer_store;
+pub mod commands_setup;
 pub mod explorer;
 pub mod keymap;
+pub mod overlay;
 pub mod pane;
 pub mod panel;
+pub mod search;
 pub mod split;
 pub mod workbench;
 
@@ -14,17 +18,39 @@ pub mod workbench;
 #[cfg(test)]
 mod integration;
 
+/// Phase-5 definition-of-done gate (spec §7): the four customization/search flows — content
+/// search parity/ranking, command-palette `when`-filtering, keymap rebinding, and live
+/// theme/keymap reload — exercised end-to-end through the assembled [`Workbench`], asserting
+/// internal state. In-crate (not `tests/`) for the same reason as [`integration`].
+#[cfg(test)]
+mod integration_phase5;
+
+pub use async_query::{DebounceToken, QueryEpoch};
 pub use buffer_store::{BufferStore, WorkbenchError};
+pub use commands_setup::{build_dispatch_table, build_registry, DispatchTable, PaletteAction};
 pub use explorer::ExplorerElement;
 pub use explorer::{
     explorer_keymap, indent_x, row_top, validate_name, visible_rows, ExplorerEvent,
     ExplorerOpError, ExplorerView, NameError, Viewport, VisibleRows, FONT_SIZE_PX,
     INDENT_PER_DEPTH_PX, MAX_NAME_LEN, ROW_HEIGHT_PX,
 };
-pub use keymap::default_keymap;
+pub use keymap::{default_keymap, default_keymap_with_user};
+pub use overlay::palette::CommandPalette;
+pub use overlay::quick_open::{
+    collect_file_candidates, handle_activation, QuickOpen, QuickOpenKey,
+};
+pub use overlay::{FuzzyOverlay, PickerEvent, PickerItem};
 pub use pane::{pane_keymap, Pane};
+pub use search::{
+    flatten as flatten_results, FileGroup, ResultRow, SearchEvent, SearchPanel,
+    SearchResultsElement,
+};
 pub use split::{splits_keymap, Axis, PaneId, SplitView};
 pub use workbench::Workbench;
 
 #[cfg(any(test, feature = "perf-probe"))]
 pub use explorer::{rows_realized, rows_realized_reset};
+#[cfg(any(test, feature = "perf-probe"))]
+pub use overlay::{overlay_realized, overlay_realized_reset};
+#[cfg(any(test, feature = "perf-probe"))]
+pub use search::{results_realized, results_realized_reset};
