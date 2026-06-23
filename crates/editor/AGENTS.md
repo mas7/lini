@@ -73,6 +73,9 @@ Permitted but not yet added:
 
 - Virtualization: `prepaint` shapes ONLY the visible rows; work per frame is O(visible rows +
   selection ranges), independent of file size (the 120 Hz gate's algorithmic guarantee).
+- Degraded shaping (R1, master spec §5.4): a visible line longer than `MAX_SHAPED_BYTES`
+  (= `syntax::MAX_LINE_BYTES`, 32 KiB) is shaped only to a char-boundary-snapped prefix;
+  caret/selection columns clamp to that prefix via `x_for_index` (no panic).
 - The State/View seam: ALL layout math lives in the pure `projection` module (plain `f32` logical
   pixels, no gpui import); the element converts `f32` ↔ `gpui::Pixels` at the boundary.
 - All edits flow through `Document::apply` → `Buffer::apply`; the view never mutates the rope.

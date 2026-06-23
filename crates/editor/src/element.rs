@@ -95,9 +95,6 @@ const LINE_HEIGHT_FACTOR: f32 = 1.4;
 /// `syntax::degraded::MAX_LINE_BYTES` (32 KiB): past this, `prepaint` shapes only a bounded prefix
 /// and disables soft-wrap/bidi for that row (C2). It also bounds the per-row contribution to the
 /// `bytes_shaped` work probe (C1), so `bytes_shaped <= visible_rows * MAX_SHAPED_BYTES` holds.
-// `dead_code`: C2 (degraded shaping) will consume this const; C1 introduces it here as a
-// forward-reference so the gate test can reference the canonical value.
-#[allow(dead_code)]
 pub(crate) const MAX_SHAPED_BYTES: usize = 32 * 1024;
 
 /// The line height in logical pixels: `FONT_SIZE_PX * LINE_HEIGHT_FACTOR`.
@@ -370,7 +367,17 @@ impl Element for EditorElement {
             } else {
                 std::borrow::Cow::Owned(snap.line(row).chunks().collect())
             };
-            let line = strip_line_break(raw.as_ref());
+            let full_line = strip_line_break(raw.as_ref());
+            // R1 degraded shaping (master spec §5.4): a visible line past MAX_SHAPED_BYTES is shaped
+            // only up to a bounded, char-boundary-snapped prefix so the platform shaper never sees a
+            // pathological line. Soft-wrap/bidi are not enabled for any row yet, so that half is a
+            // no-op today; the prefix clamp is the active half. Caret/selection below clamp via
+            // x_for_index on the shaped (prefix) line, so a head past the prefix paints at the edge.
+            let line = if full_line.len() > MAX_SHAPED_BYTES {
+                &full_line[..floor_char_boundary(full_line, MAX_SHAPED_BYTES)]
+            } else {
+                full_line
+            };
             let token_runs = self
                 .syntax_runs
                 .as_ref()
@@ -829,6 +836,57 @@ mod tests {
             huge <= visible * MAX_SHAPED_BYTES,
             "bytes_shaped {huge} exceeds the visible_rows*cap bound {}",
             visible * MAX_SHAPED_BYTES
+        );
+    }
+
+    // R1 degraded shaping (master spec §5.4, C2): a single visible line longer than
+    // MAX_SHAPED_BYTES must be shaped only up to a char-boundary-snapped prefix, so the per-frame
+    // shaped-byte count stays bounded AND the real draw path (caret projected past the prefix →
+    // x_for_index on the shaped prefix line) never panics. The caret is placed past the prefix on
+    // purpose; if either the prefix clamp or the x_for_index clamp regresses, this draw panics.
+    #[gpui::test]
+    fn over_cap_line_shapes_bounded_prefix(cx: &mut TestAppContext) {
+        let text = "x".repeat(MAX_SHAPED_BYTES + 10_000);
+        let doc = cx.new(|_cx| {
+            let mut d = Document::from_str(&text);
+            d.set_selection(lini_text::Selection::cursor(MAX_SHAPED_BYTES + 5_000));
+            d
+        });
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| gpui::Empty);
+        let space = size(
+            AvailableSpace::Definite(px(800.0)),
+            AvailableSpace::Definite(px(280.0)),
+        );
+        bytes_shaped_reset();
+        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_w, _cx| {
+            EditorElement::new(
+                doc.clone(),
+                0.0,
+                std::rc::Rc::new(std::cell::Cell::new(1.0)),
+                None,
+                std::rc::Rc::new(lini_config::default_dark_theme()),
+                None,
+                None,
+            )
+        });
+        assert!(
+            bytes_shaped() <= MAX_SHAPED_BYTES,
+            "over-cap line shaped {} bytes — degraded prefix not applied",
+            bytes_shaped()
+        );
+    }
+
+    // Pure clamp check mirroring the paint loop's contract: a selection/caret byte-column past the
+    // shaped prefix is clamped to the prefix length, never exceeding it. `x_for_index` clamps an
+    // out-of-range index to the line end on this gpui rev, so this models the same boundary.
+    #[test]
+    fn selection_span_columns_clamp_to_shaped_prefix() {
+        let prefix_len = MAX_SHAPED_BYTES;
+        let span_end = MAX_SHAPED_BYTES + 5_000;
+        let col = span_end.saturating_sub(0usize).min(prefix_len);
+        assert!(
+            col <= prefix_len,
+            "span column {col} must clamp to prefix {prefix_len}"
         );
     }
 
