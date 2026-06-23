@@ -4,7 +4,8 @@
 //! - an [`ExplorerView`] sidebar (the built-in panel for Phase 4),
 //! - a [`SplitView`] main area (tabs + split panes),
 //! - a [`BufferStore`] shared document registry,
-//! - a [`SearchPanel`] (Task 13/14, Phase 5) for project-wide content search.
+//! - a [`SearchPanel`] (Task 13/14, Phase 5) for project-wide content search,
+//! - a [`QuickOpen`] overlay (Task 16, Phase 5) for ⌘P file + symbol navigation.
 //!
 //! # Wiring: explorer → pane
 //!
@@ -21,7 +22,15 @@
 //! `path` in the focused pane, then sets the opened document's selection to
 //! `byte_range` (so the matched text is selected), then calls `focus_active_editor`.
 //!
-//! Both subscriptions are stored in [`Workbench::_subscriptions`] so they are never
+//! # Wiring: Quick-Open overlay → pane (Task 16)
+//!
+//! [`Workbench::new`] subscribes to the [`FuzzyOverlay<QuickOpenKey>`] entity inside
+//! the [`QuickOpen`] view via [`overlay::quick_open::subscribe_overlay_activation`].
+//! On activation the subscription calls [`SplitView::open_in_focused`] for a file
+//! key, or opens the file + sets the selection to the symbol's line-start byte offset
+//! for a symbol key.  `focus_active_editor` is called in both cases.
+//!
+//! All subscriptions are stored in [`Workbench::_subscriptions`] so they are never
 //! silently dropped (a dropped [`Subscription`] stops firing).
 //!
 //! # Cmd-S save
@@ -45,7 +54,8 @@ use lini_text::{Selection, SelectionRange};
 
 use crate::buffer_store::{BufferStore, SaveOutcome, WorkbenchError};
 use crate::explorer::{ExplorerEvent, ExplorerView};
-use crate::keymap::{SaveFile, ToggleSidebar};
+use crate::keymap::{SaveFile, ToggleQuickOpen, ToggleSidebar};
+use crate::overlay::quick_open::{collect_file_candidates, handle_activation, QuickOpen};
 use crate::search::{SearchEvent, SearchPanel};
 use crate::split::SplitView;
 
@@ -56,12 +66,14 @@ const SIDEBAR_WIDTH_PX: f32 = 240.0;
 ///
 /// Assembles the sidebar (explorer) and the main area (split-pane editor surface)
 /// into a horizontal flex layout.  Owns the shared [`BufferStore`] and wires the
-/// explorer→pane and search-panel→pane event subscriptions.
+/// explorer→pane, search-panel→pane, and Quick-Open→pane event subscriptions.
 pub struct Workbench {
     /// The file-explorer sidebar view.
     explorer: Entity<ExplorerView>,
     /// The content-search panel (Task 13/14, Phase 5).
     search_panel: Entity<SearchPanel>,
+    /// The Quick-Open overlay view (Task 16, Phase 5).  Displayed on `cmd-p`.
+    quick_open: Entity<QuickOpen>,
     /// The recursive split-pane layout.
     splits: Entity<SplitView>,
     /// The shared document registry (one entry per canonical path).
@@ -123,7 +135,10 @@ impl Workbench {
         // Step 4: SearchPanel for project-wide content search (Task 13/14, Phase 5).
         let search_panel = cx.new(|cx| SearchPanel::new(root_for_search, provider_for_search, cx));
 
-        // Step 5: wire ExplorerEvent::OpenPath → SplitView::open_in_focused.
+        // Step 5: QuickOpen overlay (Task 16, Phase 5) for ⌘P file + symbol navigation.
+        let quick_open = cx.new(QuickOpen::new);
+
+        // Step 6: wire ExplorerEvent::OpenPath → SplitView::open_in_focused.
         // `subscribe_in` gives us access to the window inside the handler so we can
         // forward it to `open_in_focused`, which needs it for GPUI focus routing.
         let explorer_sub = cx.subscribe_in(
@@ -208,14 +223,37 @@ impl Workbench {
             },
         );
 
+        // Step 7: wire the Quick-Open overlay's PickerEvent::Activate(QuickOpenKey) →
+        // open in focused pane + navigate (Task 16, Phase 5). We subscribe to the INNER
+        // overlay entity (FuzzyOverlay<QuickOpenKey>) that `QuickOpen` wraps, because
+        // `FuzzyOverlay` emits `PickerEvent` directly.  `subscribe_in` is a method on
+        // `Context<Workbench>` so we wire it here, calling `handle_activation` from
+        // the `overlay::quick_open` module.
+        let quick_open_overlay = quick_open.read(cx).overlay().clone();
+        let splits_for_qo = splits.clone();
+        let store_for_qo = store.clone();
+        let quick_open_sub = cx.subscribe_in(
+            &quick_open_overlay,
+            window,
+            move |_this: &mut Workbench,
+                  _overlay,
+                  event: &crate::overlay::PickerEvent<crate::overlay::quick_open::QuickOpenKey>,
+                  window,
+                  cx| {
+                let crate::overlay::PickerEvent::Activate(key) = event;
+                handle_activation(key, &splits_for_qo, &store_for_qo, window, cx);
+            },
+        );
+
         Self {
             explorer,
             search_panel,
+            quick_open,
             splits,
             store,
             sidebar_open: true,
             focus: cx.focus_handle(),
-            _subscriptions: vec![explorer_sub, search_sub],
+            _subscriptions: vec![explorer_sub, search_sub, quick_open_sub],
             initial_focus_done: false,
         }
     }
@@ -332,6 +370,69 @@ impl Workbench {
         }
     }
 
+    /// Action handler for [`ToggleQuickOpen`] (`cmd-p`).
+    ///
+    /// Opens or closes the Quick-Open overlay and triggers candidate enumeration
+    /// when opening.  Collects the active snapshot on the UI thread before handing
+    /// off to the background executor (spec D3).
+    fn on_toggle_quick_open(
+        &mut self,
+        _: &ToggleQuickOpen,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_quick_open(cx);
+    }
+
+    /// Programmatically open the Quick-Open panel (exposed for tests).
+    ///
+    /// Collects the active-snapshot tuple and workspace file candidates on the UI
+    /// thread before handing off to the background executor (spec D3).
+    pub fn open_quick_open(&mut self, cx: &mut Context<Self>) {
+        // Collect the active document info on the UI thread: `Snapshot` is `Send +
+        // Clone`; `LanguageId` is `Copy`.  Only open documents can supply a snapshot
+        // (`is_open` check avoids triggering a disk read for never-opened paths).
+        let active_snapshot = self
+            .splits
+            .read(cx)
+            .focused_active_path(cx)
+            .and_then(|path| {
+                let lang = self.store.read(cx).language(&path)?;
+                if !self.store.read(cx).is_open(&path) {
+                    return None;
+                }
+                // `store.update` returns the already-open entity (dedup path).
+                let snapshot = self
+                    .store
+                    .update(cx, |s, cx| s.open(&path, cx))
+                    .ok()?
+                    .read(cx)
+                    .snapshot();
+                Some((path, snapshot, lang))
+            });
+
+        // Enumerate workspace file candidates on the UI thread (pure in-memory walk).
+        // We collect them here — before the `quick_open.update` borrow — because
+        // `Workspace` is not `Clone` and the explorer borrow cannot outlive the
+        // `quick_open.update` call on `self`.
+        let is_open = self.quick_open.read(cx).is_open();
+        if is_open {
+            self.quick_open.update(cx, |qo, cx| qo.close(cx));
+        } else {
+            let raw_candidates = collect_file_candidates(self.explorer.read(cx).workspace());
+            let root = self
+                .explorer
+                .read(cx)
+                .workspace()
+                .get(self.explorer.read(cx).workspace().root_id())
+                .map(|n| n.path.clone())
+                .unwrap_or_default();
+            self.quick_open.update(cx, |qo, cx| {
+                qo.open_panel_from_candidates(raw_candidates, root, active_snapshot, cx);
+            });
+        }
+    }
+
     /// Action handler for [`SaveFile`] (`cmd-s`).
     ///
     /// Resolves the focused pane's active path via [`SplitView::focused_active_path`].
@@ -406,6 +507,11 @@ impl Workbench {
     pub fn search_panel(&self) -> &Entity<SearchPanel> {
         &self.search_panel
     }
+
+    /// Access the inner `QuickOpen` entity (for tests and render).
+    pub fn quick_open(&self) -> &Entity<QuickOpen> {
+        &self.quick_open
+    }
 }
 
 impl Focusable for Workbench {
@@ -451,6 +557,7 @@ impl Render for Workbench {
             .key_context("Workbench")
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_save_file))
+            .on_action(cx.listener(Self::on_toggle_quick_open))
             .child(sidebar)
             .child(div().flex_1().h_full().child(self.splits.clone()))
     }
@@ -655,7 +762,7 @@ mod tests {
         let explorer_count = crate::explorer::explorer_keymap().len();
         let pane_count = crate::pane::pane_keymap().len();
         let split_count = crate::split::splits_keymap().len();
-        let workbench_own = 2; // SaveFile + ToggleSidebar
+        let workbench_own = crate::keymap::WORKBENCH_OWN_BINDINGS; // SaveFile + ToggleSidebar + ToggleQuickOpen
 
         let all = default_keymap();
         let expected = editor_count + explorer_count + pane_count + split_count + workbench_own;

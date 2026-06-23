@@ -36,6 +36,7 @@
 
 pub mod element;
 pub mod projection;
+pub mod quick_open;
 
 pub use element::OverlayElement;
 #[cfg(any(test, feature = "perf-probe"))]

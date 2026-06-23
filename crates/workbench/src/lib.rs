@@ -26,6 +26,9 @@ pub use explorer::{
     INDENT_PER_DEPTH_PX, MAX_NAME_LEN, ROW_HEIGHT_PX,
 };
 pub use keymap::default_keymap;
+pub use overlay::quick_open::{
+    collect_file_candidates, handle_activation, QuickOpen, QuickOpenKey,
+};
 pub use overlay::{FuzzyOverlay, PickerEvent, PickerItem};
 pub use pane::{pane_keymap, Pane};
 pub use search::{
