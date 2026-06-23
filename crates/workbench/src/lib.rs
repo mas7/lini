@@ -4,6 +4,7 @@ pub mod async_query;
 pub mod buffer_store;
 pub mod explorer;
 pub mod keymap;
+pub mod overlay;
 pub mod pane;
 pub mod panel;
 pub mod search;
@@ -25,6 +26,7 @@ pub use explorer::{
     INDENT_PER_DEPTH_PX, MAX_NAME_LEN, ROW_HEIGHT_PX,
 };
 pub use keymap::default_keymap;
+pub use overlay::{FuzzyOverlay, PickerEvent, PickerItem};
 pub use pane::{pane_keymap, Pane};
 pub use search::{
     flatten as flatten_results, FileGroup, ResultRow, SearchEvent, SearchPanel,
@@ -35,5 +37,7 @@ pub use workbench::Workbench;
 
 #[cfg(any(test, feature = "perf-probe"))]
 pub use explorer::{rows_realized, rows_realized_reset};
+#[cfg(any(test, feature = "perf-probe"))]
+pub use overlay::{overlay_realized, overlay_realized_reset};
 #[cfg(any(test, feature = "perf-probe"))]
 pub use search::{results_realized, results_realized_reset};
