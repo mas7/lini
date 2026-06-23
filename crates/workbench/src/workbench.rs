@@ -52,11 +52,13 @@ use gpui::{
 use lini_fs::{FileSystemProvider, GitignoreMatcher, Workspace};
 use lini_text::{Selection, SelectionRange};
 
-use lini_commands::ContextKeys;
+use lini_commands::{CommandId, CommandRegistry, ContextKeys, Keymap, DEFAULT_KEYMAP_TOML};
 
 use crate::buffer_store::{BufferStore, SaveOutcome, WorkbenchError};
+use crate::commands_setup::{build_dispatch_table, build_registry, DispatchTable, PaletteAction};
 use crate::explorer::{ExplorerEvent, ExplorerView};
 use crate::keymap::{FocusSearch, SaveFile, ToggleCommandPalette, ToggleQuickOpen, ToggleSidebar};
+use crate::overlay::palette::CommandPalette;
 use crate::overlay::quick_open::{collect_file_candidates, handle_activation, QuickOpen};
 use crate::search::{SearchEvent, SearchPanel};
 use crate::split::SplitView;
@@ -76,6 +78,15 @@ pub struct Workbench {
     search_panel: Entity<SearchPanel>,
     /// The Quick-Open overlay view (Task 16, Phase 5).  Displayed on `cmd-p`.
     quick_open: Entity<QuickOpen>,
+    /// The command palette overlay view (Task 18, Phase 5).  Displayed on `cmd-k`.
+    command_palette: Entity<CommandPalette>,
+    /// The built-in command registry for the palette (all palette-visible commands).
+    command_registry: CommandRegistry,
+    /// The dispatch table: `CommandId` → the workbench action to execute on palette activation.
+    dispatch_table: DispatchTable,
+    /// The parsed bundled keymap (used by the palette to populate the `detail` column with
+    /// the resolved keybinding string for each command).
+    keymap: Keymap,
     /// The recursive split-pane layout.
     splits: Entity<SplitView>,
     /// The shared document registry (one entry per canonical path).
@@ -144,6 +155,16 @@ impl Workbench {
 
         // Step 5: QuickOpen overlay (Task 16, Phase 5) for ⌘P file + symbol navigation.
         let quick_open = cx.new(QuickOpen::new);
+
+        // Step 5b: CommandPalette overlay (Task 18, Phase 5) for ⌘K command dispatch.
+        let command_palette = cx.new(CommandPalette::new);
+        // Parse the bundled default keymap once — used to populate detail (binding) strings.
+        let (keymap, keymap_errors) = Keymap::parse_layered(&[DEFAULT_KEYMAP_TOML]);
+        for err in &keymap_errors {
+            eprintln!("[lini-workbench] keymap parse error during Workbench::new: {err}");
+        }
+        let command_registry = build_registry();
+        let dispatch_table = build_dispatch_table();
 
         // Step 6: wire ExplorerEvent::OpenPath → SplitView::open_in_focused.
         // `subscribe_in` gives us access to the window inside the handler so we can
@@ -258,6 +279,23 @@ impl Workbench {
             },
         );
 
+        // Step 7b: wire the command-palette overlay's PickerEvent::Activate(CommandId) →
+        // dispatch_palette_action (Task 18). We subscribe to the INNER overlay entity
+        // (FuzzyOverlay<CommandId>) inside the CommandPalette view.
+        let palette_overlay = command_palette.read(cx).overlay().clone();
+        let palette_sub = cx.subscribe_in(
+            &palette_overlay,
+            window,
+            move |this: &mut Workbench,
+                  _overlay,
+                  event: &crate::overlay::PickerEvent<CommandId>,
+                  window,
+                  cx| {
+                let crate::overlay::PickerEvent::Activate(id) = event;
+                this.dispatch_palette_action(id, window, cx);
+            },
+        );
+
         // Initial reactive context: the explorer is focused on first render (see `render`), so seed
         // `explorerFocused`. The handlers below keep this in sync as focus / selection / overlay
         // state changes.
@@ -268,12 +306,16 @@ impl Workbench {
             explorer,
             search_panel,
             quick_open,
+            command_palette,
+            command_registry,
+            dispatch_table,
+            keymap,
             splits,
             store,
             sidebar_open: true,
             focus: cx.focus_handle(),
             context_keys,
-            _subscriptions: vec![explorer_sub, search_sub, quick_open_sub],
+            _subscriptions: vec![explorer_sub, search_sub, quick_open_sub, palette_sub],
             initial_focus_done: false,
         }
     }
@@ -438,21 +480,141 @@ impl Workbench {
 
     /// Action handler for [`ToggleCommandPalette`] (`cmd-k`).
     ///
-    /// Task 17 DEFINES the action and binds it so the chord is live; the command palette
-    /// view and its open/close behaviour are completed in Task 18. For now this records the
-    /// intent in the reactive [`ContextKeys`] snapshot (`paletteOpen`) so the wiring is
-    /// observable, without a real overlay to display.
+    /// Opens or closes the command palette overlay. When opening, builds the item list
+    /// from the built-in registry filtered by the current [`ContextKeys`] snapshot, with
+    /// keybinding strings from the bundled keymap in the `detail` column.
     fn on_toggle_command_palette(
         &mut self,
         _: &ToggleCommandPalette,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let now_open = !self
-            .context_keys
-            .get(lini_commands::context::keys::PALETTE_OPEN);
-        self.context_keys.set_palette_open(now_open);
+        self.open_command_palette(cx);
+    }
+
+    /// Programmatically open (or close) the command palette (exposed for tests).
+    ///
+    /// Toggles the palette overlay: if it is open, closes it; if it is closed, opens it
+    /// with the current `ContextKeys` snapshot and the bundled keymap.
+    pub fn open_command_palette(&mut self, cx: &mut Context<Self>) {
+        let is_open = self.command_palette.read(cx).is_open();
+        if is_open {
+            self.command_palette.update(cx, |p, cx| p.close(cx));
+            self.context_keys.set_palette_open(false);
+        } else {
+            // Snapshot the context keys so the palette reflects the current focus surface.
+            let ctx = self.context_keys.clone();
+            // We need to borrow the registry and keymap immutably while calling update.
+            // Clone the minimal data the palette needs so there is no simultaneous borrow.
+            let registry = &self.command_registry;
+            let keymap = &self.keymap;
+            let ctx_ref = &ctx;
+            self.command_palette.update(cx, |palette, cx| {
+                palette.open_with_context(registry, keymap, ctx_ref, cx);
+            });
+            self.context_keys.set_palette_open(true);
+        }
         cx.notify();
+    }
+
+    /// Dispatch a palette command id to the appropriate workbench action.
+    ///
+    /// Called by the subscription on `PickerEvent::Activate(id)` from the palette overlay.
+    /// Closes the palette first (the activation completes the selection), then executes
+    /// the mapped action. An id not in the dispatch table is a no-op (logged).
+    pub fn dispatch_palette_action(
+        &mut self,
+        id: &CommandId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Close the palette regardless of whether the id is recognized.
+        self.command_palette.update(cx, |p, cx| p.close(cx));
+        self.context_keys.set_palette_open(false);
+        cx.notify();
+
+        match self.dispatch_table.get(id).cloned() {
+            None => {
+                eprintln!(
+                    "[lini-workbench] palette: unknown command {:?} — no dispatch entry",
+                    id.as_str()
+                );
+            }
+            Some(action) => match action {
+                PaletteAction::ToggleSidebar => self.toggle_sidebar(cx),
+                PaletteAction::SaveFile => {
+                    let path_opt = self.splits.read(cx).focused_active_path(cx);
+                    if let Some(path) = path_opt {
+                        match self.store.update(cx, |s, cx| s.save(&path, cx)) {
+                            Ok(_) => {}
+                            Err(e) => {
+                                eprintln!("[lini-workbench] palette save failed for {path:?}: {e}")
+                            }
+                        }
+                    }
+                }
+                PaletteAction::ToggleQuickOpen => self.open_quick_open(cx),
+                // Re-opening the palette is a no-op here (we just closed it);
+                // the user must press cmd-k again to reopen it.
+                PaletteAction::ToggleCommandPalette => {}
+                PaletteAction::FocusSearch => {
+                    let handle = self.search_panel.focus_handle(cx);
+                    handle.focus(window, cx);
+                    self.context_keys.set_search_panel_focused(true);
+                    self.context_keys.set_explorer_focused(false);
+                    self.context_keys.set_editor_focused(false);
+                    cx.notify();
+                }
+                PaletteAction::SplitRight => {
+                    self.splits.update(cx, |sv, cx| {
+                        sv.split_focused(crate::split::Axis::Horizontal, window, cx);
+                    });
+                }
+                PaletteAction::SplitDown => {
+                    self.splits.update(cx, |sv, cx| {
+                        sv.split_focused(crate::split::Axis::Vertical, window, cx);
+                    });
+                }
+                PaletteAction::ClosePane => {
+                    self.splits.update(cx, |sv, cx| sv.close_focused(cx));
+                }
+                PaletteAction::CloseActiveTab => {
+                    self.splits
+                        .update(cx, |sv, cx| sv.close_active_tab_in_focused(cx));
+                }
+                PaletteAction::EditorUndo => {
+                    // Apply undo directly to the active document via the store.
+                    // The editor's `Undo` action type is crate-private; we reach
+                    // the same result by calling `Document::undo`.
+                    if let Some(path) = self.splits.read(cx).focused_active_path(cx) {
+                        if let Ok(doc) = self.store.update(cx, |s, cx| s.open(&path, cx)) {
+                            doc.update(cx, |d, cx| {
+                                d.undo();
+                                // Notify so the editor view observing this document repaints and
+                                // re-highlights the reverted text (it resyncs on the version bump).
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+                PaletteAction::EditorRedo => {
+                    if let Some(path) = self.splits.read(cx).focused_active_path(cx) {
+                        if let Ok(doc) = self.store.update(cx, |s, cx| s.open(&path, cx)) {
+                            doc.update(cx, |d, cx| {
+                                d.redo();
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+                PaletteAction::ExplorerDelete => {
+                    // Call delete_selected on the explorer; errors are logged inside.
+                    if let Err(e) = self.explorer.update(cx, |e, cx| e.delete_selected(cx)) {
+                        eprintln!("[lini-workbench] palette delete failed: {e}");
+                    }
+                }
+            },
+        }
     }
 
     /// Action handler for [`FocusSearch`] (`cmd-shift-f`).
@@ -576,16 +738,14 @@ impl Workbench {
         result
     }
 
-    // ── Test accessors ─────────────────────────────────────────────────────────
+    // ── Accessors ──────────────────────────────────────────────────────────────
 
-    /// Access the inner `SplitView` entity for test inspection.
-    #[cfg(test)]
+    /// Access the inner `SplitView` entity.
     pub fn splits(&self) -> &Entity<SplitView> {
         &self.splits
     }
 
-    /// Access the inner `ExplorerView` entity for test inspection.
-    #[cfg(test)]
+    /// Access the inner `ExplorerView` entity.
     pub fn explorer(&self) -> &Entity<ExplorerView> {
         &self.explorer
     }
@@ -604,6 +764,11 @@ impl Workbench {
     /// Access the inner `QuickOpen` entity (for tests and render).
     pub fn quick_open(&self) -> &Entity<QuickOpen> {
         &self.quick_open
+    }
+
+    /// Access the inner `CommandPalette` entity (for tests and render).
+    pub fn command_palette(&self) -> &Entity<CommandPalette> {
+        &self.command_palette
     }
 }
 

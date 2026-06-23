@@ -2,6 +2,7 @@
 
 pub mod async_query;
 pub mod buffer_store;
+pub mod commands_setup;
 pub mod explorer;
 pub mod keymap;
 pub mod overlay;
@@ -19,6 +20,7 @@ mod integration;
 
 pub use async_query::{DebounceToken, QueryEpoch};
 pub use buffer_store::{BufferStore, WorkbenchError};
+pub use commands_setup::{build_dispatch_table, build_registry, DispatchTable, PaletteAction};
 pub use explorer::ExplorerElement;
 pub use explorer::{
     explorer_keymap, indent_x, row_top, validate_name, visible_rows, ExplorerEvent,
@@ -26,6 +28,7 @@ pub use explorer::{
     INDENT_PER_DEPTH_PX, MAX_NAME_LEN, ROW_HEIGHT_PX,
 };
 pub use keymap::default_keymap;
+pub use overlay::palette::CommandPalette;
 pub use overlay::quick_open::{
     collect_file_candidates, handle_activation, QuickOpen, QuickOpenKey,
 };

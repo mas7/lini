@@ -35,6 +35,7 @@
 //! `results_realized`.
 
 pub mod element;
+pub mod palette;
 pub mod projection;
 pub mod quick_open;
 

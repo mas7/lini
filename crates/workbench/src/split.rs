@@ -574,6 +574,20 @@ impl SplitView {
         self.splits.focused()
     }
 
+    /// Close the active tab in the focused pane (no-op when the pane has no open tabs).
+    ///
+    /// Called by the command palette when the user activates `pane.closeActiveTab`.
+    pub fn close_active_tab_in_focused(&mut self, cx: &mut Context<Self>) {
+        let id = self.splits.focused();
+        if let Some(pane_entity) = self.panes.get(&id).cloned() {
+            pane_entity.update(cx, |pane, cx| {
+                if let Some(i) = pane.active {
+                    pane.close(i, cx);
+                }
+            });
+        }
+    }
+
     /// Return a reference to the `Entity<Pane>` for `id`, or `None` if not present.
     ///
     /// Available for test-only inspection (e.g. asserting `active_doc_id` equality).
