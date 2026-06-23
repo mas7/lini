@@ -25,6 +25,8 @@ anyhow = "1.0"
 toml = "1.1"
 proptest = "1.5"
 criterion = "0.8"
+# Temp-dir fixtures for filesystem-touching tests (lini-search content-search oracle proptests).
+tempfile = "3"
 # Phase 4 (lini-fs). Pinned as ONE locked unit — do not float without re-validating
 # watcher behaviour and gitignore walk.
 notify = "8.2"

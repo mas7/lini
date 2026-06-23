@@ -14,8 +14,10 @@
 //! This crate owns **no GPUI state**, **no scheduling**, and **no debouncing** — those belong to
 //! `lini-workbench`.  See `crates/search/AGENTS.md` for the full charter.
 
+pub mod content;
 pub mod fuzzy;
 pub mod types;
 
+pub use content::ContentSearch;
 pub use fuzzy::FuzzyMatcher;
 pub use types::{Candidate, Match, Query, QueryKind, Scored, SearchError, SearchOpts, SearchToken};

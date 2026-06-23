@@ -21,7 +21,7 @@ debounces keystrokes, and epoch-supersedes stale results via the `SearchToken` (
 
 ## Public API contract
 
-*(Task 2 LANDED — types + FuzzyMatcher shipped.  Task 3 — ContentSearch; Task 4 — candidate
+*(Tasks 2–3 LANDED — types, FuzzyMatcher, and ContentSearch shipped.  Task 4 — candidate
 enumeration still pending.  This section MUST be updated in the same commit as each new public item.)*
 
 ### Task 2 — shipped (`crates/search/src/{types.rs, fuzzy.rs}`)
@@ -35,9 +35,24 @@ enumeration still pending.  This section MUST be updated in the same commit as e
 - `SearchError` — `thiserror` enum: `Regex(regex::Error)`, `Glob(String)`, `Walk(String)`, `Io(std::io::Error)`; never panics
 - **`FuzzyMatcher::match_candidates(candidates: &[Candidate], pattern: &str) -> Vec<Scored>`** — pure, no disk; empty pattern returns all in input order; non-empty returns matches sorted descending score then ascending `candidate_id`; `match_indices` strictly increasing and in-range
 
-### Tasks 3–4 — pending
+### Task 3 — shipped (`crates/search/src/content.rs`)
 
-- `ContentSearch::run(root: &Path, query: &Query, opts: SearchOpts, token: &SearchToken, sink: &mut dyn FnMut(Vec<Match>))` — blocking; workbench spawns off-thread
+- **`ContentSearch` (ZST)** with
+  **`ContentSearch::run(root: &Path, query: &Query, opts: &SearchOpts, token: &SearchToken, sink: &mut dyn FnMut(Vec<Match>)) -> Result<(), SearchError>`** — blocking; the workbench spawns it off-thread.  Buffers matches **per file** and flushes a non-empty `Vec<Match>` batch to `sink` (capped at 1024 matches per intra-file flush so a pathological file stays bounded); `sink` is never called with an empty batch.
+
+  Decided semantics (load-bearing for downstream consumers):
+  - **`Match::byte_range` is an ABSOLUTE file offset** — line-start byte offset + the in-line match span — NOT an offset within `line_text`.  T14 needs absolute offsets to open the file and select the hit.  `col` stays 1-based **within the line**.
+  - **One match per line** — the first match on each line is emitted (mirrors ripgrep's one-`find`-per-`SinkMatch`); additional occurrences on the same line are not surfaced.
+  - **Zero-width matches are skipped** — a nullable `Regex` (e.g. `x*` or `foo|`) that locates an empty span (`start == end`) emits NO `Match`, so a downstream consumer (T14 open-and-select) never receives a degenerate empty `byte_range`.
+  - **Word mode is ripgrep `-w`** — `.word(true)` wraps the pattern in *half* word-boundary look-arounds (`WordStart/EndHalfUnicode`), NOT the symmetric `\b…\b`: a pattern with a non-word edge (e.g. `-2`) still matches `"abc -2 foo"`. The oracle reproduces this with `\b{start-half}…\b{end-half}`.
+  - **Sequential walk** — uses the single-threaded `ignore::Walk`, not `WalkParallel`.  The sink is a non-`Sync` `&mut FnMut` and batch ordering must be deterministic for the oracle proptests; the workbench already runs the whole call off the UI thread.
+  - **Gitignore in a non-git root** — when `opts.gitignore` is true the walk sets `require_git(false)` so a plain (non-`.git`) project root still honours `.gitignore` (spec D9).
+  - **Override precedence** — include/exclude globs are `ignore::overrides`; a non-`!` include whitelist re-includes a gitignored file (ripgrep `-g` semantics).  With both glob lists empty, NO override is attached (every file passes).
+  - **Resilience** — a single unreadable entry / per-file I/O error is skipped (the walk continues); only a fatal non-I/O walk error becomes `SearchError::Walk`.  A matcher build failure → `SearchError::Regex`; a malformed glob → `SearchError::Glob`.
+  - **Cancellation** — `token.is_cancelled()` is polled before the walk, between files, and inside the per-file sink; a pre-cancelled token yields **zero** batches and a mid-search cancel emits nothing past the cancel point (Invariant 4).
+
+### Task 4 — pending
+
 - `file_candidates(ws: &fs::Workspace) -> Vec<Candidate>` — pure over the in-memory Workspace tree
 
 ## Allowed dependencies
