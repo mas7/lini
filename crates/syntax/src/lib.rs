@@ -14,3 +14,6 @@ pub use highlight::{highlight, HighlightMap, TokenCache, TokenRun};
 
 mod degraded;
 pub use degraded::should_highlight;
+
+mod symbols;
+pub use symbols::{symbols, tags_query, Symbol, SymbolKind};

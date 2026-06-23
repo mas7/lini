@@ -31,6 +31,50 @@ NO scheduling (the editor spawns the reparse), NO gpui, NO theme/color knowledge
   64; `TokenCache` (per visible row: `Vec<TokenRun>`), `TokenRun { style: StyleId, len: u32 }`.
 - `should_highlight(snapshot: &Snapshot) -> bool` — degraded-mode guard: returns `false` for files
   >4 MiB or with any line >32 KiB; checked before spawning a reparse.
+- `symbols(snapshot: &Snapshot, lang: LanguageId) -> Vec<Symbol>` — document-symbol extraction via
+  the grammar's `tags.scm` (additive to the highlight engine, D4; same `reparse` + chunked
+  `TextProvider` + raw `QueryCursor` pattern). Returns `[]` when `lang` has no tags query or the
+  snapshot fails to parse. Collects **definitions only** (`@definition.<kind>` + `@name` per match;
+  `@reference.*` skipped). `Symbol { name: String, kind: SymbolKind, byte_range: Range<usize>, line:
+  u32 }` (`byte_range` spans the definition node; `line` is the 1-based start row from
+  `byte_to_point(start).row + 1`). `SymbolKind` ∈ `{ Function, Method, Class, Interface, Module,
+  Macro, Constant, Field, Type }` — exactly the `@definition.*` kinds the bundled grammars emit; an
+  unrecognized kind is skipped. Note the kinds reflect the **grammar's** tags, not the language
+  concept (PHP `method_declaration` → `Function`; Rust `struct`/`enum`/`type` → `Class`; only
+  *declarations/signatures* and *abstract* classes are tagged in TS — concrete `class`/`function`
+  bodies are not).
+- `tags_query(lang: LanguageId) -> Option<&'static str>` — the tags-query const adapter mirroring
+  `grammar()`. **Supported**: `Rust` (`tree_sitter_rust::TAGS_QUERY`), `JavaScript`, `Python`, `Go`,
+  `C`, `Php` use their crate's `TAGS_QUERY` (verified against the pinned crates); `TypeScript` **and**
+  `Tsx` use a **vendored, augmented** query (see *tags-query sources* below), one query shared by both
+  grammars as with their highlights query. **Unsupported → `None`** (the grammar crate ships no
+  `tags.scm`): `Json`, `Markdown`, `Html`, `Css` → `symbols` returns `[]` (the per-grammar seam, D4).
+  `lini-search` does NOT depend on `syntax` — the workbench wires file → `Snapshot` → `symbols` →
+  fuzzy candidates.
+
+  ### tags-query sources
+
+  Most grammars use their crate's bundled `TAGS_QUERY` verbatim. The one exception:
+
+  - **TypeScript / TSX → vendored `crates/syntax/queries/typescript-tags.scm`** (`include_str!`d as
+    `symbols::TYPESCRIPT_TAGS_QUERY`). `tree-sitter-typescript`'s upstream `TAGS_QUERY` tags only
+    *signatures*/*abstract* declarations (`function_signature`, `method_signature`,
+    `abstract_class_declaration`, `interface_declaration`, `module`) — it does NOT tag concrete
+    `class_declaration` / `function_declaration` / arrow `lexical_declaration`, so Quick-Open over an
+    ordinary `.ts`/`.tsx` file returned `[]`. The vendored query keeps every upstream `@definition.*`
+    rule and ADDS the concrete rules `tree-sitter-javascript`'s tags query carries, adapted to the TS
+    grammar's node/field names (verified against 0.23.2; compiles against both `LANGUAGE_TYPESCRIPT`
+    and `LANGUAGE_TSX`). The compile-guard test asserts it compiles for both grammars.
+
+  ### Known per-grammar limitations (reflect the grammar's tags, not the language concept)
+
+  - Rust: an impl method is tagged twice by the grammar (`@definition.method` via `declaration_list`
+    AND the standalone `@definition.function`); `symbols()` **deduplicates** by definition-node start,
+    keeping the more-specific `Method`.
+  - Go: only `type_spec` definitions surface as `Type`; the `type A = int` **alias** form
+    (`type_alias`) is NOT surfaced.
+  - PHP `method_declaration` → `Function` (not `Method`); Rust `struct`/`enum`/`union`/`type` →
+    `Class`.
 - `SyntaxError` (thiserror) for grammar load / query compile failures.
 
 ## Allowed dependencies
