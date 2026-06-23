@@ -29,7 +29,7 @@ snapshot that is fed into `ContextKeys`.
 
 ## Public API contract
 
-*(Task 11 is NOT yet landed. Task 10 is shipped — signatures below are as-implemented.)*
+*(Tasks 10 and 11 are shipped — signatures below are as-implemented.)*
 
 ### Core types (Task 10 — SHIPPED)
 
@@ -67,18 +67,40 @@ snapshot that is fed into `ContextKeys`.
 - `WhenParseError` — `thiserror` enum: `UnexpectedToken { position, token }`,
   `UnexpectedEof { position }`, `UnclosedParen { position }`.
 
-### Keymap types (Task 11)
+### Keymap types (Task 11 — SHIPPED)
 
-- `Binding { key_stroke: String, command: CommandId, when: Option<WhenClause> }` — a single
-  key-to-command binding with an optional `when` guard.
-- `Keymap` — a parsed, validated collection of `Binding`s.
-  - `Keymap::parse(toml_str: &str) -> Result<Self, KeymapError>` — pure TOML parse of a keymap file;
-    never panics; unknown keys degrade gracefully (TOML forward-compat).
-  - `Keymap::resolve<'a>(&'a self, key_stroke: &str, ctx: &ContextKeys) -> Option<&'a CommandId>` —
-    evaluates all matching `Binding`s in priority order (first match whose `when` evaluates to `true`,
-    or `None`). Total, deterministic, never panics.
-- `KeymapError` — `thiserror` enum: `Toml(toml::de::Error)`, `InvalidWhen { expr: String, source:
-  WhenParseError }`, `MissingField(String)`.
+- `Keystroke` — a PURE, normalized key chord: a modifier bitfield + a lowercased base `key: String`,
+  parsed from the **gpui-style** keystroke string so Task 17 maps a runtime `gpui::Keystroke` 1:1
+  (NO gpui dep — matched textually). `Clone + PartialEq + Eq + Hash + Debug + Display`. Equality and
+  hashing **ignore modifier order** (`"cmd-shift-p" == "shift-cmd-p"`). Format: dash-separated
+  tokens; every token but the last is a modifier (`cmd`/`super`/`win`, `ctrl`, `alt`/`option`,
+  `shift`, `fn`/`function`), the last is the base key. A trailing `-` is the literal dash key
+  (`"cmd--"` = cmd + `-`). Public surface:
+  - `Keystroke::parse(input: &str) -> Result<Self, KeymapError>` — never panics.
+  - `key() -> &str`; `has_command/has_control/has_alt/has_shift/has_function() -> bool`.
+- `Binding { key: Keystroke, command: CommandId, when: WhenClause }` — a single key-to-command
+  binding. A binding with no `when` field in TOML carries `WhenClause::True`. `Clone + Debug`.
+- `Keymap` — a parsed, layered collection of `Binding`s (append order = layer-then-declaration).
+  - `Keymap::parse_layered(layers: &[&str]) -> (Keymap, Vec<KeymapError>)` — parses each TOML layer's
+    `[[binding]] key, command, when` tables. **Friendly/degrading** (mirrors `lini-config`): a
+    malformed layer or `[[binding]]` (bad TOML, bad key, bad `when`, missing field) is SKIPPED and
+    recorded as a `KeymapError`; it never aborts the keymap. Later layers override earlier — for a
+    same `(key, when)` the LAST layer wins; distinct-`when` bindings on one key coexist. Always
+    returns a usable `Keymap`. Never panics.
+  - `Keymap::resolve(&self, keystroke: &Keystroke, ctx: &ContextKeys) -> Option<CommandId>` — among
+    bindings whose `key` matches AND whose `when` holds under `ctx`, returns the **last-layer**
+    winner (D6: when-filtered, last-layer-wins). Total, deterministic, never panics.
+  - `len() / is_empty() / bindings() -> impl Iterator<Item = &Binding>`.
+- `DEFAULT_KEYMAP_TOML: &str` — the bundled default keymap (`include_str!` of
+  `crates/commands/keymaps/default.toml`), enumerating every binding migrated from the hardcoded
+  Phase-4 keymaps (editor / explorer / pane / splits / workbench contexts, mapped to
+  `editor.*`/`explorer.*`/`pane.*`/`splits.*`/`workbench.*` ids with a `when` mirroring each key
+  context) plus the new Phase-5 overlay bindings (`cmd-p` → `workbench.quickOpen`, `cmd-k` →
+  `workbench.commandPalette`, `cmd-shift-f` → `workbench.focusSearch`). Task 17 wires each id to its
+  gpui action; a snapshot test there asserts equivalence to the retired hardcoded keymaps.
+- `KeymapError` — `thiserror` enum: `LayerParse { layer, message }`, `MissingField { layer, index,
+  field }`, `EmptyKeystroke`, `InvalidKeystroke { keystroke }`, `InvalidWhen { expr, source:
+  WhenParseError }`.
 
 ## Allowed dependencies
 
@@ -181,10 +203,21 @@ Dev-only:
   empty context is all-false. Parse error tests: malformed expressions return `Err`, never panic.
   ≥90% coverage.
 
-- **`crates/commands/src/keymap.rs` (Task 11):** proptest — `resolve` returns first matching binding,
-  `when=None` always matches, `when` guards respected, `None` when no binding matches. Parse error
-  tests: malformed TOML → `KeymapError::Toml`, bad `when` expr → `KeymapError::InvalidWhen`. ≥90%
-  coverage.
+- **`crates/commands/src/binding.rs` (Task 11):** proptest — `Keystroke::parse` round-trips and is
+  modifier-order-independent (`"cmd-shift-p" == "shift-cmd-p"`, equal hashes); `parse` never panics
+  on arbitrary input. Unit tests cover modifier aliases, the dash key, normalization, and parse
+  errors. ≥90% coverage.
+
+- **`crates/commands/src/keymap.rs` (Task 11):** proptest — `resolve` is total (never panics);
+  last-layer-wins for a same `(key, when)` across layers; a malformed binding is skipped without
+  dropping its neighbors. Unit tests: distinct-`when` bindings on one key coexist; `when` guards
+  respected; malformed layer/binding recorded as a `KeymapError`, rest still parse. **Golden test:**
+  the bundled `keymaps/default.toml` (`DEFAULT_KEYMAP_TOML`) parses with ZERO errors and every
+  binding has a parseable key + when. ≥90% coverage.
+
+- **Bundled keymap (`crates/commands/keymaps/default.toml`):** the single source of truth for the
+  migrated default bindings; `include_str!`-ed as `DEFAULT_KEYMAP_TOML`. Edit this file (not Rust
+  code) to change a default binding; the golden test enforces it stays parseable.
 
 - All tests are deterministic (no unseeded random), headless (no GPUI, no I/O), and run under
   `cargo xtask check` without requiring a display server.

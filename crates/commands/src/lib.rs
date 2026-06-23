@@ -7,8 +7,10 @@
 //!   [`WhenClause`]) but **no handler closures**. The workbench owns dispatch.
 //! - A [`WhenClause`] expression tree and [`ContextKeys`] snapshot that evaluates
 //!   command/keybinding applicability in `O(expr)` time, totally and without panicking.
-//! - A data-driven [`Keymap`] that parses keymap TOML (fed from `lini-config`) and resolves a
-//!   keystroke + context pair to the first matching [`CommandId`] (Task 11, not yet landed).
+//! - A data-driven [`Keymap`] that parses layered keymap TOML (fed from `lini-config`) and resolves
+//!   a [`Keystroke`] + [`ContextKeys`] pair to the winning [`CommandId`] (last-layer-wins,
+//!   `when`-filtered). A bundled default keymap ([`DEFAULT_KEYMAP_TOML`]) enumerates every migrated
+//!   binding.
 //!
 //! **No GPUI, no I/O, no async.** The workbench owns all of those concerns.
 
@@ -26,3 +28,9 @@ pub use registry::CommandRegistry;
 
 pub mod when;
 pub use when::{WhenClause, WhenParseError};
+
+pub mod binding;
+pub use binding::{Binding, KeymapError, Keystroke};
+
+pub mod keymap;
+pub use keymap::{Keymap, DEFAULT_KEYMAP_TOML};
