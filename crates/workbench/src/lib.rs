@@ -52,6 +52,8 @@ pub use workbench::Workbench;
 #[cfg(any(test, feature = "perf-probe"))]
 pub use explorer::{rows_realized, rows_realized_reset};
 #[cfg(any(test, feature = "perf-probe"))]
-pub use overlay::{overlay_realized, overlay_realized_reset};
+pub use overlay::{
+    overlay_realized, overlay_realized_reset, picker_materialized, picker_materialized_reset,
+};
 #[cfg(any(test, feature = "perf-probe"))]
 pub use search::{results_realized, results_realized_reset};

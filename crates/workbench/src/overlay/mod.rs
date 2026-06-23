@@ -32,7 +32,10 @@
 //! `overlay_realized()` / `overlay_realized_reset()` (gated by
 //! `#[cfg(any(test, feature = "perf-probe"))]`) count shaped rows per frame —
 //! the CI O(visible) assertion (D11), mirroring `rows_realized` and
-//! `results_realized`.
+//! `results_realized`. `picker_materialized()` /
+//! `picker_materialized_reset()` count owned-label materializations, asserting
+//! the picker borrows the corpus and clones a `SharedString` only for the
+//! visible window (the HIGH-2 O(visible) gate).
 
 pub mod element;
 pub mod palette;
@@ -41,7 +44,9 @@ pub mod quick_open;
 
 pub use element::OverlayElement;
 #[cfg(any(test, feature = "perf-probe"))]
-pub use element::{overlay_realized, overlay_realized_reset};
+pub use element::{
+    overlay_realized, overlay_realized_reset, picker_materialized, picker_materialized_reset,
+};
 pub use projection::{
     floor_char_boundary, row_top, visible_rows, Viewport, VisibleRows, FONT_SIZE_PX, ROW_HEIGHT_PX,
 };
@@ -101,8 +106,10 @@ pub struct FuzzyOverlay<K: Clone + 'static> {
     query: String,
 
     /// The full candidate list set by the host. `candidate_id` in a `Scored`
-    /// entry maps back to the index into this `Vec`.
-    items: Vec<PickerItem<K>>,
+    /// entry maps back to the index into this slice. Stored as a shared
+    /// `Rc<[PickerItem<K>]>` so `render` hands the element a borrowable handle
+    /// (cheap pointer clone) rather than cloning the corpus every frame (HIGH-2).
+    items: Rc<[PickerItem<K>]>,
 
     /// The parallel `Candidate` list derived from `items` (one per item, in
     /// the same order). Pre-built so `set_query` doesn't rebuild it on every
@@ -136,7 +143,7 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
     pub fn new(_cx: &mut Context<Self>) -> Self {
         Self {
             query: String::new(),
-            items: Vec::new(),
+            items: Rc::from(Vec::new()),
             candidates: Vec::new(),
             scored: Vec::new(),
             selected: 0,
@@ -159,7 +166,7 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
                 text: it.label.clone(),
             })
             .collect();
-        self.items = items;
+        self.items = Rc::from(items);
         self.selected = 0;
         // Re-run the current query against the new corpus.
         self.dispatch_filter(cx);
@@ -301,8 +308,24 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
         Rc::clone(&self.content_top)
     }
 
-    /// Build the `(label, detail)` row list the element paints, ordered by
-    /// the current `scored` result. Called in `render`.
+    /// The shared corpus + scored display order the element borrows from.
+    ///
+    /// Returns a cheap `Rc` clone of the candidate corpus and a freshly built
+    /// `Rc<[u32]>` of `candidate_id`s in `scored` order. The element indexes
+    /// `order[row]` → `items[id]` and materializes a `SharedString` only for
+    /// the VISIBLE window — so no owned label clone of the whole corpus happens
+    /// per frame (HIGH-2 fix). Building the order is `O(scored)` (just `u32`
+    /// indices), not `O(corpus * label_len)`; the per-frame materialization is
+    /// `O(visible)` and lives in the element's `shape_row`.
+    pub fn display(&self) -> (Rc<[PickerItem<K>]>, Rc<[u32]>) {
+        let order: Rc<[u32]> = self.scored.iter().map(|s| s.candidate_id).collect();
+        (Rc::clone(&self.items), order)
+    }
+
+    /// Materialize the displayed `(label, detail)` rows in scored order — for
+    /// TEST inspection only. The production paint path NEVER calls this; it uses
+    /// the borrowing [`display`](Self::display) handle instead.
+    #[cfg(test)]
     pub fn display_rows(&self) -> Vec<(String, Option<String>)> {
         self.scored
             .iter()
@@ -322,11 +345,17 @@ impl<K: Clone + 'static> Render for FuzzyOverlay<K> {
         use gpui::ParentElement;
         // The element is wrapped in a `div` host so the host can embed the picker
         // inside a modal or panel. `OverlayElement` does the actual drawing.
-        let rows = Rc::new(self.display_rows());
+        //
+        // Pass the SHARED corpus handle + the scored order (two cheap `Rc`
+        // clones), NOT a freshly-built `Vec` of owned label strings — the
+        // element borrows labels and materializes only the visible window
+        // (HIGH-2 fix).
+        let (items, order) = self.display();
         let content_top = Rc::clone(&self.content_top);
         let selected = self.selected;
         gpui::div().child(OverlayElement::<K>::new(
-            rows,
+            items,
+            order,
             0.0, // scroll_top_rows wired per-scroll-event (Task 16)
             selected,
             content_top,
@@ -605,18 +634,23 @@ mod tests {
 
         fn realized_for_n(cx: &mut TestAppContext, n: usize) -> usize {
             let (_view, vcx) = cx.add_window_view(|_window, _cx| gpui::Empty);
-            let rows: Vec<(String, Option<String>)> =
-                (0..n).map(|i| (format!("item-{i}"), None)).collect();
+            let items: Rc<[PickerItem<u32>]> = (0..n)
+                .map(|i| PickerItem {
+                    label: format!("item-{i}"),
+                    detail: None,
+                    key: i as u32,
+                })
+                .collect();
+            let order: Rc<[u32]> = (0..n as u32).collect();
             // Viewport: 440px / 22px = 20 visible rows.
             let space = size(
                 AvailableSpace::Definite(px(400.0)),
                 AvailableSpace::Definite(px(440.0)),
             );
             overlay_realized_reset();
-            let rows_rc = Rc::new(rows);
             let ct = Rc::new(Cell::new(0.0_f32));
             vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_w, _cx| {
-                OverlayElement::<u32>::new(rows_rc.clone(), 0.0, 0, ct.clone())
+                OverlayElement::<u32>::new(items.clone(), order.clone(), 0.0, 0, ct.clone())
             });
             overlay_realized()
         }

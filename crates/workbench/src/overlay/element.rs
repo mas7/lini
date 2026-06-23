@@ -21,10 +21,11 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, Element, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
-    Pixels, ShapedLine, Style, TextAlign, TextRun, Window,
+    Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun, Window,
 };
 
 use crate::overlay::projection::{self, Viewport};
+use crate::overlay::PickerItem;
 
 // ── perf-probe: overlay_realized counter ─────────────────────────────────
 //
@@ -61,6 +62,43 @@ fn note_row_realized() {
 #[cfg(not(any(test, feature = "perf-probe")))]
 #[inline]
 fn note_row_realized() {}
+
+// ── perf-probe: picker_materialized counter ──────────────────────────────
+//
+// Counts how many picker LABELS are materialized into an owned `SharedString`
+// for the shaper, incremented once per visible label actually shaped in
+// `shape_row`. Because the element borrows `label`/`detail` from a shared
+// `Rc<[PickerItem<K>]>` and only the visible window is shaped, this counter is
+// `O(visible)` — independent of corpus size — proving the HIGH-2 fix (the old
+// `display_rows` cloned an owned `String` for EVERY scored item every frame).
+// Mirrors `overlay_realized` exactly; compiled out of release builds.
+
+#[cfg(any(test, feature = "perf-probe"))]
+thread_local! {
+    static PICKER_MATERIALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the picker-materialized probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn picker_materialized_reset() {
+    PICKER_MATERIALIZED.with(|c| c.set(0));
+}
+
+/// Read the picker-materialized probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn picker_materialized() -> usize {
+    PICKER_MATERIALIZED.with(std::cell::Cell::get)
+}
+
+/// Increment the materialized probe. No-op when compiled out.
+#[cfg(any(test, feature = "perf-probe"))]
+#[inline]
+fn note_label_materialized() {
+    PICKER_MATERIALIZED.with(|c| c.set(c.get() + 1));
+}
+#[cfg(not(any(test, feature = "perf-probe")))]
+#[inline]
+fn note_label_materialized() {}
 
 // ── Chrome color constants ─────────────────────────────────────────────────
 //
@@ -139,15 +177,24 @@ pub struct OverlayPrepaint {
 ///
 /// Generic over `K` so the same element type is used by Quick-Open
 /// (K = file-path/symbol-key) and the command palette (K = `CommandId`).
-/// The element does NOT inspect `K`; it only needs the `(label, detail)`
-/// strings and the selected index.
+/// The element does NOT inspect `K`; it borrows the `label`/`detail` strings
+/// from the shared corpus and needs only the selected index.
+///
+/// To avoid the HIGH-2 per-frame O(N) materialization, the element BORROWS its
+/// rows from the view's shared `items: Rc<[PickerItem<K>]>` and a scored-order
+/// `order: Rc<[u32]>` (each `u32` is the `candidate_id` index into `items`),
+/// shaping owned `SharedString`s only for the visible window.
 pub struct OverlayElement<K> {
-    /// The displayable rows for this frame (already filtered + ordered by the
-    /// view's `FuzzyMatcher` run). Each entry carries `(label, detail)`.
-    rows: Rc<Vec<(String, Option<String>)>>,
+    /// The shared candidate corpus, owned by the view and handed to the element
+    /// via a cheap `Rc` clone. `shape_row` borrows `label`/`detail` from here.
+    items: Rc<[PickerItem<K>]>,
+    /// The scored display order: `order[row]` is the `candidate_id` (index into
+    /// `items`) of the row at display position `row`. Built once per filter run
+    /// by the view and shared with the element via an `Rc` clone.
+    order: Rc<[u32]>,
     /// Current scroll offset in fractional rows.
     scroll_top_rows: f32,
-    /// Index into `rows` of the currently selected picker entry.
+    /// Index into `order` of the currently selected picker entry.
     selected: usize,
     /// Shared cell: `prepaint` writes the row area's absolute top `y`
     /// (logical px) so the view's click handler can map a click's window `y`
@@ -158,17 +205,23 @@ pub struct OverlayElement<K> {
 }
 
 impl<K: Clone + 'static> OverlayElement<K> {
-    /// Build an element for the given rows at scroll offset `scroll_top_rows`
-    /// (fractional rows). `selected` is the currently highlighted row index.
+    /// Build an element that borrows its visible rows from the shared `items`
+    /// corpus in scored `order`, at scroll offset `scroll_top_rows` (fractional
+    /// rows). `selected` is the currently highlighted display-row index.
     /// `content_top` is a shared cell written by `prepaint` for click mapping.
+    ///
+    /// Both `items` and `order` are `Rc`-shared with the view; constructing an
+    /// element is two cheap pointer clones — NOT a per-frame corpus copy.
     pub fn new(
-        rows: Rc<Vec<(String, Option<String>)>>,
+        items: Rc<[PickerItem<K>]>,
+        order: Rc<[u32]>,
         scroll_top_rows: f32,
         selected: usize,
         content_top: Rc<Cell<f32>>,
     ) -> Self {
         Self {
-            rows,
+            items,
+            order,
             scroll_top_rows,
             selected,
             content_top,
@@ -201,27 +254,40 @@ impl<K: Clone + 'static> OverlayElement<K> {
 
     /// Shape one visible picker row into an [`OverlayRow`].
     ///
-    /// Returns `None` when `row_idx` is out of range (defensive; never
-    /// happens for indices produced by `visible_rows` over `rows`).
+    /// `row_idx` is a display position; `order[row_idx]` gives the `candidate_id`
+    /// index into the shared `items` corpus, whose `label`/`detail` are BORROWED
+    /// (no per-frame corpus clone). A `SharedString` is materialized only for
+    /// this visible row — that single unavoidable shaper allocation is exactly
+    /// what [`picker_materialized`] counts (so the probe is `O(visible)`).
+    ///
+    /// Returns `None` when `row_idx` is out of range or the `candidate_id` is
+    /// stale (defensive; never happens for indices produced by `visible_rows`
+    /// over a consistent `order`/`items` pair).
     fn shape_row(
-        rows: &[(String, Option<String>)],
+        items: &[PickerItem<K>],
+        order: &[u32],
         row_idx: usize,
         font: &Font,
         window: &mut Window,
     ) -> Option<OverlayRow> {
-        let (label, detail) = rows.get(row_idx)?;
+        let candidate_id = *order.get(row_idx)? as usize;
+        let item = items.get(candidate_id)?;
+        let label = item.label.as_str();
         let label_runs = Self::single_run(label, font, LABEL_FG);
+        // The shaper requires an owned `SharedString`; this is the ONLY
+        // materialization, bounded to the visible window.
+        note_label_materialized();
         let shaped_label = window.text_system().shape_line(
-            gpui::SharedString::from(label.clone()),
+            SharedString::from(label.to_owned()),
             Pixels::from(projection::FONT_SIZE_PX),
             &label_runs,
             None,
         );
 
-        let shaped_detail = detail.as_deref().map(|d| {
+        let shaped_detail = item.detail.as_deref().map(|d| {
             let detail_runs = Self::single_run(d, font, DETAIL_FG);
             window.text_system().shape_line(
-                gpui::SharedString::from(d.to_owned()),
+                SharedString::from(d.to_owned()),
                 Pixels::from(projection::FONT_SIZE_PX),
                 &detail_runs,
                 None,
@@ -295,7 +361,7 @@ impl<K: Clone + 'static> Element for OverlayElement<K> {
         // Share the row area's absolute top so the view can map click-y → row.
         self.content_top.set(f32::from(bounds.origin.y));
 
-        let row_count = self.rows.len();
+        let row_count = self.order.len();
         let visible = projection::visible_rows(&viewport, row_count);
 
         let font = Self::font();
@@ -303,7 +369,7 @@ impl<K: Clone + 'static> Element for OverlayElement<K> {
         let mut shaped_rows = Vec::with_capacity(cap);
 
         for row_idx in visible.start..visible.end {
-            if let Some(row) = Self::shape_row(&self.rows, row_idx, &font, window) {
+            if let Some(row) = Self::shape_row(&self.items, &self.order, row_idx, &font, window) {
                 shaped_rows.push(row);
                 note_row_realized();
             }
@@ -397,11 +463,19 @@ mod tests {
     use super::*;
     use gpui::{px, size, AvailableSpace, TestAppContext};
 
-    /// Build `n` rows of `(label, detail)` pairs — enough to drive the O(visible) gate.
-    fn make_rows(n: usize) -> Vec<(String, Option<String>)> {
-        (0..n)
-            .map(|i| (format!("item-{i:04}"), Some(format!("detail-{i}"))))
-            .collect()
+    /// Build a shared `n`-item corpus + an identity scored order (`0..n`) —
+    /// enough to drive the O(visible) gates. Each item has a `label`, a
+    /// `detail`, and a `u32` key.
+    fn make_corpus(n: usize) -> (Rc<[PickerItem<u32>]>, Rc<[u32]>) {
+        let items: Vec<PickerItem<u32>> = (0..n)
+            .map(|i| PickerItem {
+                label: format!("item-{i:04}"),
+                detail: Some(format!("detail-{i}")),
+                key: i as u32,
+            })
+            .collect();
+        let order: Vec<u32> = (0..n as u32).collect();
+        (items.into(), order.into())
     }
 
     /// Draw the element headlessly through the real `request_layout → prepaint →
@@ -409,7 +483,8 @@ mod tests {
     /// Fixed viewport: 220px tall at 22px row height = 10 rows.
     fn realized_for(
         cx: &mut TestAppContext,
-        rows: Vec<(String, Option<String>)>,
+        items: Rc<[PickerItem<u32>]>,
+        order: Rc<[u32]>,
         selected: usize,
     ) -> usize {
         let (_view, vcx) = cx.add_window_view(|_window, _cx| gpui::Empty);
@@ -418,18 +493,42 @@ mod tests {
             AvailableSpace::Definite(px(220.0)),
         );
         overlay_realized_reset();
-        let rows_rc = Rc::new(rows);
         let content_top = Rc::new(Cell::new(0.0_f32));
         vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_window, _cx| {
-            OverlayElement::<u32>::new(rows_rc.clone(), 0.0, selected, content_top.clone())
+            OverlayElement::<u32>::new(
+                items.clone(),
+                order.clone(),
+                0.0,
+                selected,
+                content_top.clone(),
+            )
         });
         overlay_realized()
+    }
+
+    /// Draw an `n`-item corpus through the real draw cycle and return the
+    /// `picker_materialized()` counter — how many labels were materialized into
+    /// a `SharedString` for the shaper. Same 220px / 10-row viewport.
+    fn materialized_for(cx: &mut TestAppContext, n: usize) -> usize {
+        let (items, order) = make_corpus(n);
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| gpui::Empty);
+        let space = size(
+            AvailableSpace::Definite(px(400.0)),
+            AvailableSpace::Definite(px(220.0)),
+        );
+        picker_materialized_reset();
+        let content_top = Rc::new(Cell::new(0.0_f32));
+        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_window, _cx| {
+            OverlayElement::<u32>::new(items.clone(), order.clone(), 0.0, 0, content_top.clone())
+        });
+        picker_materialized()
     }
 
     #[gpui::test]
     fn element_renders_without_panic(cx: &mut TestAppContext) {
         // Smoke: a small model prepaints + paints without panicking.
-        let realized = realized_for(cx, make_rows(5), 0);
+        let (items, order) = make_corpus(5);
+        let realized = realized_for(cx, items, order, 0);
         assert!(
             realized >= 1,
             "a non-empty model must realize at least one row"
@@ -442,8 +541,10 @@ mod tests {
     /// viewport.
     #[gpui::test]
     fn prepaint_realizes_only_visible_rows(cx: &mut TestAppContext) {
-        let small = realized_for(cx, make_rows(50), 0);
-        let huge = realized_for(cx, make_rows(5000), 0);
+        let (small_items, small_order) = make_corpus(50);
+        let (huge_items, huge_order) = make_corpus(5000);
+        let small = realized_for(cx, small_items, small_order, 0);
+        let huge = realized_for(cx, huge_items, huge_order, 0);
         assert_eq!(
             small, huge,
             "rows realized must be independent of candidate count (got {small} vs {huge})"
@@ -456,9 +557,28 @@ mod tests {
         assert!(huge >= 1, "a non-empty model must realize at least one row");
     }
 
+    /// HIGH-2 gate: the picker must materialize owned label strings only for the
+    /// VISIBLE window (`O(visible)`), NOT once per scored item. A 50-item corpus
+    /// and a 5000-item corpus must materialize the SAME bounded count.
+    #[gpui::test]
+    fn picker_materialized_is_independent_of_candidate_count(cx: &mut TestAppContext) {
+        let small = materialized_for(cx, 50);
+        let huge = materialized_for(cx, 5000);
+        assert_eq!(
+            small, huge,
+            "picker label materializations must be O(visible), not O(N) (got {small} vs {huge})"
+        );
+        assert!(
+            huge <= 11,
+            "materialized {huge} labels — must be bounded by the 10-row viewport"
+        );
+    }
+
     #[gpui::test]
     fn empty_row_list_realizes_zero(cx: &mut TestAppContext) {
-        let realized = realized_for(cx, vec![], 0);
+        let empty_items: Rc<[PickerItem<u32>]> = Vec::new().into();
+        let empty_order: Rc<[u32]> = Vec::new().into();
+        let realized = realized_for(cx, empty_items, empty_order, 0);
         assert_eq!(realized, 0, "an empty list must realize 0 rows");
     }
 }
