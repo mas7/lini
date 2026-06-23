@@ -27,7 +27,7 @@ pub use explorer::{
     ExplorerOpError, ExplorerView, NameError, Viewport, VisibleRows, FONT_SIZE_PX,
     INDENT_PER_DEPTH_PX, MAX_NAME_LEN, ROW_HEIGHT_PX,
 };
-pub use keymap::default_keymap;
+pub use keymap::{default_keymap, default_keymap_with_user};
 pub use overlay::palette::CommandPalette;
 pub use overlay::quick_open::{
     collect_file_candidates, handle_activation, QuickOpen, QuickOpenKey,

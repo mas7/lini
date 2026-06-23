@@ -125,29 +125,42 @@ fn compile_binding(command: &str, keystroke: &str, context: Option<&str>) -> Opt
 
 /// The ordered keymap layers, lowest priority first.
 ///
-/// Layer 0 is the bundled default. Task 20 appends the user/workspace TOML layers here
-/// — the slice is the single seam the future on-disk loader plugs into, so the call
-/// site in the binary never changes.
-fn keymap_layers() -> Vec<&'static str> {
-    vec![DEFAULT_KEYMAP_TOML]
+/// Layer 0 is always the bundled default. When a user-keymap TOML string is provided its
+/// content is appended as layer 1 (last-layer-wins semantics). This is the single seam
+/// that injects user overrides without touching any other call site.
+fn keymap_layers(user_keymap_toml: Option<&str>) -> Vec<&str> {
+    let mut layers: Vec<&str> = vec![DEFAULT_KEYMAP_TOML];
+    if let Some(user) = user_keymap_toml {
+        layers.push(user);
+    }
+    layers
 }
 
-/// Compile the full application keymap from the data-driven [`Keymap`].
+/// Compile the composed keymap from the bundled default plus an optional user layer.
 ///
-/// Loads the layered keymap TOML (bundled default + any future user layers), parses it
-/// with [`Keymap::parse_layered`], and compiles each [`lini_commands::Binding`] into a
-/// gpui [`KeyBinding`]:
+/// Loads the layered keymap TOML (bundled default + optional user override), parses it
+/// with [`Keymap::parse_layered`] (last-layer-wins), and compiles each
+/// [`lini_commands::Binding`] into a gpui [`KeyBinding`]:
 ///
 /// - the `command` is resolved to a concrete `Action` via the per-surface registration
 ///   table ([`compile_binding`]); an unregistered id is skipped + logged;
 /// - the `when` is mapped to a gpui key-context via [`when_to_context`]; an untranslatable
 ///   `when` is skipped + logged.
 ///
-/// Returns the `Vec<KeyBinding>` the binary passes to `cx.bind_keys(...)` once at startup.
+/// When `user_keymap_toml` is `Some`, any binding in the user layer whose `(key, when)`
+/// pair matches a bundled binding overrides it (last-layer-wins).  A user binding for a
+/// new `(key, when)` pair is simply added.  Malformed user-layer entries degrade
+/// per-binding — the bundled bindings are always compiled first.
+///
+/// Returns the `Vec<KeyBinding>` the binary passes to `cx.bind_keys(...)`.
 /// Parse-time [`lini_commands::KeymapError`]s are non-fatal (the keymap degrades gracefully)
 /// and are logged.
-pub fn default_keymap() -> Vec<KeyBinding> {
-    let layers = keymap_layers();
+///
+/// # Note
+///
+/// [`default_keymap`] is a convenience alias for `default_keymap_with_user(None)`.
+pub fn default_keymap_with_user(user_keymap_toml: Option<&str>) -> Vec<KeyBinding> {
+    let layers = keymap_layers(user_keymap_toml);
     let (keymap, errors) = Keymap::parse_layered(&layers);
     for err in &errors {
         eprintln!("[lini-workbench] keymap parse error: {err}");
@@ -178,6 +191,15 @@ pub fn default_keymap() -> Vec<KeyBinding> {
         }
     }
     bindings
+}
+
+/// Compile the full application keymap from the bundled default only.
+///
+/// A convenience alias for `default_keymap_with_user(None)`.  The binary calls this at
+/// startup when no user keymap has been loaded yet; `apply_reloaded_config` calls
+/// `default_keymap_with_user(Some(…))` when a user layer is configured.
+pub fn default_keymap() -> Vec<KeyBinding> {
+    default_keymap_with_user(None)
 }
 
 #[cfg(test)]
@@ -345,7 +367,7 @@ mod tests {
     /// would fall short — this guards the registration table's coverage directly.
     #[test]
     fn every_bundled_binding_is_registered() {
-        let (keymap, errors) = Keymap::parse_layered(&keymap_layers());
+        let (keymap, errors) = Keymap::parse_layered(&keymap_layers(None));
         assert!(
             errors.is_empty(),
             "bundled keymap must parse cleanly: {errors:?}"
@@ -411,5 +433,116 @@ mod tests {
             when_to_context(&WhenClause::Not(Box::new(WhenClause::True))),
             Err(())
         );
+    }
+
+    // ── default_keymap_with_user ────────────────────────────────────────────────
+
+    /// `default_keymap_with_user(None)` must produce the same set as `default_keymap()`.
+    #[test]
+    fn default_keymap_with_user_none_equals_default_keymap() {
+        let baseline = binding_set(&default_keymap());
+        let with_user = binding_set(&default_keymap_with_user(None));
+        assert_eq!(
+            baseline, with_user,
+            "default_keymap_with_user(None) must equal default_keymap()"
+        );
+    }
+
+    /// A user layer that rebinds an existing key to a DIFFERENT command overrides it
+    /// (last-layer-wins at gpui dispatch time), while all other bundled bindings survive.
+    ///
+    /// We rebind `cmd-s` (currently `workbench.saveFile`) to `workbench.toggleSidebar`.
+    /// After layering, the user binding for `cmd-s` appears LAST in the compiled
+    /// `Vec<KeyBinding>`.  gpui dispatches the last matching binding for a keystroke, so
+    /// the user command wins at dispatch time.  The bundled `cmd-s → SaveFile` entry
+    /// remains in the vector (it is not removed) but is shadowed by the later user entry.
+    ///
+    /// The test verifies:
+    /// 1. The user's `cmd-s → ToggleSidebar` entry is present in the compiled set.
+    /// 2. The user binding is the LAST `cmd-s` entry (the one gpui dispatches).
+    /// 3. All bundled bindings for keys OTHER than `cmd-s` survive unchanged.
+    #[test]
+    fn user_layer_rebind_overrides_bundled_binding() {
+        // Rebind cmd-s from saveFile → toggleSidebar at the global (no `when`) scope.
+        let user_toml = r#"
+[[binding]]
+key = "cmd-s"
+command = "workbench.toggleSidebar"
+"#;
+        let with_user = default_keymap_with_user(Some(user_toml));
+        let with_user_set = binding_set(&with_user);
+
+        // The user's cmd-s → ToggleSidebar entry must be present.
+        assert!(
+            with_user_set.contains(&(
+                "cmd-s".to_string(),
+                String::new(),
+                "workbench::ToggleSidebar"
+            )),
+            "cmd-s → ToggleSidebar (user override) must appear in the compiled keymap"
+        );
+
+        // The LAST cmd-s binding (the one gpui dispatches) must be ToggleSidebar.
+        // gpui dispatches the last binding that matches a keystroke; our compile loop
+        // appends the bundled layer first, the user layer second — so the user binding
+        // is last and wins.
+        let last_cmd_s = with_user.iter().rfind(|kb| {
+            let (ks, ctx, _action) = binding_key(kb);
+            ks == "cmd-s" && ctx.is_empty()
+        });
+        assert!(
+            last_cmd_s.is_some(),
+            "at least one cmd-s (global) binding must exist after user rebind"
+        );
+        let (_, _, last_action) = binding_key(last_cmd_s.unwrap());
+        assert_eq!(
+            last_action, "workbench::ToggleSidebar",
+            "the LAST cmd-s binding (the one gpui dispatches) must be ToggleSidebar"
+        );
+
+        // All bundled bindings for keys OTHER than the overridden (cmd-s, global) pair survive.
+        let baseline = default_keymap();
+        for kb in &baseline {
+            let (ks, ctx, action) = binding_key(kb);
+            if ks == "cmd-s" && ctx.is_empty() {
+                // The overridden key — both the old and new entry coexist; skip the strict check.
+                continue;
+            }
+            assert!(
+                with_user_set.contains(&(ks.clone(), ctx.clone(), action)),
+                "bundled binding ({ks:?}, {ctx:?}, {action:?}) must survive the user rebind"
+            );
+        }
+    }
+
+    /// A user layer that adds a NEW (key, when) pair not in the bundled keymap appends it.
+    #[test]
+    fn user_layer_adds_new_binding() {
+        // cmd-shift-z is not bound in the bundled keymap.
+        let user_toml = r#"
+[[binding]]
+key = "cmd-shift-z"
+command = "workbench.saveFile"
+"#;
+        let with_user = default_keymap_with_user(Some(user_toml));
+        let with_user_set = binding_set(&with_user);
+
+        assert!(
+            with_user_set.contains(&(
+                "cmd-shift-z".to_string(),
+                String::new(),
+                "workbench::SaveFile"
+            )),
+            "new user binding cmd-shift-z → SaveFile must appear in the compiled keymap"
+        );
+
+        // All bundled bindings still present.
+        let baseline_set = binding_set(&default_keymap());
+        for entry in &baseline_set {
+            assert!(
+                with_user_set.contains(entry),
+                "bundled binding {entry:?} must survive a user add"
+            );
+        }
     }
 }

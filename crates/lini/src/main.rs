@@ -16,14 +16,13 @@
 //!    Any [`lini_config::ConfigWarning`]s are printed to stderr — non-fatal, never abort boot.
 //!    A hard [`lini_config::ConfigError`] (e.g. an unreadable-but-present file) is printed and
 //!    the binary falls back to a clean default config — never a panic.
-//! 4. `cx.bind_keys(lini_workbench::default_keymap())` registers the data-driven keymap ONCE.
+//! 4. `Config::user_keymap_toml()` resolves the `keymap` selector to an optional user TOML string.
+//!    `cx.bind_keys(default_keymap_with_user(…))` registers the layered keymap ONCE at boot:
+//!    bundled default first, user layer second (last-layer-wins so a user binding overrides).
 //! 5. `Workbench::new` mounts the full IDE shell; `apply_reloaded_config` immediately applies
 //!    the boot config (active theme → all open editors, keymap baseline).
 //! 6. `start_file_watcher` and `start_config_watcher` are each started ONCE, immediately after
 //!    `Workbench::new`.  Neither is called in tests (`run_until_parked` would hang).
-//!
-//! User-keymap layering (reading `config.keymap()` → injecting TOML layers) is deferred to a
-//! future task; the bundled default keymap is the sole keymap source for v1.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -31,7 +30,7 @@ use gpui::{prelude::*, px, size, App, Bounds, WindowBounds, WindowOptions};
 use gpui_platform::application;
 use lini_config::{watch_existing, Config, DEFAULT_CONFIG_TOML};
 use lini_fs::{FileSystemProvider, LocalFs};
-use lini_workbench::Workbench;
+use lini_workbench::{default_keymap_with_user, Workbench};
 
 /// Resolve the CLI argument to a workspace root and an optional initial file to open.
 ///
@@ -135,9 +134,16 @@ fn main() {
     // back to clean defaults — boot is never aborted.
     let config = load_config(user_dir.as_ref(), workspace_dir.as_ref());
 
+    // Derive the user keymap TOML from the loaded config before entering the GPUI run loop.
+    // `Config::user_keymap_toml()` resolves `KeymapSelector::Default` → `None` (bundled only),
+    // `Inline(table)` → serialized TOML, `Path(p)` → file contents.  The `Option<String>` is
+    // moved into the closure — the closure owns it, so `.as_deref()` borrows it safely inside.
+    let user_keymap_toml: Option<String> = config.user_keymap_toml();
+
     application().run(move |cx: &mut App| {
         // Register the full composed keymap exactly once, before any window opens.
-        cx.bind_keys(lini_workbench::default_keymap());
+        // The user layer (if any) is appended after the bundled default (last-layer-wins).
+        cx.bind_keys(default_keymap_with_user(user_keymap_toml.as_deref()));
 
         // A single Arc<dyn FileSystemProvider> shared by the Workbench and the watcher pump.
         let provider: Arc<dyn FileSystemProvider> = Arc::new(LocalFs::new());

@@ -66,6 +66,46 @@ impl Config {
         &self.keymap
     }
 
+    /// Resolve the user keymap layer to an optional TOML string for downstream layering.
+    ///
+    /// - [`KeymapSelector::Default`] — no user layer; returns `None`.
+    /// - [`KeymapSelector::Inline(table)`] — serializes the table back to a TOML string and
+    ///   returns `Some`. The table must contain a `[[binding]]` array to be meaningful, but
+    ///   validation is left to the downstream [`lini_commands::Keymap::parse_layered`] caller —
+    ///   a structurally invalid inline table degrades gracefully there rather than being rejected
+    ///   here.
+    /// - [`KeymapSelector::Path(p)`] — reads the file at `p` via [`std::fs::read_to_string`].
+    ///   Returns `Some(contents)` on success, or `None` + an `eprintln!` warning on I/O failure
+    ///   (unreadable path → fall back to the bundled default; never panics).
+    ///
+    /// # Logging
+    ///
+    /// Failures (I/O errors or serialization edge cases) are logged to `stderr` with the prefix
+    /// `[lini-config]`.  They are never fatal — the returned `None` tells the caller to use the
+    /// bundled default keymap only.
+    pub fn user_keymap_toml(&self) -> Option<String> {
+        match &self.keymap {
+            KeymapSelector::Default => None,
+            KeymapSelector::Inline(table) => match toml::to_string(table) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("[lini-config] inline keymap could not be serialized: {e}");
+                    None
+                }
+            },
+            KeymapSelector::Path(path) => match std::fs::read_to_string(path) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!(
+                        "[lini-config] user keymap file {:?} could not be read: {e}",
+                        path
+                    );
+                    None
+                }
+            },
+        }
+    }
+
     /// All themes in the set (bundled + any user-/workspace-supplied ones), keyed by name.
     pub fn themes(&self) -> &std::collections::BTreeMap<String, Theme> {
         self.theme_set.themes()
@@ -271,6 +311,44 @@ mod tests {
             &warnings[0],
             ConfigWarning::TypeMismatch { key, .. } if key == "keymap"
         ));
+    }
+
+    // ── user_keymap_toml ────────────────────────────────────────────────────────
+
+    #[test]
+    fn user_keymap_toml_default_is_none() {
+        let c = Config::default();
+        assert!(
+            c.user_keymap_toml().is_none(),
+            "Default selector must yield None"
+        );
+    }
+
+    #[test]
+    fn user_keymap_toml_inline_round_trips() {
+        let mut warnings = Vec::new();
+        // Use a simple inline table — parse_layered validates the [[binding]] shape downstream.
+        let c = Config::from_merged(table("[keymap]\nfoo = \"bar\"\n"), &mut warnings);
+        assert!(matches!(c.keymap(), KeymapSelector::Inline(_)));
+        let toml_str = c.user_keymap_toml().expect("Inline must yield Some");
+        // The serialized string must be valid TOML (round-trips back without error).
+        let reparsed: toml::Table = toml_str
+            .parse()
+            .expect("serialized inline must be valid TOML");
+        assert_eq!(reparsed.get("foo").and_then(|v| v.as_str()), Some("bar"));
+    }
+
+    #[test]
+    fn user_keymap_toml_path_missing_returns_none_no_panic() {
+        let mut warnings = Vec::new();
+        let c = Config::from_merged(
+            table("keymap = \"/this/path/does/not/exist/keymap.toml\"\n"),
+            &mut warnings,
+        );
+        assert!(matches!(c.keymap(), KeymapSelector::Path(_)));
+        // Must not panic — returns None on I/O failure.
+        let result = c.user_keymap_toml();
+        assert!(result.is_none(), "missing path must yield None, not panic");
     }
 
     #[test]

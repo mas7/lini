@@ -499,7 +499,8 @@ impl Workbench {
         // before re-binding the full set.  This is the correct approach: the clear leaves a brief
         // zero-binding window (acceptable since this is on the UI thread in one synchronous step,
         // not yielding between clear and rebind).
-        let new_bindings = crate::keymap::default_keymap();
+        let user_keymap = config.user_keymap_toml();
+        let new_bindings = crate::keymap::default_keymap_with_user(user_keymap.as_deref());
         cx.clear_key_bindings();
         cx.bind_keys(new_bindings);
 
@@ -600,7 +601,8 @@ impl Workbench {
                 view.set_theme(&new_theme, cx);
             });
         }
-        let new_bindings = crate::keymap::default_keymap();
+        let user_keymap = config.user_keymap_toml();
+        let new_bindings = crate::keymap::default_keymap_with_user(user_keymap.as_deref());
         cx.clear_key_bindings();
         cx.bind_keys(new_bindings);
         cx.notify();
