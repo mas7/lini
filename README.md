@@ -3,15 +3,18 @@
 Lini is a native, GPU-rendered, open-source IDE written in Rust — built as a reference masterpiece
 for performance, structure, and extensibility.
 
-> **Status:** Phases 0, 0.5, 1, 1.5, 2, 3, and **4** shipped — governance scaffold → `core`/`text`
-> editor core → hardening → GPU shell → syntax highlighting → **workspace/explorer/files** (`fs` L1
-> pure-trait + `LocalFs`/`notify`/`trash` adapter + oracle-proptested tree diff; `workbench` L5:
-> virtualizing file explorer, recursive split panes with tabs, a shared buffer store — two views,
-> one buffer — off-thread save, and a live filesystem watcher). Run it:
-> `cargo run -p lini [folder|file]` (requires full Xcode, or build with
+> **Status:** Phases 0–5 shipped — governance scaffold → `core`/`text` editor core → hardening →
+> GPU shell → syntax highlighting → workspace/explorer/files → **search, commands, and
+> customization** (`search` L2: ripgrep content engine + `nucleo` fuzzy matcher, gitignore-aware,
+> epoch-superseded; `commands` L2: command registry + data-driven layered keymap + when-clauses,
+> retiring every hardcoded binding; `config` L1: full layered loader + `ConfigWatcher` hot-reload +
+> bundled light/dark themes; `workbench` surfaces: project-wide content-search panel, Quick-Open ⌘P
+> over files + tree-sitter symbols, command palette ⌘K, user-overridable keymap, live theme/keymap
+> reload). Run it: `cargo run -p lini [folder|file]` (requires full Xcode, or build with
 > `--features lini-editor/runtime_shaders` for a non-Xcode environment). v1 builds a fast editor,
-> file explorer, and search with Tree-sitter highlighting, a command palette, a customizable keymap,
-> themes/settings, and tabs/splits — macOS first. See the
+> file explorer, and project-wide search with Tree-sitter highlighting, a command palette, a
+> user-customizable data-driven keymap, live theme/keymap reload, tabs/splits, and a Quick-Open for
+> files and symbols — macOS first. See the
 > [design spec](docs/superpowers/specs/2026-06-20-lini-core-ide-design.md).
 
 ## Develop

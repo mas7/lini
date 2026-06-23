@@ -21,7 +21,7 @@ private helpers).
   binary loads the layered config at boot and starts the hot-reload watcher)
 - `lini-fs` (L1 — `LocalFs`, `FileSystemProvider`; the binary constructs the shared provider and
   passes it to `Workbench::new` and `Workbench::start_file_watcher`)
-- `lini-workbench` (L5 — `Workbench`, `default_keymap`; the binary mounts the full IDE shell)
+- `lini-workbench` (L5 — `Workbench`, `default_keymap`, `default_keymap_with_user`; the binary mounts the full IDE shell)
 - `gpui`, `gpui_platform` (the GPU app/window/text backend; pinned at one git rev — see workspace
   `Cargo.toml`)
 - `anyhow` (binary-edge error handling only)
@@ -44,8 +44,10 @@ private helpers).
 - `Workbench::start_config_watcher` is called ONCE (if `watch_existing` found dirs to watch),
   immediately after `start_file_watcher`, inside the window builder closure.  It is NOT called in
   tests.  The `ConfigWatcher` is kept alive on a parked OS thread for the process lifetime.
-- User-keymap layering (injecting `config.keymap()` TOML layers into the keymap stack) is deferred;
-  the bundled default keymap is the sole keymap source for Phase 5 v1.
+- User-keymap layering is **shipped** (Phase 5): `Config::user_keymap_toml()` resolves the
+  `KeymapSelector` from the loaded config, and `default_keymap_with_user(toml)` appends the user
+  layer after the bundled default (last-layer-wins). `cx.bind_keys(default_keymap_with_user(…))`
+  is called ONCE at boot; live keymap reload re-runs the same call via `apply_reloaded_config`.
 - Building requires full Xcode (Metal shader compilers) or `--features runtime_shaders`.
 - GPUI is pinned at rev `f99df1a155673598965d35b73528557cedcfe6f2` (validated for build + launch by
   Phase 2 task 1; this rev post-dates the 120 fps frame-pacing work — CADisplayLink + triple-buffering
