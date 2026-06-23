@@ -29,33 +29,43 @@ snapshot that is fed into `ContextKeys`.
 
 ## Public API contract
 
-*(Tasks 10–11 are NOT yet landed. This section MUST be updated in the same commit as each new public
-item. The types below are foreshadowed here so charter reviewers and downstream code can plan.)*
+*(Task 11 is NOT yet landed. Task 10 is shipped — signatures below are as-implemented.)*
 
-### Core types (Task 10)
+### Core types (Task 10 — SHIPPED)
 
-- `CommandId(String)` — a newtype wrapping the canonical dot-scoped command identifier string (e.g.
-  `"file.save"`, `"editor.selectAll"`). Cheap to clone; `PartialEq + Eq + Hash + Ord`.
+- `CommandId(Cow<'static, str>)` — a newtype wrapping a copy-on-write string. `&'static str`
+  literals (built-in commands) are zero-allocation; dynamically-constructed ids use `String`.
+  `PartialEq + Eq + Hash + Ord + Display`. Constructors: `CommandId::from_static(s)`,
+  `From<&'static str>`, `From<String>`. Accessor: `as_str() -> &str`.
 - `Command { id: CommandId, title: String, when: Option<WhenClause> }` — the full command descriptor.
-  `title` is a human-readable string (used by the command palette); `when` restricts the command's
-  applicability.
-- `CommandRegistry` — an in-memory index of `Command` entries. Public surface:
+  `title` is a human-readable string (used by the command palette); `when: None` means always
+  applicable. Constructors: `Command::always(id, title)`, `Command::when(id, title, clause)`.
+- `CommandRegistry` — an in-memory index of `Command` entries backed by `Vec<Command>` +
+  `HashMap<CommandId, usize>` for O(1) lookup with insertion-order iteration. Public surface:
   - `CommandRegistry::new() -> Self`
-  - `register(&mut self, cmd: Command)` — inserts or replaces; last write wins.
+  - `register(&mut self, cmd: Command)` — inserts or replaces (last write wins); duplicate
+    registration **preserves the original insertion position**.
   - `get(&self, id: &CommandId) -> Option<&Command>`
-  - `all(&self) -> impl Iterator<Item = &Command>` — deterministic iteration order (insertion order or
-    sorted; TBD in T10 but documented in the same commit).
-- `ContextKeys` — a `HashMap<String, bool>` snapshot of the current focus/mode state. Constructed by
-  the workbench at dispatch time and passed by reference into `WhenClause::evaluate`.
-  - `ContextKeys::new() -> Self`
+  - `all(&self) -> impl Iterator<Item = &Command>` — **registration (insertion) order**.
+  - `list_for_palette<'a>(&'a self, ctx: &ContextKeys) -> Vec<&'a Command>` — commands whose
+    `when` evaluates to `true` (or `None`) against `ctx`, in registration order.
+- `ContextKeys` — a `HashMap<String, bool>` snapshot of the current focus/mode state. Constructed
+  and mutated by the workbench; passed by reference into `WhenClause::eval`. Well-known key
+  constants live in `context::keys` (`EDITOR_FOCUSED`, `EXPLORER_FOCUSED`, `HAS_SELECTION`,
+  `PALETTE_OPEN`, `SEARCH_PANEL_FOCUSED`). Public surface:
+  - `ContextKeys::new() -> Self` (all keys default to `false`)
   - `set(&mut self, key: impl Into<String>, value: bool)`
   - `get(&self, key: &str) -> bool` — missing key → `false`.
-- `WhenClause` — an expression tree (`And`, `Or`, `Not`, `Key(String)`, `True`, `False`). Public
-  surface:
-  - `WhenClause::evaluate(&self, ctx: &ContextKeys) -> bool` — total, never panics, pure.
-  - `WhenClause::parse(expr: &str) -> Result<Self, WhenParseError>` — parses a simple DSL (e.g.
-    `"editorFocus && !readOnly"`); returns a typed error on malformed input, never panics.
-- `WhenParseError` — `thiserror` enum covering malformed expression tokens.
+  - Typed setters: `set_editor_focused`, `set_explorer_focused`, `set_has_selection`,
+    `set_palette_open`, `set_search_panel_focused`.
+- `WhenClause` — an expression tree (`True`, `False`, `Key(String)`, `Not(Box<…>)`,
+  `And(Box<…>, Box<…>)`, `Or(Box<…>, Box<…>)`). Operator precedence: `!` > `&&` > `||`.
+  Public surface:
+  - `WhenClause::parse(expr: &str) -> Result<Self, WhenParseError>` — recursive-descent parser;
+    empty/whitespace input → `WhenClause::True`; malformed → `Err(WhenParseError)`, never panics.
+  - `WhenClause::eval(&self, ctx: &ContextKeys) -> bool` — total, never panics, pure.
+- `WhenParseError` — `thiserror` enum: `UnexpectedToken { position, token }`,
+  `UnexpectedEof { position }`, `UnclosedParen { position }`.
 
 ### Keymap types (Task 11)
 

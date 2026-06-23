@@ -5,10 +5,24 @@
 //!
 //! - A [`CommandRegistry`] that stores command *metadata* (`CommandId`, `title`, optional
 //!   [`WhenClause`]) but **no handler closures**. The workbench owns dispatch.
-//! - A [`WhenClause`] expression tree and [`ContextKeys`] snapshot that evaluates applicability
-//!   in `O(expr)` time, totally and without panicking.
+//! - A [`WhenClause`] expression tree and [`ContextKeys`] snapshot that evaluates
+//!   command/keybinding applicability in `O(expr)` time, totally and without panicking.
 //! - A data-driven [`Keymap`] that parses keymap TOML (fed from `lini-config`) and resolves a
-//!   keystroke + context pair to the first matching [`CommandId`].
+//!   keystroke + context pair to the first matching [`CommandId`] (Task 11, not yet landed).
 //!
-//! **No GPUI, no I/O, no async.** Types and logic arrive in Tasks 10 (registry + `when`) and
-//! 11 (keymap); this stub satisfies the workspace build gate while the charter is reviewed.
+//! **No GPUI, no I/O, no async.** The workbench owns all of those concerns.
+
+// Enforce rustdoc coverage on every public item in this crate (charter invariant 6).
+#![deny(missing_docs)]
+
+pub mod command;
+pub use command::{Command, CommandId};
+
+pub mod context;
+pub use context::ContextKeys;
+
+pub mod registry;
+pub use registry::CommandRegistry;
+
+pub mod when;
+pub use when::{WhenClause, WhenParseError};
