@@ -55,11 +55,50 @@ fn note_line_shaped() {
 #[inline]
 fn note_line_shaped() {}
 
+// Deterministic "bytes shaped" probe (R2 work-counting): summed length of every line handed to
+// `shape_line` this frame. The gate asserts `bytes_shaped <= visible_rows * MAX_SHAPED_BYTES`, so
+// a single pathological line can never blow the per-frame work budget (degraded shaping, C2, caps
+// each row's contribution). Same `cfg`/thread-local shape as `LINES_SHAPED`. Compiled out of release.
+#[cfg(any(test, feature = "perf-probe"))]
+thread_local! {
+    static BYTES_SHAPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the bytes-shaped probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn bytes_shaped_reset() {
+    BYTES_SHAPED.with(|c| c.set(0));
+}
+
+/// Read the bytes-shaped probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn bytes_shaped() -> usize {
+    BYTES_SHAPED.with(std::cell::Cell::get)
+}
+
+/// Add `n` to the bytes-shaped probe. No-op when compiled out.
+#[cfg(any(test, feature = "perf-probe"))]
+#[inline]
+fn note_bytes_shaped(n: usize) {
+    BYTES_SHAPED.with(|c| c.set(c.get() + n));
+}
+#[cfg(not(any(test, feature = "perf-probe")))]
+#[inline]
+fn note_bytes_shaped(_n: usize) {}
+
 /// The font size in logical pixels for the (single, uniform) editor text run. A named const per
 /// AGENTS.md "No magic values".
 const FONT_SIZE_PX: f32 = 14.0;
 /// The line height as a multiple of the font size.
 const LINE_HEIGHT_FACTOR: f32 = 1.4;
+/// The per-row shaped-byte cap for the degraded-shaping path (R1, master spec §5.4). Set equal to
+/// `syntax::degraded::MAX_LINE_BYTES` (32 KiB): past this, `prepaint` shapes only a bounded prefix
+/// and disables soft-wrap/bidi for that row (C2). It also bounds the per-row contribution to the
+/// `bytes_shaped` work probe (C1), so `bytes_shaped <= visible_rows * MAX_SHAPED_BYTES` holds.
+// `dead_code`: C2 (degraded shaping) will consume this const; C1 introduces it here as a
+// forward-reference so the gate test can reference the canonical value.
+#[allow(dead_code)]
+pub(crate) const MAX_SHAPED_BYTES: usize = 32 * 1024;
 
 /// The line height in logical pixels: `FONT_SIZE_PX * LINE_HEIGHT_FACTOR`.
 /// Exposed so `view.rs` can use the same value for scroll calculations without duplicating the constant.
@@ -346,6 +385,7 @@ impl Element for EditorElement {
             );
             shaped.push(shaped_line);
             note_line_shaped();
+            note_bytes_shaped(line.len());
         }
         // Compute the caret position for the primary selection head (task 8, spec §9).
         // `caret_cell` maps the byte offset → (row, col); we suppress rendering when the row
@@ -751,6 +791,45 @@ mod tests {
             n * 100
         );
         assert!(huge >= 1, "a non-empty doc shapes at least one line");
+    }
+
+    fn bytes_shaped_for_doc(cx: &mut TestAppContext, lines: usize) -> usize {
+        let text = "x\n".repeat(lines);
+        let doc = cx.new(|_cx| Document::from_str(&text));
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| gpui::Empty);
+        let space = size(
+            AvailableSpace::Definite(px(800.0)),
+            AvailableSpace::Definite(px(280.0)),
+        );
+        bytes_shaped_reset();
+        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_window, _cx| {
+            EditorElement::new(
+                doc.clone(),
+                0.0,
+                std::rc::Rc::new(std::cell::Cell::new(1.0)),
+                None,
+                std::rc::Rc::new(lini_config::default_dark_theme()),
+                None,
+                None,
+            )
+        });
+        bytes_shaped()
+    }
+
+    #[gpui::test]
+    fn bytes_shaped_is_bounded_by_visible_rows_times_cap(cx: &mut TestAppContext) {
+        let small = bytes_shaped_for_doc(cx, 50);
+        let huge = bytes_shaped_for_doc(cx, 5_000);
+        assert_eq!(
+            small, huge,
+            "bytes shaped must be independent of doc size (got {small} vs {huge})"
+        );
+        let visible = 16usize; // ~15 rows + a partial edge
+        assert!(
+            huge <= visible * MAX_SHAPED_BYTES,
+            "bytes_shaped {huge} exceeds the visible_rows*cap bound {}",
+            visible * MAX_SHAPED_BYTES
+        );
     }
 
     // GPU-free gate (task 9): confirm that `selection_spans_for_row` is called for each visible row

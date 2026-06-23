@@ -43,6 +43,8 @@ IME (Phase 2.5).
   state in the entity).
 - `lines_shaped()` / `lines_shaped_reset()` are exposed ONLY under `#[cfg(any(test, feature =
   "perf-probe"))]` — the deterministic virtualization gate's read/reset hooks; not a release surface.
+  and `bytes_shaped()` / `bytes_shaped_reset()` — the per-frame shaped-byte work probe (R2); same
+  `cfg`-gating.
 
 ## Allowed dependencies
 
@@ -253,7 +255,7 @@ with a proptest first. Syntax runs/colors arrive with `syntax` (Phase 3).
 
 | Feature | Purpose |
 |---|---|
-| `perf-probe` | Exposes `lines_shaped()` / `lines_shaped_reset()` for the O(visible) virtualization gate (task 5). Off in release; on in tests automatically. |
+| `perf-probe` | Exposes `lines_shaped()` / `lines_shaped_reset()` for the O(visible) virtualization gate (task 5), and `bytes_shaped()` / `bytes_shaped_reset()` (work-counting gate, R2). Off in release; on in tests automatically. |
 | `dev-hud` | Activates the frame-time HUD overlay (`hud::hud`), the `hud_label` formatter, and the `frame_hist: LatencyHistogram` field in `EditorView`. Never compiled in normal builds. The clock read (`std::time::Instant`) lives in the view (`render`), keeping `core::latency` pure (spec D5). |
 
 ## Tests

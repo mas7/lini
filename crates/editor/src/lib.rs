@@ -15,7 +15,7 @@ pub use syntax_state::EditorSyntax;
 // `EditorElement` is the custom GPUI `Element`; constructed by `EditorView::render`.
 mod element;
 #[cfg(any(test, feature = "perf-probe"))]
-pub use element::{lines_shaped, lines_shaped_reset};
+pub use element::{bytes_shaped, bytes_shaped_reset, lines_shaped, lines_shaped_reset};
 
 mod view;
 pub use view::{EditorView, ScrollState};
