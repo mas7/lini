@@ -47,6 +47,21 @@ pub enum ConfigWarning {
         /// A short explanation of the expected vs. found type.
         message: String,
     },
+    /// The active-theme name does not match any known or user-defined theme; the bundled dark theme
+    /// is used as a fallback.
+    #[error("theme {name:?} is not defined; falling back to the bundled dark theme")]
+    MissingTheme {
+        /// The theme name that could not be resolved.
+        name: String,
+    },
+    /// A user- or workspace-supplied `[themes.<name>]` entry failed to parse; it was skipped.
+    #[error("user theme {name:?} could not be parsed and was ignored: {message}")]
+    UserThemeParse {
+        /// The theme-name entry that failed.
+        name: String,
+        /// The parse error message.
+        message: String,
+    },
 }
 
 #[cfg(test)]
@@ -72,6 +87,17 @@ mod tests {
         };
         assert!(w.to_string().contains("active_theme"));
         assert!(w.to_string().contains("default"));
+
+        let w = ConfigWarning::MissingTheme {
+            name: "phantom".to_string(),
+        };
+        assert!(w.to_string().contains("phantom"));
+
+        let w = ConfigWarning::UserThemeParse {
+            name: "my-theme".to_string(),
+            message: "bad color".to_string(),
+        };
+        assert!(w.to_string().contains("my-theme"));
     }
 
     #[test]

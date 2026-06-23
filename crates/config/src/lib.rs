@@ -6,7 +6,10 @@ mod theme;
 pub use theme::{ResolvedStyle, Rgba, Theme, ThemeBuilder, ThemeError};
 
 mod default_theme;
-pub use default_theme::default_dark_theme;
+pub use default_theme::{default_dark_theme, default_light_theme};
+
+mod themes;
+pub use themes::{ThemeSet, THEME_NAME_DARK, THEME_NAME_LIGHT};
 
 mod merge;
 pub use merge::merge;

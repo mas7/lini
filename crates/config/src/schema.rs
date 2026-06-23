@@ -1,6 +1,8 @@
 //! The typed config schema and its friendly, per-key deserialization from a merged TOML table.
 
 use crate::error::ConfigWarning;
+use crate::theme::Theme;
+use crate::themes::ThemeSet;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -11,13 +13,14 @@ pub const DEFAULT_ACTIVE_THEME: &str = "dark";
 ///
 /// Construct it via [`crate::Config::load`] (or [`crate::Config::load_from_dirs`]) rather than
 /// directly, so friendly validation runs. The accessors expose the general-settings table, the
-/// active-theme name, and the keymap selector that the `commands`/`workbench` crates consume; this
-/// crate does **not** interpret the settings values or parse keymaps — that is downstream work.
-#[derive(Debug, Clone, PartialEq)]
+/// active-theme name (and the resolved active [`Theme`]), the full theme set, and the keymap
+/// selector that the `commands`/`workbench` crates consume.
+#[derive(Debug, Clone)]
 pub struct Config {
     active_theme: String,
     settings: toml::Table,
     keymap: KeymapSelector,
+    theme_set: ThemeSet,
 }
 
 /// How the keymap layer is selected: either an inline `[keymap]` table embedded in config, a path to
@@ -40,6 +43,7 @@ impl Default for Config {
             active_theme: DEFAULT_ACTIVE_THEME.to_string(),
             settings: toml::Table::new(),
             keymap: KeymapSelector::Default,
+            theme_set: ThemeSet::bundled(),
         }
     }
 }
@@ -60,6 +64,40 @@ impl Config {
     /// The keymap selector the `commands` crate consumes to build the keymap layer.
     pub fn keymap(&self) -> &KeymapSelector {
         &self.keymap
+    }
+
+    /// All themes in the set (bundled + any user-/workspace-supplied ones), keyed by name.
+    pub fn themes(&self) -> &std::collections::BTreeMap<String, Theme> {
+        self.theme_set.themes()
+    }
+
+    /// The resolved active theme. Looks up [`Config::active_theme`] in the theme set and returns
+    /// it. If the named theme is not present the bundled dark theme is returned; in that case the
+    /// caller should also inspect warnings (a [`crate::ConfigWarning::MissingTheme`] will have been
+    /// recorded at load time).
+    pub fn theme(&self) -> &Theme {
+        // Resolve without producing a new warning — the warning is already captured at load time in
+        // `Config::load`. We just perform the lookup here.
+        self.theme_set
+            .themes()
+            .get(self.active_theme.as_str())
+            .unwrap_or_else(|| {
+                // The bundled dark theme is always present; if somehow it is gone we return the
+                // first theme in the set (which is also guaranteed non-empty). In practice this
+                // branch is unreachable: the dark fallback is hard-coded in `ThemeSet::bundled`.
+                self.theme_set.themes().values().next().unwrap_or_else(|| {
+                    // Statically unreachable — ThemeSet::bundled always inserts at least the
+                    // dark theme. We use panic! here rather than returning an Option because
+                    // this branch is a logic-invariant violation, not a user-input path.
+                    panic!("ThemeSet is empty — this is a bug in ThemeSet::bundled")
+                })
+            })
+    }
+
+    /// Replace the theme set (used by the loader after parsing user-supplied themes). Not part of
+    /// the public API — callers use `Config::load` / `Config::load_from_dirs`.
+    pub(crate) fn set_theme_set(&mut self, set: ThemeSet) {
+        self.theme_set = set;
     }
 
     /// Build a `Config` from an already-merged TOML table with friendly validation: unknown top-level
@@ -91,6 +129,9 @@ impl Config {
                         message,
                     }),
                 },
+                // `themes` is parsed separately by `load_user_themes` after this pass; skip it
+                // here so it does not generate a spurious `UnknownKey` warning.
+                "themes" => {}
                 // Any other top-level key is unrecognized: warn, but keep the known keys.
                 _ => warnings.push(ConfigWarning::UnknownKey { key: key.clone() }),
             }
@@ -238,5 +279,46 @@ mod tests {
         let parsed: GeneralSettings = raw.try_into().unwrap();
         assert_eq!(parsed.font_size, Some(16));
         assert!(parsed.extra.contains_key("custom"));
+    }
+
+    // ---- theme accessors on Config ----
+
+    #[test]
+    fn default_config_themes_contains_dark_and_light() {
+        let c = Config::default();
+        assert!(
+            c.themes().contains_key("dark"),
+            "default config must expose the bundled dark theme"
+        );
+        assert!(
+            c.themes().contains_key("light"),
+            "default config must expose the bundled light theme"
+        );
+    }
+
+    #[test]
+    fn theme_returns_dark_when_active_theme_is_dark() {
+        let c = Config::default(); // active_theme defaults to "dark"
+        let dark_style_count = crate::default_dark_theme().style_count();
+        assert_eq!(
+            c.theme().style_count(),
+            dark_style_count,
+            "active theme 'dark' must resolve to the bundled dark theme"
+        );
+    }
+
+    #[test]
+    fn themes_key_in_merged_table_does_not_warn() {
+        let mut warnings = Vec::new();
+        // A `[themes]` section must be recognized and not produce an UnknownKey warning.
+        let c = Config::from_merged(
+            table("active_theme = \"dark\"\n[themes.custom]\nkeyword = \"#ff0000\"\n"),
+            &mut warnings,
+        );
+        assert_eq!(c.active_theme(), "dark");
+        assert!(
+            warnings.is_empty(),
+            "the [themes] key must not emit UnknownKey; warnings: {warnings:?}"
+        );
     }
 }

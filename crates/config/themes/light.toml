@@ -1,0 +1,31 @@
+# Lini bundled light theme — "Daylight" palette (design-reference tokens.css [data-theme="daylight"]).
+# Same scope/role keys as dark.toml. A bare string = fg only; a table = { fg, bold, italic, underline }.
+keyword = "#a1907a"
+"keyword.control" = { fg = "#a1907a" }
+"keyword.operator" = "#a1907a"
+function = "#2f6a72"
+"function.builtin" = "#2f6a72"
+"function.method" = "#2f6a72"
+"function.macro" = { fg = "#2f6a72", italic = true }
+type = "#b65a30"
+"type.builtin" = "#b65a30"
+string = "#5f7a3f"
+"string.escape" = "#9a6628"
+comment = { fg = "#9c9280", italic = true }
+"comment.line" = { fg = "#9c9280", italic = true }
+"comment.block.doc" = { fg = "#9c9280", italic = true }
+constant = "#2f6a72"
+"constant.builtin" = "#2f6a72"
+"constant.numeric" = "#9a6628"
+variable = "#4a4338"
+"variable.parameter" = "#4a4338"
+"variable.member" = "#4a4338"
+punctuation = "#b0a48d"
+"punctuation.delimiter" = "#b0a48d"
+"punctuation.bracket" = "#b65a30"
+operator = "#b0a48d"
+namespace = "#b65a30"
+attribute = "#5a5246"
+tag = "#2f6a72"
+label = "#534b3e"
+constructor = "#b65a30"

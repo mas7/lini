@@ -4,6 +4,7 @@
 use crate::error::{ConfigError, ConfigWarning};
 use crate::merge::merge;
 use crate::schema::Config;
+use crate::themes::{load_user_themes, ThemeSet};
 use std::path::Path;
 
 /// The config file name read inside each config directory by [`Config::load_from_dirs`].
@@ -47,7 +48,23 @@ impl Config {
             }
         }
 
-        let config = Config::from_merged(merged, &mut warnings);
+        let mut config = Config::from_merged(merged.clone(), &mut warnings);
+
+        // Build the theme set: start from the bundled defaults, then layer in any user-supplied
+        // `[themes.<name>]` entries from the merged config.
+        let mut theme_set = ThemeSet::bundled();
+        load_user_themes(&merged, &mut theme_set, &mut warnings);
+
+        // If the active-theme name is not in the set, emit a MissingTheme warning now (at load
+        // time) so the caller sees it alongside the rest of the load warnings. `Config::theme()`
+        // will silently fall back to the bundled dark theme at call time.
+        if !theme_set.themes().contains_key(config.active_theme()) {
+            warnings.push(ConfigWarning::MissingTheme {
+                name: config.active_theme().to_string(),
+            });
+        }
+
+        config.set_theme_set(theme_set);
         (config, warnings)
     }
 
@@ -222,6 +239,65 @@ mod tests {
         let dir = Path::new("/this/path/does/not/exist/lini");
         let result = Config::load_from_dirs("active_theme = \"dark\"\n", Some(dir), None);
         assert!(result.is_ok(), "a nonexistent dir is just an absent layer");
+    }
+
+    // ---- multi-theme + active-theme selection via Config::load ----
+
+    #[test]
+    fn load_resolves_active_theme_to_dark_by_default() {
+        let defaults = "active_theme = \"dark\"\n";
+        let (config, warnings) = Config::load(defaults, None, None);
+        assert!(warnings.is_empty());
+        let dark_count = crate::default_dark_theme().style_count();
+        assert_eq!(
+            config.theme().style_count(),
+            dark_count,
+            "active 'dark' must resolve to the bundled dark theme"
+        );
+    }
+
+    #[test]
+    fn load_resolves_active_theme_to_light_when_set() {
+        let defaults = "active_theme = \"light\"\n";
+        let (config, warnings) = Config::load(defaults, None, None);
+        assert!(warnings.is_empty());
+        let light_count = crate::default_light_theme().style_count();
+        assert_eq!(
+            config.theme().style_count(),
+            light_count,
+            "active 'light' must resolve to the bundled light theme"
+        );
+    }
+
+    #[test]
+    fn load_missing_active_theme_falls_back_to_dark_and_warns_once() {
+        let defaults = "active_theme = \"phantom\"\n";
+        let (config, warnings) = Config::load(defaults, None, None);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "exactly one MissingTheme warning expected; got: {warnings:?}"
+        );
+        assert!(
+            matches!(&warnings[0], crate::ConfigWarning::MissingTheme { name } if name == "phantom"),
+            "expected MissingTheme for 'phantom'"
+        );
+        // theme() still returns the bundled dark theme.
+        let dark_count = crate::default_dark_theme().style_count();
+        assert_eq!(
+            config.theme().style_count(),
+            dark_count,
+            "fallback must be the bundled dark theme"
+        );
+    }
+
+    #[test]
+    fn load_exposes_both_bundled_themes_via_themes() {
+        let defaults = "active_theme = \"dark\"\n";
+        let (config, warnings) = Config::load(defaults, None, None);
+        assert!(warnings.is_empty());
+        assert!(config.themes().contains_key("dark"));
+        assert!(config.themes().contains_key("light"));
     }
 
     #[test]

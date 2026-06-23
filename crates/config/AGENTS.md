@@ -2,20 +2,28 @@
 
 ## Purpose
 
-The layered configuration loader **and** the theme model (L1). It owns two things:
+The layered configuration loader **and** the theme model (L1). It owns three things:
 
 1. **Layered config** — deep-merge bundled defaults → user (`~/Library/Application Support/lini/`) →
    workspace (`.lini/`) TOML so **workspace overrides user overrides defaults** on every leaf, then
    deserialize the merged table into a typed `Config` with **friendly, non-fatal validation**
    (warnings, never `panic`/`unwrap`). It exposes typed accessors for the general-settings table, the
-   `active_theme` name, and the keymap selector that `commands`/`workbench` consume.
+   `active_theme` name, the resolved active `Theme`, the full `ThemeSet`, and the keymap selector
+   that `commands`/`workbench` consume.
 2. **The theme model** — `Theme` (a style table + a scope→`StyleId` index), `ResolvedStyle`, `Rgba`,
-   longest-dotted-prefix scope resolution, and one bundled default dark theme (embedded TOML). It owns
-   the `StyleId → concrete style` mapping; it is parser- and grammar-agnostic.
+   longest-dotted-prefix scope resolution. It owns the `StyleId → concrete style` mapping; it is
+   parser- and grammar-agnostic.
+3. **Multi-theme registry (`ThemeSet`)** — holds multiple parsed themes keyed by name. Two bundled
+   themes are always present: `"dark"` (VS Code dark baseline) and `"light"` (Daylight warm-light
+   palette from the design-reference). User- or workspace-supplied `[themes.<name>]` entries in
+   config are parsed and merged in at load time; malformed entries produce a `ConfigWarning` and are
+   skipped, never panicking. `Config::active_theme()` returns the selected theme name;
+   `Config::theme()` resolves it to a `&Theme`, falling back to the bundled dark theme (and emitting
+   a `ConfigWarning::MissingTheme` at load time) if the name is missing.
 
-It does NOT interpret settings values, parse keymaps, resolve themes-as-data / multi-theme selection,
-or run the hot-reload watcher (those are downstream / later Phase-5 tasks). It is pure and headless:
-the only I/O is the thin `load_from_dirs` bootstrap read of its own config files.
+It does NOT interpret settings values, parse keymaps, or run the hot-reload watcher (those are
+downstream / later Phase-5 tasks). It is pure and headless: the only I/O is the thin
+`load_from_dirs` bootstrap read of its own config files.
 
 ## Public API contract
 
@@ -40,9 +48,10 @@ the only I/O is the thin `load_from_dirs` bootstrap read of its own config files
 - `ConfigError` (thiserror) — the `load_from_dirs` I/O surface (`Io { path, source }`).
 - `ConfigWarning` (thiserror, `Clone + Eq`) — non-fatal findings: `LayerParse` (a layer's TOML failed
   to parse → skipped), `UnknownKey` (an unrecognized top-level key → ignored), `TypeMismatch` (a known
-  key of the wrong type → degraded to default).
+  key of the wrong type → degraded to default), `MissingTheme` (the active-theme name is not in the
+  set → dark fallback), `UserThemeParse` (a `[themes.<name>]` entry failed to parse → skipped).
 
-### Theme model (unchanged)
+### Theme model
 
 - `Rgba { r, g, b, a }` (8-bit channels) — `Rgba::rgb(r,g,b)` and `Rgba::parse(literal, scope) -> Result<Rgba, ThemeError>`.
 - `ResolvedStyle { color, bold, italic, underline }` — derives `Default`.
@@ -51,7 +60,22 @@ the only I/O is the thin `load_from_dirs` bootstrap read of its own config files
 - `ThemeBuilder::new(default_style)` → `intern`, `scope`, `build`.
 - `default_dark_theme() -> Theme` — the bundled dark theme (`themes/dark.toml`), parse error on the
   embedded constant is a documented-invariant `expect` (pinned by a unit test).
+- `default_light_theme() -> Theme` — the bundled light ("Daylight") theme (`themes/light.toml`),
+  same invariant as `default_dark_theme`.
 - `ThemeError` (thiserror) for TOML parse / malformed color failures.
+
+### Multi-theme registry
+
+- `ThemeSet` — holds a `BTreeMap<String, Theme>`. `ThemeSet::bundled()` pre-loads `"dark"` and
+  `"light"`. `themes() -> &BTreeMap<String, Theme>` exposes all entries. `resolve(name) -> (&Theme,
+  Option<ConfigWarning>)` returns the named theme or the bundled dark fallback + `MissingTheme`.
+- `THEME_NAME_DARK` / `THEME_NAME_LIGHT` — named constants for the bundled theme keys.
+- `Config::themes() -> &BTreeMap<String, Theme>` — all themes in the active `ThemeSet`.
+- `Config::theme() -> &Theme` — the resolved active theme (silent fallback to dark at call time;
+  `MissingTheme` warning is emitted at load time by `Config::load`).
+- `ConfigWarning::MissingTheme { name }` — the named active theme is not in the set; dark used.
+- `ConfigWarning::UserThemeParse { name, message }` — a user-supplied `[themes.<name>]` entry
+  failed to parse; it is skipped.
 
 ## Allowed dependencies
 
@@ -65,13 +89,18 @@ the only I/O is the thin `load_from_dirs` bootstrap read of its own config files
   replace. `load` applies it `defaults → user → workspace`, so workspace wins.
 - **Never panics / never aborts:** a malformed layer degrades to the lower already-merged layers + one
   `ConfigWarning`; an unknown key is dropped + a warning; a type-mismatched known key falls back to its
-  default + a warning. `load` ALWAYS returns a usable `Config`. No `unwrap`/`expect` outside tests.
+  default + a warning. A malformed user-supplied theme is skipped + `UserThemeParse`. A missing
+  active-theme name falls back to dark + `MissingTheme`. `load` ALWAYS returns a usable `Config`. No
+  `unwrap`/`expect` outside tests.
 - A **missing** config file is an absent layer, not an error; only an unreadable existing file errors.
 - **Headless:** the pure `load` core does no I/O; only `load_from_dirs` reads, and it reads its OWN
   bootstrap config files (the config dirs live outside the workspace provider's root). `lini-config` is
   L1 → core and CANNOT depend on `lini-fs`.
 - Theme model: index 0 of every `Theme` is `StyleId::DEFAULT`'s style; `resolve` is total
-  (longest-dotted-prefix with a dot-boundary check); the bundled theme is an embedded `&str`.
+  (longest-dotted-prefix with a dot-boundary check); bundled themes are embedded `&str` constants.
+- `ThemeSet` is always non-empty: `bundled()` inserts both `"dark"` and `"light"` unconditionally.
+  The `[themes]` top-level TOML key is a recognized key (no `UnknownKey` warning) and is processed
+  after `from_merged` by `load_user_themes`.
 
 ## Patterns
 
@@ -88,12 +117,16 @@ holds `styles: Vec<ResolvedStyle>` + `scopes: BTreeMap<String, StyleId>`; resolu
 - Do NOT `panic`/`unwrap`/`expect` on user input — degrade to a default + a `ConfigWarning`.
 - Do NOT interpret settings values, parse keymaps, or resolve themes-as-data here (downstream / later
   Phase-5 tasks); expose only the typed selectors.
-- Do NOT read theme files from disk at runtime — the default theme is embedded.
+- Do NOT read theme files from disk at runtime — all bundled themes are embedded via `include_str!`.
 
 ## How to extend
 
-New bundled themes / the TOML schema: see `docs/workflows/add-a-theme.md`. New typed config keys: add a
-match arm in `Config::from_merged` (with a `TypeMismatch` degrade) and a proptest.
+New bundled themes: add a `themes/<name>.toml` file (same scope/role key structure as `dark.toml`),
+embed it with `include_str!` in `default_theme.rs`, add a `default_<name>_theme()` constructor, and
+insert it in `ThemeSet::bundled()`. See `docs/workflows/add-a-theme.md` for full guidance.
+
+New typed config keys: add a match arm in `Config::from_merged` (with a `TypeMismatch` degrade) and
+a proptest.
 
 ## Tests
 
@@ -101,4 +134,8 @@ Deep-merge precedence proptests (workspace > user > defaults on every leaf; empt
 disjoint layers union). Friendly-validation units: a malformed layer degrades + exactly one warning,
 never panics; unknown-key warns but known keys deserialize; type-mismatch degrades + warns; a
 fully-specified merged table round-trips to the expected typed `Config`. Theme model: longest-dotted-
-prefix proptest, bundled-theme parse/resolve, `StyleId`↔style round-trip. Coverage ≥90%, headless.
+prefix proptest, bundled dark + light parse/resolve (every canonical scope resolved in both),
+`StyleId`↔style round-trip. Multi-theme: `ThemeSet::bundled` contains both themes; `Config::theme()`
+returns the selected theme; a `Config` with an unknown active-theme emits exactly one `MissingTheme`
+warning and falls back to dark; user-theme override round-trip; malformed user theme warns + skips.
+Coverage ≥90%, headless.
