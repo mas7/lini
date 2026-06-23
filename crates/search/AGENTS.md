@@ -21,8 +21,8 @@ debounces keystrokes, and epoch-supersedes stale results via the `SearchToken` (
 
 ## Public API contract
 
-*(Tasks 2–3 LANDED — types, FuzzyMatcher, and ContentSearch shipped.  Task 4 — candidate
-enumeration still pending.  This section MUST be updated in the same commit as each new public item.)*
+*(Tasks 2–4 LANDED — types, FuzzyMatcher, ContentSearch, and file_candidates shipped.
+This section MUST be updated in the same commit as each new public item.)*
 
 ### Task 2 — shipped (`crates/search/src/{types.rs, fuzzy.rs}`)
 
@@ -51,9 +51,16 @@ enumeration still pending.  This section MUST be updated in the same commit as e
   - **Resilience** — a single unreadable entry / per-file I/O error is skipped (the walk continues); only a fatal non-I/O walk error becomes `SearchError::Walk`.  A matcher build failure → `SearchError::Regex`; a malformed glob → `SearchError::Glob`.
   - **Cancellation** — `token.is_cancelled()` is polled before the walk, between files, and inside the per-file sink; a pre-cancelled token yields **zero** batches and a mid-search cancel emits nothing past the cancel point (Invariant 4).
 
-### Task 4 — pending
+### Task 4 — shipped (`crates/search/src/candidates.rs`)
 
-- `file_candidates(ws: &fs::Workspace) -> Vec<Candidate>` — pure over the in-memory Workspace tree
+- **`file_candidates(ws: &lini_fs::Workspace) -> Vec<Candidate>`** — pure over the
+  in-memory `Workspace` tree (no disk I/O).  Walks [`Workspace::flatten`] in
+  deterministic dirs-first / case-insensitive-name order, filters to
+  [`FileKind::File`] nodes, assigns 0-based sequential `Candidate::id`s, and uses
+  the **root-relative** path string as `Candidate::text`.  Only the *currently-loaded*
+  file set is enumerated — unloaded directories contribute no candidates (see module
+  docs for the future-enhancement note).  An empty or fully-collapsed workspace
+  yields `[]`.
 
 ## Allowed dependencies
 
