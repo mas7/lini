@@ -25,7 +25,7 @@ pub mod panel;
 pub mod projection;
 
 pub use element::SearchResultsElement;
-pub use panel::SearchPanel;
+pub use panel::{SearchEvent, SearchPanel};
 pub use projection::{
     flatten, highlight_span, row_top, visible_rows, FileGroup, ResultRow, Viewport, VisibleRows,
     FONT_SIZE_PX, ROW_HEIGHT_PX,

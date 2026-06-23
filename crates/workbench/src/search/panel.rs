@@ -22,15 +22,24 @@
 //!   "cache discipline": cheap, deterministic, no per-frame work).
 //! - **Cache discipline.** [`projection::flatten`] is called only in [`SearchPanel::rebuild_rows`],
 //!   itself called only when the model changes. `render` clones the two `Rc`s cheaply.
+//! - **Click / Enter activation (Task 14).** The panel maintains a `selected` row index over the
+//!   flattened `rows_cache`. `on_mouse_down` maps a click's window `y` to a row index (using the
+//!   `content_top` cell written by the element's `prepaint`), exactly mirroring the explorer.
+//!   `do_open_selected` resolves the selected index to a `ResultRow::Match`, looks up the path +
+//!   `byte_range` from `groups`, and emits [`SearchEvent::OpenMatch`]. Header rows are non-
+//!   activatable (a no-op). The workbench subscribes to `SearchEvent::OpenMatch` and wires
+//!   `SplitView::open_in_focused` + selection set + `focus_active_editor`.
 //! - **No `unwrap`/`expect` outside tests** (workspace lints).
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, App, Context, FocusHandle, Focusable, Hsla, IntoElement, Render, Window,
+    div, prelude::*, App, Context, FocusHandle, Focusable, Hsla, IntoElement, MouseButton,
+    MouseDownEvent, Render, Window,
 };
 use lini_fs::FileSystemProvider;
 use lini_search::{ContentSearch, Match, Query, QueryKind, SearchOpts, SearchToken};
@@ -38,6 +47,37 @@ use lini_search::{ContentSearch, Match, Query, QueryKind, SearchOpts, SearchToke
 use crate::async_query::QueryEpoch;
 use crate::search::element::SearchResultsElement;
 use crate::search::projection::{self, FileGroup, ResultRow};
+
+// ── Actions ──────────────────────────────────────────────────────────────────────
+//
+// Private module: the `actions!`-generated unit structs stay off the public surface so the
+// `missing_docs` workspace lint does not require documenting each zero-size action struct.
+
+mod search_actions {
+    gpui::actions!(search, [OpenSelected]);
+}
+use search_actions::OpenSelected;
+
+// ── SearchEvent ───────────────────────────────────────────────────────────────────
+
+/// Events emitted by [`SearchPanel`].
+///
+/// The workbench subscribes to these (mirroring `ExplorerEvent`) and routes `OpenMatch` to
+/// `SplitView::open_in_focused` + selection set + `focus_active_editor`.
+#[derive(Clone, Debug)]
+pub enum SearchEvent {
+    /// The user activated a match row; the workbench should open `path` in the focused pane
+    /// and set the editor selection to `byte_range` (absolute file offsets, as carried by
+    /// [`lini_search::Match::byte_range`]).
+    OpenMatch {
+        /// The absolute path of the file containing the match.
+        path: PathBuf,
+        /// Absolute byte offsets of the match within the file (anchor = start, head = end).
+        byte_range: Range<usize>,
+    },
+}
+
+impl gpui::EventEmitter<SearchEvent> for SearchPanel {}
 
 // ── Chrome constants ─────────────────────────────────────────────────────────────
 
@@ -98,6 +138,10 @@ pub struct SearchPanel {
     /// renders this as a one-line "invalid pattern" indicator so a bad pattern is not silently
     /// indistinguishable from "no matches" (F5).
     last_error: Option<String>,
+    /// The currently selected row index into `rows_cache`. `None` when the results are empty.
+    /// Used by `do_open_selected` (Enter) and maintained by `on_mouse_down` (click). Header rows
+    /// can be selected but are non-activatable — activating one is a no-op.
+    selected: Option<usize>,
     /// Keyboard focus handle (minted once in `new`).
     focus: FocusHandle,
 }
@@ -136,6 +180,7 @@ impl SearchPanel {
             content_top: Rc::new(Cell::new(0.0)),
             active_token: None,
             last_error: None,
+            selected: None,
             focus: cx.focus_handle(),
         }
     }
@@ -177,6 +222,11 @@ impl SearchPanel {
     #[cfg(test)]
     fn active_token(&self) -> Option<&SearchToken> {
         self.active_token.as_ref()
+    }
+
+    /// The currently selected row index (test surface).
+    pub fn selected_row(&self) -> Option<usize> {
+        self.selected
     }
 
     // ── Streaming install (epoch-checked) ──────────────────────────────────────
@@ -257,7 +307,78 @@ impl SearchPanel {
     fn clear_results(&mut self) {
         self.groups.clear();
         self.scroll_top_rows = 0.0;
+        self.selected = None;
         self.rebuild_rows();
+    }
+
+    // ── Click / Enter activation (Task 14) ────────────────────────────────────
+
+    /// Activate the currently selected row (Enter key path).
+    ///
+    /// If `selected` points to a [`ResultRow::Match`], emits [`SearchEvent::OpenMatch`] with the
+    /// match's path and absolute `byte_range`. If it points to a [`ResultRow::Header`] or `None`,
+    /// this is a no-op (header rows are non-activatable per spec D10a).
+    pub fn do_open_selected(&mut self, cx: &mut Context<Self>) {
+        let row_idx = match self.selected {
+            Some(i) => i,
+            None => return,
+        };
+        let row = match self.rows_cache.get(row_idx) {
+            Some(r) => *r,
+            None => return,
+        };
+        match row {
+            ResultRow::Match {
+                group_index,
+                match_index,
+            } => {
+                let m = match self
+                    .groups
+                    .get(group_index)
+                    .and_then(|g| g.matches.get(match_index))
+                {
+                    Some(m) => m,
+                    None => return,
+                };
+                cx.emit(SearchEvent::OpenMatch {
+                    path: m.path.clone(),
+                    byte_range: m.byte_range.clone(),
+                });
+            }
+            // Header rows are non-activatable.
+            ResultRow::Header { .. } => {}
+        }
+    }
+
+    /// GPUI action handler for [`OpenSelected`] (Enter key in the `"Search"` context).
+    fn on_open_selected(&mut self, _: &OpenSelected, _window: &mut Window, cx: &mut Context<Self>) {
+        self.do_open_selected(cx);
+    }
+
+    /// Left mouse-button click: map the click's window `y` to a row index (via `content_top`
+    /// written by the element's `prepaint`) and select it. A single click selects; a double click
+    /// also activates (opens the match), mirroring the explorer's double-click semantics.
+    ///
+    /// Clicks below the last row (empty space) are ignored.
+    pub fn on_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let y = f32::from(ev.position.y) - self.content_top.get();
+        if y < 0.0 {
+            return;
+        }
+        let row = (y / projection::ROW_HEIGHT_PX + self.scroll_top_rows) as usize;
+        if row >= self.rows_cache.len() {
+            return; // click in empty space below results
+        }
+        self.selected = Some(row);
+        if ev.click_count >= 2 {
+            self.do_open_selected(cx);
+        }
+        cx.notify();
     }
 
     // ── Query / options ────────────────────────────────────────────────────────
@@ -388,7 +509,7 @@ impl Focusable for SearchPanel {
 }
 
 impl Render for SearchPanel {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // F5: a one-line invalid-pattern indicator above the results, only when a scan errored.
         let error_row = self.last_error.as_ref().map(|message| {
             div()
@@ -401,6 +522,10 @@ impl Render for SearchPanel {
             .size_full()
             .track_focus(&self.focus)
             .key_context("Search")
+            // Task 14: Enter activates the selected match row (emits SearchEvent::OpenMatch).
+            .on_action(cx.listener(Self::on_open_selected))
+            // Task 14: Left-click maps the click y → row index; double-click activates.
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .children(error_row)
             .child(SearchResultsElement::new(
                 self.groups_rc.clone(),

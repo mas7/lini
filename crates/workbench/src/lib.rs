@@ -27,7 +27,8 @@ pub use explorer::{
 pub use keymap::default_keymap;
 pub use pane::{pane_keymap, Pane};
 pub use search::{
-    flatten as flatten_results, FileGroup, ResultRow, SearchPanel, SearchResultsElement,
+    flatten as flatten_results, FileGroup, ResultRow, SearchEvent, SearchPanel,
+    SearchResultsElement,
 };
 pub use split::{splits_keymap, Axis, PaneId, SplitView};
 pub use workbench::Workbench;

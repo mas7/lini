@@ -3,7 +3,8 @@
 //! Composes:
 //! - an [`ExplorerView`] sidebar (the built-in panel for Phase 4),
 //! - a [`SplitView`] main area (tabs + split panes),
-//! - a [`BufferStore`] shared document registry.
+//! - a [`BufferStore`] shared document registry,
+//! - a [`SearchPanel`] (Task 13/14, Phase 5) for project-wide content search.
 //!
 //! # Wiring: explorer → pane
 //!
@@ -12,7 +13,15 @@
 //! file row), the event carries the path; the subscription handler calls
 //! [`SplitView::open_in_focused`] to open the file in the focused pane.
 //!
-//! The subscription is stored in [`Workbench::_subscriptions`] so it is never
+//! # Wiring: search panel → pane (Task 14)
+//!
+//! [`Workbench::new`] also subscribes to [`SearchEvent::OpenMatch`] events emitted
+//! by the [`SearchPanel`].  When the user activates a match row (double-click or
+//! Enter), the subscription handler calls [`SplitView::open_in_focused`] to open
+//! `path` in the focused pane, then sets the opened document's selection to
+//! `byte_range` (so the matched text is selected), then calls `focus_active_editor`.
+//!
+//! Both subscriptions are stored in [`Workbench::_subscriptions`] so they are never
 //! silently dropped (a dropped [`Subscription`] stops firing).
 //!
 //! # Cmd-S save
@@ -32,10 +41,12 @@ use gpui::{
     Subscription, Window,
 };
 use lini_fs::{FileSystemProvider, GitignoreMatcher, Workspace};
+use lini_text::{Selection, SelectionRange};
 
 use crate::buffer_store::{BufferStore, SaveOutcome, WorkbenchError};
 use crate::explorer::{ExplorerEvent, ExplorerView};
 use crate::keymap::{SaveFile, ToggleSidebar};
+use crate::search::{SearchEvent, SearchPanel};
 use crate::split::SplitView;
 
 /// Sidebar width in logical pixels. Named constant — no magic numbers.
@@ -45,10 +56,12 @@ const SIDEBAR_WIDTH_PX: f32 = 240.0;
 ///
 /// Assembles the sidebar (explorer) and the main area (split-pane editor surface)
 /// into a horizontal flex layout.  Owns the shared [`BufferStore`] and wires the
-/// explorer→pane event subscription.
+/// explorer→pane and search-panel→pane event subscriptions.
 pub struct Workbench {
     /// The file-explorer sidebar view.
     explorer: Entity<ExplorerView>,
+    /// The content-search panel (Task 13/14, Phase 5).
+    search_panel: Entity<SearchPanel>,
     /// The recursive split-pane layout.
     splits: Entity<SplitView>,
     /// The shared document registry (one entry per canonical path).
@@ -97,16 +110,23 @@ impl Workbench {
         // in-memory test workspace behaves exactly as before). Root-level only for now (a
         // documented fs limitation; nested .gitignore is a later refinement).
         let ignore = Box::new(GitignoreMatcher::new(&root));
+        // Clone root and provider before moving into Workspace::open so they are available for
+        // the SearchPanel constructor (Step 4) and the start_file_watcher API.
+        let root_for_search = root.clone();
+        let provider_for_search = provider.clone();
         let workspace = Workspace::open(root, provider, ignore);
         let explorer = cx.new(|cx| ExplorerView::new(workspace, cx));
 
         // Step 3: SplitView backed by the same store.
         let splits = cx.new(|cx| SplitView::new(store.clone(), cx));
 
-        // Step 4: wire ExplorerEvent::OpenPath → SplitView::open_in_focused.
+        // Step 4: SearchPanel for project-wide content search (Task 13/14, Phase 5).
+        let search_panel = cx.new(|cx| SearchPanel::new(root_for_search, provider_for_search, cx));
+
+        // Step 5: wire ExplorerEvent::OpenPath → SplitView::open_in_focused.
         // `subscribe_in` gives us access to the window inside the handler so we can
         // forward it to `open_in_focused`, which needs it for GPUI focus routing.
-        let sub = cx.subscribe_in(
+        let explorer_sub = cx.subscribe_in(
             &explorer,
             window,
             |this: &mut Workbench, _explorer, event: &ExplorerEvent, window, cx| match event {
@@ -135,13 +155,67 @@ impl Workbench {
             },
         );
 
+        // Step 6: wire SearchEvent::OpenMatch → open in focused pane + set selection (Task 14).
+        // Mirrors the explorer subscription. On OpenMatch: open the file, resolve its Document
+        // entity via the BufferStore (deduplication means this returns the already-open entity if
+        // the file was already loaded), set the selection to the match byte_range, then focus the
+        // editor.
+        let search_sub = cx.subscribe_in(
+            &search_panel,
+            window,
+            |this: &mut Workbench,
+             _panel,
+             event: &SearchEvent,
+             window,
+             cx| match event {
+                SearchEvent::OpenMatch { path, byte_range } => {
+                    let path = path.clone();
+                    let byte_range = byte_range.clone();
+                    // Open the file in the focused pane.
+                    let open_result = this.splits.update(cx, |sv, cx| {
+                        sv.open_in_focused(&path, window, cx)
+                    });
+                    if let Err(e) = open_result {
+                        eprintln!("[lini-workbench] search open_in_focused failed: {e}");
+                        return;
+                    }
+                    // Resolve the Document for this path via the BufferStore, then set the
+                    // selection to the match byte_range (anchor = start, head = end).
+                    let doc_result = this.store.update(cx, |s, cx| s.open(&path, cx));
+                    match doc_result {
+                        Ok(doc) => {
+                            doc.update(cx, |d, _| {
+                                d.set_selection(Selection::new(
+                                    vec![SelectionRange {
+                                        anchor: byte_range.start,
+                                        head: byte_range.end,
+                                    }],
+                                    0,
+                                ));
+                            });
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[lini-workbench] search: failed to resolve document for selection: {e}"
+                            );
+                        }
+                    }
+                    // Give keyboard focus to the editor so the match is immediately editable.
+                    this.splits.update(cx, |sv, cx| {
+                        sv.focus_active_editor(window, cx);
+                    });
+                }
+            },
+        );
+
         Self {
             explorer,
+            search_panel,
             splits,
             store,
             sidebar_open: true,
             focus: cx.focus_handle(),
-            _subscriptions: vec![sub],
+            _subscriptions: vec![explorer_sub, search_sub],
             initial_focus_done: false,
         }
     }
@@ -326,6 +400,11 @@ impl Workbench {
     #[cfg(test)]
     pub fn store(&self) -> &Entity<BufferStore> {
         &self.store
+    }
+
+    /// Access the inner `SearchPanel` entity for test inspection.
+    pub fn search_panel(&self) -> &Entity<SearchPanel> {
+        &self.search_panel
     }
 }
 
@@ -587,5 +666,227 @@ mod tests {
             all.len(),
             expected
         );
+    }
+
+    // ── Task 14: search panel → pane wiring tests ──────────────────────────────
+
+    /// Emitting `SearchEvent::OpenMatch` from the search panel wires through the workbench
+    /// subscription: `open_in_focused` must open the file (tab_count >= 1) AND set the
+    /// document's selection to the match byte_range (anchor = start, head = end).
+    #[gpui::test]
+    fn search_open_match_wires_to_pane_and_sets_selection(cx: &mut gpui::TestAppContext) {
+        use lini_text::SelectionRange;
+
+        let fs = seed_fs();
+        // File content: "fn a() {}" = 9 bytes; "fn" is at byte offset 0..2.
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+
+        let search_panel = wb.read_with(vcx, |w, _| w.search_panel().clone());
+
+        // Emit SearchEvent::OpenMatch directly — tests the subscription wiring without
+        // needing a real search scan (the same pattern as `explorer_open_wires_to_pane`).
+        search_panel.update(vcx, |_, cx| {
+            cx.emit(SearchEvent::OpenMatch {
+                path: PathBuf::from("/root/a.rs"),
+                byte_range: 0..2, // "fn"
+            });
+        });
+
+        vcx.run_until_parked();
+
+        // Assert: the focused pane now has a tab (file was opened).
+        let splits = wb.read_with(vcx, |w, _| w.splits().clone());
+        let focused_id = splits.read_with(vcx, |sv, _| sv.focused_id());
+        let tab_count = splits.read_with(vcx, |sv, cx| {
+            sv.pane(focused_id)
+                .map(|p| p.read(cx).tab_count())
+                .unwrap_or(0)
+        });
+        assert!(
+            tab_count >= 1,
+            "focused pane must have at least one tab after search OpenMatch"
+        );
+
+        // Assert: the opened document's selection equals the match byte_range (0..2).
+        let store = wb.read_with(vcx, |w, _| w.store().clone());
+        let doc = store.update(vcx, |s, cx| s.open(Path::new("/root/a.rs"), cx).unwrap());
+        let primary = doc.read_with(vcx, |d, _| d.selection().primary());
+        let expected = SelectionRange { anchor: 0, head: 2 };
+        assert_eq!(
+            primary, expected,
+            "selection must equal the match byte_range (anchor=0, head=2)"
+        );
+    }
+
+    /// Activating a HEADER row in the search panel emits nothing and opens no tab.
+    ///
+    /// `do_open_selected` is a no-op for `ResultRow::Header` — the subscription must
+    /// not fire and the pane must remain empty.
+    #[gpui::test]
+    fn search_header_row_activation_opens_nothing(cx: &mut gpui::TestAppContext) {
+        use crate::search::projection::ResultRow;
+        use lini_search::{Match, QueryKind};
+
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+
+        // Seed the search panel with one group so the row cache has a header at index 0.
+        let search_panel = wb.read_with(vcx, |w, _| w.search_panel().clone());
+        search_panel.update(vcx, |p, cx| {
+            p.set_query(
+                lini_search::Query {
+                    pattern: "fn".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+        });
+        let epoch = search_panel.read_with(vcx, |p, _| p.current_epoch());
+        search_panel.update(vcx, |p, cx| {
+            let m = Match {
+                path: PathBuf::from("/root/a.rs"),
+                line: 1,
+                col: 1,
+                byte_range: 0..2,
+                line_text: "fn a() {}".into(),
+            };
+            p.append_batch(epoch, vec![m], cx);
+        });
+
+        // The row cache now has: [Header(0), Match(0,0)].
+        // Select row 0 (the header) and activate.
+        search_panel.update(vcx, |p, _| {
+            // Manually set the selected index to 0 (the header).
+            // We use the public `selected_row` accessor to confirm it was set.
+            assert!(
+                matches!(p.rows().first(), Some(ResultRow::Header { .. })),
+                "first row must be a header"
+            );
+        });
+
+        // Count events emitted by the search panel.
+        let event_count = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        {
+            let event_count = event_count.clone();
+            vcx.update(|_window, app| {
+                app.subscribe(&search_panel, move |_entity, _ev: &SearchEvent, _app| {
+                    *event_count.borrow_mut() += 1;
+                })
+                .detach();
+            });
+        }
+
+        // Use update_in to get the Window reference needed by on_mouse_down.
+        // Click at y=2 px → (2 - content_top=0) / ROW_HEIGHT_PX=22 = row 0 (the header).
+        search_panel.update_in(vcx, |p, window, cx| {
+            use gpui::{point, px, Modifiers, MouseButton, MouseDownEvent};
+            let ev = MouseDownEvent {
+                position: point(px(8.0), px(2.0)), // y=2 → row 0 = header
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1, // single click → select only, no activation
+                first_mouse: false,
+            };
+            p.on_mouse_down(&ev, window, cx);
+        });
+
+        let selected = search_panel.read_with(vcx, |p, _| p.selected_row());
+        assert_eq!(selected, Some(0), "row 0 must be selected after the click");
+
+        // Now activate (Enter on the selected header row).
+        search_panel.update(vcx, |p, cx| p.do_open_selected(cx));
+
+        vcx.run_until_parked();
+
+        assert_eq!(
+            *event_count.borrow(),
+            0,
+            "activating a header row must emit no SearchEvent"
+        );
+
+        // The focused pane must have no tabs.
+        let splits = wb.read_with(vcx, |w, _| w.splits().clone());
+        let focused_id = splits.read_with(vcx, |sv, _| sv.focused_id());
+        let tab_count = splits.read_with(vcx, |sv, cx| {
+            sv.pane(focused_id)
+                .map(|p| p.read(cx).tab_count())
+                .unwrap_or(0)
+        });
+        assert_eq!(
+            tab_count, 0,
+            "no tab must open when a header row is activated"
+        );
+    }
+
+    /// Click-y mapping: a click at a known row y selects the expected `ResultRow`.
+    ///
+    /// With `content_top = 0` and `ROW_HEIGHT_PX = 22`, a click at `y = 1·22 + 4 = 26`
+    /// maps to row index 1 (the first match row after the header).
+    #[gpui::test]
+    fn search_click_y_maps_to_row(cx: &mut gpui::TestAppContext) {
+        use crate::search::projection::{ResultRow, ROW_HEIGHT_PX};
+        use lini_search::{Match, QueryKind};
+
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+
+        let search_panel = wb.read_with(vcx, |w, _| w.search_panel().clone());
+
+        // Seed: one group with one match → rows: [Header(0), Match(0,0)].
+        search_panel.update(vcx, |p, cx| {
+            p.set_query(
+                lini_search::Query {
+                    pattern: "fn".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+        });
+        let epoch = search_panel.read_with(vcx, |p, _| p.current_epoch());
+        search_panel.update(vcx, |p, cx| {
+            let m = Match {
+                path: PathBuf::from("/root/a.rs"),
+                line: 1,
+                col: 1,
+                byte_range: 0..2,
+                line_text: "fn a() {}".into(),
+            };
+            p.append_batch(epoch, vec![m], cx);
+        });
+
+        // Click in the middle of row 1 (the match row): y = 1 * ROW_HEIGHT + half-height.
+        let row1_y = ROW_HEIGHT_PX + ROW_HEIGHT_PX / 2.0;
+        search_panel.update_in(vcx, |p, window, cx| {
+            use gpui::{point, px, Modifiers, MouseButton, MouseDownEvent};
+            let ev = MouseDownEvent {
+                position: point(px(8.0), px(row1_y)),
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            p.on_mouse_down(&ev, window, cx);
+        });
+
+        let selected = search_panel.read_with(vcx, |p, _| p.selected_row());
+        assert_eq!(selected, Some(1), "y at row 1 must select row index 1");
+
+        // The row at index 1 must be the Match row (not the Header).
+        search_panel.read_with(vcx, |p, _| {
+            assert!(
+                matches!(p.rows().get(1), Some(ResultRow::Match { .. })),
+                "row 1 must be a Match row; rows: {:?}",
+                p.rows()
+            );
+        });
     }
 }

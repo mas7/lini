@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 lini-core     = { path = "../core" }
+lini-text     = { path = "../text" }
 lini-fs       = { path = "../fs" }
 lini-editor   = { path = "../editor" }
 lini-syntax   = { path = "../syntax" }
