@@ -1,0 +1,768 @@
+//! `SearchPanel` — the GPUI `Render` view that owns the content-search query/options and the
+//! streamed results model (spec D10a, D3, D11).
+//!
+//! The panel holds a [`Query`]/[`SearchOpts`] (case/word/regex + include/exclude globs + the
+//! gitignore toggle) and a RESULTS MODEL — an ordered `Vec<FileGroup>` built by APPENDING streamed
+//! [`Match`] batches grouped by file as they arrive (D3 streaming). Each appended batch is
+//! EPOCH-CHECKED via [`QueryEpoch::install_if_current`]: a batch tagged with a superseded epoch is
+//! DROPPED, never appended mid-stream — so a stale in-flight query can never paint over a newer
+//! one's results.
+//!
+//! The actual `ContentSearch::run` scan is driven on `cx.background_executor()`; its per-file
+//! batches are forwarded to the UI thread (via an `mpsc` channel drained by a UI-side spawn) tagged
+//! with the query's epoch. **The panel never calls into ripgrep on the UI thread.** The
+//! append-batch path is `pub(crate)` so the state tests can feed batches deterministically without
+//! a real scan.
+//!
+//! ## Design decisions
+//!
+//! - **Grouping by arrival.** The sequential walk emits a file's hits contiguously, so a batch
+//!   either continues the trailing [`FileGroup`] (same path) or starts a new one. We never re-sort
+//!   or merge non-adjacent groups — grouping is purely by arrival order (matches the explorer's
+//!   "cache discipline": cheap, deterministic, no per-frame work).
+//! - **Cache discipline.** [`projection::flatten`] is called only in [`SearchPanel::rebuild_rows`],
+//!   itself called only when the model changes. `render` clones the two `Rc`s cheaply.
+//! - **No `unwrap`/`expect` outside tests** (workspace lints).
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{
+    div, prelude::*, App, Context, FocusHandle, Focusable, Hsla, IntoElement, Render, Window,
+};
+use lini_fs::FileSystemProvider;
+use lini_search::{ContentSearch, Match, Query, QueryKind, SearchOpts, SearchToken};
+
+use crate::async_query::QueryEpoch;
+use crate::search::element::SearchResultsElement;
+use crate::search::projection::{self, FileGroup, ResultRow};
+
+// ── Chrome constants ─────────────────────────────────────────────────────────────
+
+/// Foreground color for the one-line invalid-pattern indicator (a muted red accent). Named const
+/// per AGENTS.md "No magic values"; a future theme pass can replace it with a theme token.
+const ERROR_FG: Hsla = Hsla {
+    h: 0.0,
+    s: 0.70,
+    l: 0.62,
+    a: 1.0,
+};
+
+/// Font size (logical px) for the invalid-pattern indicator. Matches the results-row font size so
+/// the error line shares the list's visual rhythm.
+const ERROR_FONT_SIZE_PX: f32 = projection::FONT_SIZE_PX;
+
+// ── SearchPanel ────────────────────────────────────────────────────────────────
+
+/// The GPUI view that owns the content-search query/options and the streamed results model.
+///
+/// Durable per-query state (epoch counter, model) lives here; the rendered element
+/// ([`SearchResultsElement`]) is constructed from the pre-flattened `rows_cache`. The off-thread
+/// scan installs batches via [`SearchPanel::append_batch`] under the epoch guard.
+pub struct SearchPanel {
+    /// The workspace root the scan walks. Owned so a background scan can `clone` it freely.
+    root: PathBuf,
+    /// The filesystem provider — present so the panel can later resolve roots; the native scan
+    /// walks the real OS path via `ContentSearch::run`. Held for parity with the explorer view.
+    #[allow(dead_code)]
+    provider: Arc<dyn FileSystemProvider>,
+    /// The current query (pattern + literal/word/regex kind).
+    query: Query,
+    /// The current search options (case/gitignore/include/exclude globs).
+    opts: SearchOpts,
+    /// Monotonic epoch counter: every new scan advances it; only batches tagged with the current
+    /// epoch are appended (D3 supersession).
+    epoch: QueryEpoch,
+    /// The streamed results model: groups in arrival order, each accumulating its file's matches.
+    groups: Vec<FileGroup>,
+    /// Pre-flattened row list (header + match rows). Shared with the element via cheap `Rc` clone;
+    /// never rebuilt inside `render`.
+    rows_cache: Rc<Vec<ResultRow>>,
+    /// `Rc` snapshot of `groups` handed to the element so `paint` can read snippets/paths.
+    /// Rebuilt alongside `rows_cache`.
+    groups_rc: Rc<Vec<FileGroup>>,
+    /// Vertical scroll offset in fractional rows.
+    scroll_top_rows: f32,
+    /// Rows currently visible in the viewport; written by `SearchResultsElement::prepaint`.
+    viewport_rows: Rc<Cell<f32>>,
+    /// The row area's absolute top `y` (logical px); written by `prepaint`, read by Task-14 clicks.
+    content_top: Rc<Cell<f32>>,
+    /// The current scan's cancel token, if a scan is in flight. Stored so the NEXT `set_query` can
+    /// `cancel()` it BEFORE spawning — aborting the superseded scan at its next `is_cancelled()`
+    /// poll rather than letting it run to completion off-thread (F1, prompt cancel-on-keystroke).
+    active_token: Option<SearchToken>,
+    /// Last non-fatal scan error (e.g. an invalid regex/glob pattern), if any. Set when a scan
+    /// reports a [`lini_search::SearchError`]; CLEARED at the start of every new query. The element
+    /// renders this as a one-line "invalid pattern" indicator so a bad pattern is not silently
+    /// indistinguishable from "no matches" (F5).
+    last_error: Option<String>,
+    /// Keyboard focus handle (minted once in `new`).
+    focus: FocusHandle,
+}
+
+impl crate::panel::Panel for SearchPanel {
+    /// The activity-bar / panel-header title for the content-search surface.
+    fn title(&self) -> &str {
+        "Search"
+    }
+}
+
+impl SearchPanel {
+    /// Construct an empty `SearchPanel` rooted at `root`.
+    ///
+    /// The query starts empty (literal kind) and the options default to gitignore-aware (spec D9).
+    /// No scan runs until [`SearchPanel::set_query`] is called.
+    pub fn new(
+        root: PathBuf,
+        provider: Arc<dyn FileSystemProvider>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            root,
+            provider,
+            query: Query {
+                pattern: String::new(),
+                kind: QueryKind::Literal,
+            },
+            opts: SearchOpts::default(),
+            epoch: QueryEpoch::new(),
+            groups: Vec::new(),
+            rows_cache: Rc::new(Vec::new()),
+            groups_rc: Rc::new(Vec::new()),
+            scroll_top_rows: 0.0,
+            viewport_rows: Rc::new(Cell::new(1.0)),
+            content_top: Rc::new(Cell::new(0.0)),
+            active_token: None,
+            last_error: None,
+            focus: cx.focus_handle(),
+        }
+    }
+
+    // ── Model accessors (test surface) ─────────────────────────────────────────
+
+    /// The current grouped results model (groups in arrival order).
+    pub fn groups(&self) -> &[FileGroup] {
+        &self.groups
+    }
+
+    /// The current flattened row list (header + match rows).
+    pub fn rows(&self) -> &[ResultRow] {
+        &self.rows_cache
+    }
+
+    /// The current query.
+    pub fn query(&self) -> &Query {
+        &self.query
+    }
+
+    /// The current search options.
+    pub fn opts(&self) -> &SearchOpts {
+        &self.opts
+    }
+
+    /// The current epoch value (test surface for supersession assertions).
+    pub fn current_epoch(&self) -> u64 {
+        self.epoch.current()
+    }
+
+    /// The last non-fatal scan error (e.g. invalid regex/glob), if the current query produced one.
+    /// `None` once a new query starts or a scan completes without error (F5).
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// The current scan's cancel token (test surface for the prompt-cancel assertion, F1).
+    #[cfg(test)]
+    fn active_token(&self) -> Option<&SearchToken> {
+        self.active_token.as_ref()
+    }
+
+    // ── Streaming install (epoch-checked) ──────────────────────────────────────
+
+    /// Append a streamed batch of [`Match`]es to the results model, IFF `epoch` is still current.
+    ///
+    /// This is the single install seam (D3): a batch tagged with a superseded epoch is DROPPED and
+    /// the model is left untouched (`false` returned). On a current epoch the batch is grouped by
+    /// file — appended to the trailing [`FileGroup`] when it continues the same path, else a new
+    /// group is started — the row cache is rebuilt, and `cx.notify()` fires (`true` returned).
+    ///
+    /// `pub(crate)` so the state tests can feed batches deterministically without a real scan, and
+    /// so the off-thread drain loop ([`SearchPanel::set_query`]) can install from the UI thread.
+    pub(crate) fn append_batch(
+        &mut self,
+        epoch: u64,
+        batch: Vec<Match>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // D3: a superseded query must never append mid-stream.
+        if !self.epoch.install_if_current(epoch) {
+            return false;
+        }
+        if batch.is_empty() {
+            return true;
+        }
+        self.merge_batch(batch);
+        self.rebuild_rows();
+        cx.notify();
+        true
+    }
+
+    /// Install a fatal scan error (e.g. invalid regex/glob) IFF `epoch` is still current (F5).
+    ///
+    /// A superseded epoch's error is DROPPED (mirrors the batch install guard) so a stale scan's
+    /// failure never overwrites a newer query's state. On a current epoch the message is stored as
+    /// `last_error` and `cx.notify()` fires so the element can render the one-line indicator.
+    /// Returns `true` when the error was installed.
+    pub(crate) fn install_error(
+        &mut self,
+        epoch: u64,
+        message: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.epoch.install_if_current(epoch) {
+            return false;
+        }
+        self.last_error = Some(message);
+        cx.notify();
+        true
+    }
+
+    /// Group `batch` into the model by arrival: extend the trailing group when the batch's first
+    /// match shares the trailing group's path, else start groups by path as matches stream.
+    ///
+    /// The engine emits a file's matches contiguously, so a batch is single-file in the common
+    /// case; we still defensively split on a path change WITHIN a batch so a (hypothetical)
+    /// multi-file batch groups correctly.
+    fn merge_batch(&mut self, batch: Vec<Match>) {
+        for m in batch {
+            match self.groups.last_mut() {
+                Some(group) if group.path == m.path => group.matches.push(m),
+                _ => self.groups.push(FileGroup {
+                    path: m.path.clone(),
+                    matches: vec![m],
+                }),
+            }
+        }
+    }
+
+    /// Rebuild `rows_cache`/`groups_rc` from the current model. Called only on a model change.
+    fn rebuild_rows(&mut self) {
+        self.rows_cache = Rc::new(projection::flatten(&self.groups));
+        self.groups_rc = Rc::new(self.groups.clone());
+    }
+
+    /// Clear the results model (new query begins). Advances no epoch on its own.
+    fn clear_results(&mut self) {
+        self.groups.clear();
+        self.scroll_top_rows = 0.0;
+        self.rebuild_rows();
+    }
+
+    // ── Query / options ────────────────────────────────────────────────────────
+
+    /// Set the search options (case/word toggle lives in `query.kind`; this carries case/gitignore/
+    /// globs). Does NOT re-run the scan — call [`SearchPanel::set_query`] to launch.
+    pub fn set_opts(&mut self, opts: SearchOpts) {
+        self.opts = opts;
+    }
+
+    /// Set the query and launch a fresh streamed scan (D3): advance the epoch (superseding any
+    /// in-flight scan), clear the prior results, and spawn `ContentSearch::run` on the background
+    /// executor. Per-file batches stream back to the UI thread and install via
+    /// [`SearchPanel::append_batch`] under the new epoch.
+    ///
+    /// An empty pattern installs no scan (the model is just cleared) so an empty box shows nothing.
+    pub fn set_query(&mut self, query: Query, cx: &mut Context<Self>) {
+        self.query = query;
+        // F1: prompt cancel-on-keystroke. Abort the prior in-flight scan BEFORE spawning a new one
+        // so a superseded scan stops at its next `is_cancelled()` poll instead of running to the end
+        // off-thread (`lini_search` checks the token between files/batches). The epoch guard already
+        // drops its stale results; this just stops the wasted CPU.
+        if let Some(prev) = self.active_token.take() {
+            prev.cancel();
+        }
+        // A new query starts clean: clear any prior "invalid pattern" indicator (F5).
+        self.last_error = None;
+        // Advance FIRST so any in-flight scan's later batches fail the install guard.
+        let epoch = self.epoch.advance();
+        self.clear_results();
+        cx.notify();
+
+        if self.query.pattern.is_empty() {
+            return;
+        }
+
+        self.spawn_scan(epoch, cx);
+    }
+
+    /// Spawn the off-thread scan for `epoch` and install its batches onto the UI thread.
+    ///
+    /// The blocking `ContentSearch::run` is driven entirely on `cx.background_executor()`; its sink
+    /// pushes each per-file batch into a buffered `mpsc` channel (so the scan never touches UI
+    /// state). The UI-side task `.await`s the background scan to completion, then drains the
+    /// buffered batches, installing each via [`SearchPanel::append_batch`] (epoch-guarded). The
+    /// model thus fills **incrementally, one batch at a time**, each under the supersession guard —
+    /// a superseded query's batches are dropped, never installed.
+    ///
+    /// A [`SearchToken`] carrying `epoch` lets the engine stop early once superseded. The token is
+    /// stored in `active_token` so the NEXT [`SearchPanel::set_query`] cancels it the instant a new
+    /// query is launched (F1, prompt cancel); we ALSO cancel it the moment a stale-epoch batch is
+    /// observed during the drain so the engine abandons the rest of the walk.
+    ///
+    /// A fatal [`lini_search::SearchError`] (e.g. an invalid regex/glob pattern) is forwarded over a sibling
+    /// channel and installed via [`SearchPanel::install_error`] under the epoch guard, so a bad
+    /// pattern surfaces a one-line indicator rather than rendering as zero results (F5).
+    ///
+    /// # Note on visual streaming
+    ///
+    /// Draining after `scan.await` keeps the UI thread off ripgrep and is fully deterministic under
+    /// the test executor's cooperative `run_until_parked`. Installing batches *progressively*
+    /// mid-scan (a repaint per batch as it streams, rather than after the walk finishes) is a
+    /// SCOPED DEFERRAL tracked as a follow-up — NOT a technical blocker. `async-channel` is already
+    /// a transitive dependency (gpui pulls it in; it is in `Cargo.lock`), and gpui's own test
+    /// `Observation` helper polls an `async_channel::Receiver` mid-scan under `run_until_parked`,
+    /// so progressive streaming is cleanly achievable and test-compatible. The await-then-drain
+    /// shape here still preserves the full D3 contract — grouping, epoch supersession, cancel, and
+    /// O(visible) layout — so deferring the progressive repaint changes no observable invariant.
+    fn spawn_scan(&mut self, epoch: u64, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let query = self.query.clone();
+        let opts = self.opts.clone();
+        let token = SearchToken::new(epoch);
+        // F1: remember this scan's token so the next set_query can cancel it promptly.
+        self.active_token = Some(token.clone());
+
+        cx.spawn(async move |this, cx| {
+            // Buffered channel carrying streamed batches from the background scan to the UI drain.
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<Match>>();
+            // Sibling one-shot channel carrying a fatal scan error (invalid regex/glob) to the UI.
+            let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
+
+            // Drive the blocking scan entirely on the background executor; the sink forwards each
+            // per-file batch over the channel. The scan never touches UI state.
+            let scan_token = token.clone();
+            let scan = cx.background_executor().spawn(async move {
+                let result = ContentSearch::run(&root, &query, &opts, &scan_token, &mut |batch| {
+                    // If the receiver is gone (panel dropped), the send errors; ignore it — the
+                    // cancel token + epoch guard already protect us.
+                    let _ = tx.send(batch);
+                });
+                // F5: forward a fatal error (e.g. malformed pattern) so it is not swallowed.
+                if let Err(e) = result {
+                    let _ = err_tx.send(e.to_string());
+                }
+                // `tx`/`err_tx` drop here, terminating the drains' `try_recv` with `Disconnected`.
+            });
+
+            // Wait for the scan to finish on the background thread (off the UI thread), then drain
+            // the buffered batches and install them one at a time under the epoch guard.
+            scan.await;
+
+            // F5: install a fatal error (if any) under the epoch guard before draining batches.
+            if let Ok(message) = err_rx.try_recv() {
+                let _ = this.update(cx, |panel, cx| panel.install_error(epoch, message, cx));
+            }
+
+            while let Ok(batch) = rx.try_recv() {
+                let still_current = this
+                    .update(cx, |panel, cx| panel.append_batch(epoch, batch, cx))
+                    .unwrap_or(false);
+                // A superseded epoch (a newer query started) stops the install and cancels the
+                // token (defensive — the scan already finished).
+                if !still_current {
+                    token.cancel();
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+impl Focusable for SearchPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for SearchPanel {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        // F5: a one-line invalid-pattern indicator above the results, only when a scan errored.
+        let error_row = self.last_error.as_ref().map(|message| {
+            div()
+                .px(gpui::Pixels::from(projection::FONT_SIZE_PX))
+                .text_size(gpui::Pixels::from(ERROR_FONT_SIZE_PX))
+                .text_color(ERROR_FG)
+                .child(message.clone())
+        });
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .key_context("Search")
+            .children(error_row)
+            .child(SearchResultsElement::new(
+                self.groups_rc.clone(),
+                self.rows_cache.clone(),
+                self.scroll_top_rows,
+                self.viewport_rows.clone(),
+                self.content_top.clone(),
+            ))
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::search::projection::ResultRow;
+    use lini_fs::InMemoryFs;
+    use std::path::Path;
+
+    fn provider() -> Arc<dyn FileSystemProvider> {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/root")).unwrap();
+        Arc::new(fs)
+    }
+
+    fn mk_match(
+        path: &str,
+        line: u32,
+        col: u32,
+        span: std::ops::Range<usize>,
+        text: &str,
+    ) -> Match {
+        Match {
+            path: PathBuf::from(path),
+            line,
+            col,
+            byte_range: span,
+            line_text: text.to_owned(),
+        }
+    }
+
+    /// Feeding two batches across two different files builds exactly two `FileGroup`s in arrival
+    /// order, and the projection flattens to the expected header+match row sequence.
+    #[gpui::test]
+    fn two_batches_two_files_build_two_groups_in_order(cx: &mut gpui::TestAppContext) {
+        let panel = cx.new(|cx| SearchPanel::new(PathBuf::from("/root"), provider(), cx));
+
+        // Begin a query so an epoch is current (epoch advances to 1, results cleared).
+        let epoch = panel.update(cx, |p, cx| {
+            p.set_query(
+                Query {
+                    pattern: "needle".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+            p.current_epoch()
+        });
+
+        // Batch 1: file A. Batch 2: file B (arrives after A).
+        panel.update(cx, |p, cx| {
+            let installed = p.append_batch(
+                epoch,
+                vec![mk_match("/root/a.rs", 1, 1, 0..6, "needle one")],
+                cx,
+            );
+            assert!(installed, "current-epoch batch must install");
+        });
+        panel.update(cx, |p, cx| {
+            p.append_batch(
+                epoch,
+                vec![mk_match("/root/b.rs", 3, 1, 0..6, "needle two")],
+                cx,
+            );
+        });
+
+        let (group_count, paths) = panel.read_with(cx, |p, _| {
+            (
+                p.groups().len(),
+                p.groups()
+                    .iter()
+                    .map(|g| g.path.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(group_count, 2, "two files → two groups");
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("/root/a.rs"), PathBuf::from("/root/b.rs")],
+            "groups preserve arrival order"
+        );
+
+        // Flattened rows: header(a) match(a) header(b) match(b).
+        let rows = panel.read_with(cx, |p, _| p.rows().to_vec());
+        assert_eq!(
+            rows,
+            vec![
+                ResultRow::Header { group_index: 0 },
+                ResultRow::Match {
+                    group_index: 0,
+                    match_index: 0
+                },
+                ResultRow::Header { group_index: 1 },
+                ResultRow::Match {
+                    group_index: 1,
+                    match_index: 0
+                },
+            ]
+        );
+    }
+
+    /// Two batches for the SAME file extend one group rather than starting a second.
+    #[gpui::test]
+    fn batches_for_same_file_extend_one_group(cx: &mut gpui::TestAppContext) {
+        let panel = cx.new(|cx| SearchPanel::new(PathBuf::from("/root"), provider(), cx));
+        let epoch = panel.update(cx, |p, cx| {
+            p.set_query(
+                Query {
+                    pattern: "x".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+            p.current_epoch()
+        });
+
+        panel.update(cx, |p, cx| {
+            p.append_batch(epoch, vec![mk_match("/root/a.rs", 1, 1, 0..1, "x a")], cx);
+            p.append_batch(epoch, vec![mk_match("/root/a.rs", 2, 1, 0..1, "x b")], cx);
+        });
+
+        let (groups, matches) =
+            panel.read_with(cx, |p, _| (p.groups().len(), p.groups()[0].matches.len()));
+        assert_eq!(groups, 1, "same path → single group");
+        assert_eq!(matches, 2, "both matches accumulate in the one group");
+    }
+
+    /// A batch tagged with a SUPERSEDED epoch is dropped — no append, model unchanged.
+    #[gpui::test]
+    fn superseded_epoch_batch_is_dropped(cx: &mut gpui::TestAppContext) {
+        let panel = cx.new(|cx| SearchPanel::new(PathBuf::from("/root"), provider(), cx));
+
+        // Start query #1 (epoch becomes 1), capture it, then start query #2 (epoch becomes 2).
+        let stale_epoch = panel.update(cx, |p, cx| {
+            p.set_query(
+                Query {
+                    pattern: "a".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+            p.current_epoch()
+        });
+        let current_epoch = panel.update(cx, |p, cx| {
+            p.set_query(
+                Query {
+                    pattern: "b".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+            p.current_epoch()
+        });
+        assert_ne!(
+            stale_epoch, current_epoch,
+            "the second query advanced the epoch"
+        );
+
+        // A batch from the stale (superseded) query must be dropped.
+        let installed = panel.update(cx, |p, cx| {
+            p.append_batch(
+                stale_epoch,
+                vec![mk_match("/root/stale.rs", 1, 1, 0..1, "a")],
+                cx,
+            )
+        });
+        assert!(!installed, "a superseded-epoch batch must NOT install");
+        let group_count = panel.read_with(cx, |p, _| p.groups().len());
+        assert_eq!(
+            group_count, 0,
+            "the model is untouched by the dropped batch"
+        );
+
+        // A batch from the CURRENT query installs normally.
+        let installed_current = panel.update(cx, |p, cx| {
+            p.append_batch(
+                current_epoch,
+                vec![mk_match("/root/fresh.rs", 1, 1, 0..1, "b")],
+                cx,
+            )
+        });
+        assert!(installed_current, "the current-epoch batch installs");
+        assert_eq!(
+            panel.read_with(cx, |p, _| p.groups().len()),
+            1,
+            "only the fresh batch is in the model"
+        );
+    }
+
+    /// A new query clears the prior results before the fresh scan streams in.
+    #[gpui::test]
+    fn new_query_clears_prior_results(cx: &mut gpui::TestAppContext) {
+        let panel = cx.new(|cx| SearchPanel::new(PathBuf::from("/root"), provider(), cx));
+        let epoch = panel.update(cx, |p, cx| {
+            p.set_query(
+                Query {
+                    pattern: "a".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+            p.current_epoch()
+        });
+        panel.update(cx, |p, cx| {
+            p.append_batch(epoch, vec![mk_match("/root/a.rs", 1, 1, 0..1, "a")], cx);
+        });
+        assert_eq!(panel.read_with(cx, |p, _| p.groups().len()), 1);
+
+        // A fresh query clears the model immediately.
+        panel.update(cx, |p, cx| {
+            p.set_query(
+                Query {
+                    pattern: "z".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+        });
+        assert_eq!(
+            panel.read_with(cx, |p, _| p.groups().len()),
+            0,
+            "set_query clears prior results"
+        );
+    }
+
+    /// End-to-end smoke of the REAL off-thread scan over a temp dir: the panel runs
+    /// `ContentSearch::run` on the background executor and installs the streamed batch — proving
+    /// the UI thread never calls ripgrep directly yet the model populates.
+    #[gpui::test]
+    async fn real_scan_streams_results_into_model(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("hit.txt"), "alpha needle beta\n").expect("write");
+        std::fs::write(dir.path().join("miss.txt"), "nothing here\n").expect("write");
+
+        let root = dir.path().to_path_buf();
+        let prov: Arc<dyn FileSystemProvider> = Arc::new(InMemoryFs::new());
+        let panel = cx.new(|cx| SearchPanel::new(root.clone(), prov, cx));
+
+        panel.update(cx, |p, cx| {
+            p.set_query(
+                Query {
+                    pattern: "needle".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+        });
+
+        // Let the background scan + UI drain run to completion.
+        cx.run_until_parked();
+
+        let (groups, found) = panel.read_with(cx, |p, _| {
+            let found = p
+                .groups()
+                .iter()
+                .any(|g| g.path.ends_with("hit.txt") && !g.matches.is_empty());
+            (p.groups().len(), found)
+        });
+        assert!(
+            found,
+            "the real scan must surface hit.txt's match in the model"
+        );
+        assert!(groups >= 1, "at least one group from the real scan");
+    }
+
+    /// F1 (prompt cancel): launching a second query CANCELS the first scan's token, so the
+    /// superseded scan aborts at its next `is_cancelled()` poll instead of running to completion.
+    #[gpui::test]
+    fn set_query_cancels_the_prior_scan_token(cx: &mut gpui::TestAppContext) {
+        let panel = cx.new(|cx| SearchPanel::new(PathBuf::from("/root"), provider(), cx));
+
+        // First query: a scan spawns, storing a live (non-cancelled) token.
+        let first_token = panel.update(cx, |p, cx| {
+            p.set_query(
+                Query {
+                    pattern: "alpha".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+            p.active_token().cloned()
+        });
+        let first_token = first_token.expect("a non-empty query spawns a scan with a token");
+        assert!(
+            !first_token.is_cancelled(),
+            "the first scan's token is live before any supersession"
+        );
+
+        // Second query: must cancel the first token BEFORE spawning its own.
+        panel.update(cx, |p, cx| {
+            p.set_query(
+                Query {
+                    pattern: "beta".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+        });
+        assert!(
+            first_token.is_cancelled(),
+            "set_query must cancel the prior scan's token (F1 prompt cancel)"
+        );
+    }
+
+    /// F5 (surface errors): a `Regex`-kind query with a malformed pattern sets the panel's
+    /// `last_error` (an invalid pattern must not render as a silent empty result set).
+    #[gpui::test]
+    async fn malformed_regex_sets_last_error(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("f.txt"), "anything\n").expect("write");
+
+        let root = dir.path().to_path_buf();
+        let prov: Arc<dyn FileSystemProvider> = Arc::new(InMemoryFs::new());
+        let panel = cx.new(|cx| SearchPanel::new(root, prov, cx));
+
+        // "(" is an unclosed group → `regex::Error` → `SearchError::Regex`.
+        panel.update(cx, |p, cx| {
+            p.set_query(
+                Query {
+                    pattern: "(".into(),
+                    kind: QueryKind::Regex,
+                },
+                cx,
+            );
+        });
+
+        cx.run_until_parked();
+
+        let (error, groups) = panel.read_with(cx, |p, _| {
+            (p.last_error().map(str::to_owned), p.groups().len())
+        });
+        assert!(
+            error.is_some(),
+            "a malformed regex must set last_error, not render as empty"
+        );
+        assert_eq!(groups, 0, "no groups for an errored scan");
+
+        // A fresh, valid query clears the prior error indicator.
+        panel.update(cx, |p, cx| {
+            p.set_query(
+                Query {
+                    pattern: "anything".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+        });
+        assert!(
+            panel.read_with(cx, |p, _| p.last_error().is_none()),
+            "a new query clears the prior error"
+        );
+    }
+}

@@ -6,6 +6,7 @@ pub mod explorer;
 pub mod keymap;
 pub mod pane;
 pub mod panel;
+pub mod search;
 pub mod split;
 pub mod workbench;
 
@@ -25,8 +26,13 @@ pub use explorer::{
 };
 pub use keymap::default_keymap;
 pub use pane::{pane_keymap, Pane};
+pub use search::{
+    flatten as flatten_results, FileGroup, ResultRow, SearchPanel, SearchResultsElement,
+};
 pub use split::{splits_keymap, Axis, PaneId, SplitView};
 pub use workbench::Workbench;
 
 #[cfg(any(test, feature = "perf-probe"))]
 pub use explorer::{rows_realized, rows_realized_reset};
+#[cfg(any(test, feature = "perf-probe"))]
+pub use search::{results_realized, results_realized_reset};
