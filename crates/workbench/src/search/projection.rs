@@ -13,14 +13,9 @@
 use lini_search::Match;
 use std::path::PathBuf;
 
-/// Row height in logical pixels — the uniform height used for every results row (header or match).
-/// Kept as a named const per AGENTS.md "No magic values". Matches the explorer's row height so the
-/// two virtualizing lists share a visual rhythm.
-pub const ROW_HEIGHT_PX: f32 = 22.0;
-
-/// Font size used for results-row labels in logical pixels.
-/// Named const per AGENTS.md "No magic values".
-pub const FONT_SIZE_PX: f32 = 13.0;
+pub use crate::virtualization::{
+    floor_char_boundary, row_top, visible_rows, Viewport, VisibleRows, FONT_SIZE_PX, ROW_HEIGHT_PX,
+};
 
 // ── Results model ──────────────────────────────────────────────────────────────
 
@@ -77,69 +72,7 @@ pub fn flatten(groups: &[FileGroup]) -> Vec<ResultRow> {
     rows
 }
 
-// ── Viewport geometry (mirrors explorer::projection) ────────────────────────────
-
-/// The visible viewport in logical pixels + fractional rows.
-///
-/// Scroll offset uses fractional rows (not pixels) so viewport math is symmetric with the
-/// explorer's fractional-rows scroll and keeps clamping arithmetic simple in the view.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Viewport {
-    /// Scroll offset from the top, in fractional rows (whole = top row, fraction = sub-row scroll).
-    pub scroll_top_rows: f32,
-    /// Viewport height in logical pixels.
-    pub height: f32,
-    /// Row height in logical pixels (always [`ROW_HEIGHT_PX`] for uniform results rows).
-    pub row_height: f32,
-    /// Viewport width in logical pixels.
-    pub width: f32,
-}
-
-/// A half-open row window `[start, end)` — the only rows ever realized (the virtualization basis).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VisibleRows {
-    /// First visible row (inclusive).
-    pub start: usize,
-    /// One past the last visible row (exclusive).
-    pub end: usize,
-}
-
-/// The visible row window, clamped to the row list. `start = floor(scroll_top_rows)`;
-/// `end = ceil(scroll_top_rows + height/row_height)`. `floor`/`ceil` keep partially-visible edge
-/// rows. Both ends clamp to `[0, row_count]`. O(1) — the basis of virtualization: only these rows
-/// are realized in `SearchResultsElement::prepaint`.
-pub fn visible_rows(vp: &Viewport, row_count: usize) -> VisibleRows {
-    if row_count == 0 || vp.row_height <= 0.0 {
-        return VisibleRows { start: 0, end: 0 };
-    }
-    let rows_in_view = vp.height / vp.row_height;
-    let start = vp.scroll_top_rows.floor().max(0.0) as usize;
-    let end_f = (vp.scroll_top_rows + rows_in_view).ceil().max(0.0);
-    let start = start.min(row_count);
-    let end = (end_f as usize).min(row_count).max(start);
-    VisibleRows { start, end }
-}
-
-/// Top-left y of a row in element space (logical px): `row_height * (row - scroll_top_rows)`.
-/// May be negative for a partially-scrolled-off top row (intentional — the element clips).
-pub fn row_top(vp: &Viewport, row: usize) -> f32 {
-    vp.row_height * (row as f32 - vp.scroll_top_rows)
-}
-
 // ── Inline highlight span ───────────────────────────────────────────────────────
-
-/// Round `i` DOWN to the nearest UTF-8 char boundary of `s` (the stable equivalent of the unstable
-/// `str::floor_char_boundary`). Mirrors `editor::element::floor_char_boundary` — used so a highlight
-/// span can never land mid-codepoint and split a `TextRun` (which panics the shaper, B1/F3).
-fn floor_char_boundary(s: &str, mut i: usize) -> usize {
-    if i >= s.len() {
-        return s.len();
-    }
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
 
 /// The in-line byte span of a match within its `line_text` snippet, clamped to the snippet AND
 /// snapped to UTF-8 char boundaries.

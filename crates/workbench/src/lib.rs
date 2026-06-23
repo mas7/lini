@@ -10,6 +10,7 @@ pub mod pane;
 pub mod panel;
 pub mod search;
 pub mod split;
+pub(crate) mod virtualization;
 pub mod workbench;
 
 /// Phase-4 definition-of-done gate: the full open→split→edit→save flow through the
