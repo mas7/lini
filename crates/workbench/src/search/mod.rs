@@ -33,3 +33,5 @@ pub use projection::{
 
 #[cfg(any(test, feature = "perf-probe"))]
 pub use element::{results_realized, results_realized_reset};
+#[cfg(any(test, feature = "perf-probe"))]
+pub use panel::{group_materialized, group_materialized_reset};

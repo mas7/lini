@@ -57,4 +57,6 @@ pub use overlay::{
     picker_materialized, picker_materialized_reset,
 };
 #[cfg(any(test, feature = "perf-probe"))]
-pub use search::{results_realized, results_realized_reset};
+pub use search::{
+    group_materialized, group_materialized_reset, results_realized, results_realized_reset,
+};
