@@ -21,9 +21,11 @@ The layered configuration loader **and** the theme model (L1). It owns three thi
    `Config::theme()` resolves it to a `&Theme`, falling back to the bundled dark theme (and emitting
    a `ConfigWarning::MissingTheme` at load time) if the name is missing.
 
-It does NOT interpret settings values, parse keymaps, or run the hot-reload watcher (those are
-downstream / later Phase-5 tasks). It is pure and headless: the only I/O is the thin
-`load_from_dirs` bootstrap read of its own config files.
+It does NOT interpret settings values or parse keymaps (those are downstream / later Phase-5 tasks).
+It DOES own a narrowly-scoped hot-reload watcher (`ConfigWatcher`, D8) over the config **locations**
+— the only other I/O beyond the thin `load_from_dirs` bootstrap read. The watcher's debounce/coalesce
+logic is a **pure** function; the `notify` thread is a thin effectful shim. The watcher only *signals*
+a change; the reload + re-validate + install happens caller-side, off-thread.
 
 ## Public API contract
 
@@ -45,7 +47,30 @@ downstream / later Phase-5 tasks). It is pure and headless: the only I/O is the 
 - `KeymapSelector` — `Default` (built-in keymap) | `Path(PathBuf)` (external file) | `Inline(toml::Table)`.
 - `GeneralSettings` — an optional strongly-typed serde view of `[settings]` with an `extra` flatten map
   capturing forward-compatible keys (downstream convenience; the canonical accessor is `settings()`).
-- `ConfigError` (thiserror) — the `load_from_dirs` I/O surface (`Io { path, source }`).
+- `ConfigError` (thiserror) — the I/O surface: `Io { path, source }` (a `load_from_dirs` read failed)
+  and `Watch { path, message }` (a `ConfigWatcher` setup failed — never a panic).
+
+### Hot-reload watcher (D8)
+
+- `coalesce<T: Timestamp, E, I: IntoIterator<Item = (T, E)>>(events, window: Duration) -> Vec<ChangeSignal>`
+  — the **pure**, clock-injected debounce core: consecutive events within `window` (`<= window`) are
+  one burst → one signal; a gap `> window` starts a new burst. Never reads the clock; an empty stream
+  yields none, a single event yields one. The associated payload `E` is ignored (a reload re-reads
+  every layer anyway).
+- `Timestamp` — the clock abstraction (`since(earlier) -> Duration`, saturating). `Instant` impls it
+  for production; `VirtualMillis(u64)` impls it for headless tests (inject a virtual clock — no real
+  sleeps).
+- `ChangeSignal` — the opaque "config changed" notification (no path/kind: a reload is all-layer).
+- `ChangeStream` — the cancel-on-drop receiver (`recv`/`try_recv`/`recv_timeout`), shaped exactly like
+  `lini-fs`'s `WatchStream` so the workbench pumps it identically (Task 19, like `start_file_watcher`).
+- `ConfigWatcher::watch(paths: &[PathBuf]) -> Result<(ConfigWatcher, ChangeStream), ConfigError>` —
+  the effectful wiring: a `notify` watcher over `paths` on its **own OS thread**, debouncing via the
+  same `DEBOUNCE_WINDOW` quiet-period the pure core models, forwarding one `ChangeSignal` per burst.
+  Cancel-on-drop: dropping the `ConfigWatcher` tears down the `notify` watcher and ends the thread.
+- `watch_existing(paths) -> Result<Option<(ConfigWatcher, ChangeStream)>, ConfigError>` — convenience
+  for boot: skips not-yet-existing locations (e.g. a workspace with no `.lini/` yet); `Ok(None)` when
+  none exist (not an error).
+- `DEBOUNCE_WINDOW: Duration` — the named quiet-period window (75 ms, editor-standard 50–100 ms band).
 - `ConfigWarning` (thiserror, `Clone + Eq`) — non-fatal findings: `LayerParse` (a layer's TOML failed
   to parse → skipped), `UnknownKey` (an unrecognized top-level key → ignored), `TypeMismatch` (a known
   key of the wrong type → degraded to default), `MissingTheme` (the active-theme name is not in the
@@ -81,7 +106,9 @@ downstream / later Phase-5 tasks). It is pure and headless: the only I/O is the 
 
 - `lini-core` (L0 — `StyleId`)
 - `toml` (TOML parsing), `serde` (with `derive`, for the typed schema), `thiserror` (errors)
-- dev: `proptest`, `tempfile` (the `load_from_dirs` fixtures)
+- `notify` (the `ConfigWatcher` hot-reload watcher, D8 — the same pinned unit `lini-fs` uses; `notify`
+  is NOT the `lini-fs` crate, so this is no layering violation — `config` stays L1 → core)
+- dev: `proptest`, `tempfile` (the `load_from_dirs` fixtures + the watcher integration test)
 
 ## Invariants
 
@@ -98,6 +125,11 @@ downstream / later Phase-5 tasks). It is pure and headless: the only I/O is the 
   L1 → core and CANNOT depend on `lini-fs`.
 - Theme model: index 0 of every `Theme` is `StyleId::DEFAULT`'s style; `resolve` is total
   (longest-dotted-prefix with a dot-boundary check); bundled themes are embedded `&str` constants.
+- **Watcher (D8):** the debounce/coalesce core is **pure** (clock injected via `Timestamp`; never
+  reads the clock) and the `notify` thread is a thin effectful shim — one signal per quiescent burst,
+  cancel-on-drop, typed `ConfigError::Watch` on setup failure (never a panic). The config + `fs`
+  watchers cover **disjoint roots**; the workspace `.lini/` overlap is the **explorer's** concern to
+  filter out of its tree, NOT this crate's — `ConfigWatcher` just watches the roots it is handed.
 - `ThemeSet` is always non-empty: `bundled()` inserts both `"dark"` and `"light"` unconditionally.
   The `[themes]` top-level TOML key is a recognized key (no `UnknownKey` warning) and is processed
   after `from_merged` by `load_user_themes`.
@@ -138,4 +170,9 @@ prefix proptest, bundled dark + light parse/resolve (every canonical scope resol
 `StyleId`↔style round-trip. Multi-theme: `ThemeSet::bundled` contains both themes; `Config::theme()`
 returns the selected theme; a `Config` with an unknown active-theme emits exactly one `MissingTheme`
 warning and falls back to dark; user-theme override round-trip; malformed user theme warns + skips.
-Coverage ≥90%, headless.
+Watcher (D8): the pure `coalesce` core modeled over an injected event stream + virtual clock — a
+burst of N events within the window collapses to ONE signal, gaps `> window` produce distinct signals,
+empty → none, single → one, exact-window boundary stays one burst; a signal-count proptest against a
+gap-counting oracle. One temp-dir integration test (gated, real short sleep) that a real write yields
+a debounced signal and that dropping the watcher stops the thread; a `notify` setup failure surfaces
+`ConfigError::Watch`, never a panic. Coverage ≥90%, the pure part headless.

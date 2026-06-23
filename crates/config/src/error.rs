@@ -16,6 +16,16 @@ pub enum ConfigError {
         /// The underlying I/O error.
         source: std::io::Error,
     },
+    /// The hot-reload [`crate::ConfigWatcher`] could not be set up over a config location (e.g. the
+    /// path does not exist, or `notify` failed to initialize). Surfacing this as a typed error —
+    /// never a panic — lets the caller fall back to a no-watch boot.
+    #[error("failed to watch config location {path:?}: {message}")]
+    Watch {
+        /// The config location that could not be watched.
+        path: std::path::PathBuf,
+        /// The `notify` setup error message.
+        message: String,
+    },
 }
 
 /// A non-fatal validation finding from loading config. The load always still returns a usable

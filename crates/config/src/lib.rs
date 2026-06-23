@@ -22,3 +22,9 @@ pub use schema::{Config, GeneralSettings, KeymapSelector, DEFAULT_ACTIVE_THEME};
 
 mod config;
 pub use config::CONFIG_FILE_NAME;
+
+mod watcher;
+pub use watcher::{
+    coalesce, watch_existing, ChangeSignal, ChangeStream, ConfigWatcher, Timestamp, VirtualMillis,
+    DEBOUNCE_WINDOW,
+};

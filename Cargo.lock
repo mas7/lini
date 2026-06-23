@@ -3124,6 +3124,7 @@ name = "lini-config"
 version = "0.0.0"
 dependencies = [
  "lini-core",
+ "notify",
  "proptest 1.11.0",
  "serde",
  "tempfile",
