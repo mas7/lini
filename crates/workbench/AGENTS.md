@@ -97,23 +97,27 @@ The layering law (Constitution + `xtask CRATE_DEPS`) permits `workbench` (L5) to
 `core`, `fs`, `config`, `syntax`, `search`, `commands`, `editor`, `extension`, and all external
 deps the framework requires. Phase 4 uses the subset listed below.
 
-Currently wired (Phase 4):
+Currently wired (Phase 4 + Phase 5 additions):
 
 - `lini-core` (L0 — `Point`, latency value types, named `const`s)
 - `lini-fs` (L1 — `FileSystemProvider`, `Workspace`, `LocalFs`, `InMemoryFs`, `FsError`,
   `DirEntry`, `WatchStream`)
 - `lini-editor` (L4 — `Document`, `EditorView`, `ScrollState`)
 - `lini-syntax` (L2 — `language_for_path`, `LanguageId`; used at open-file to pick the language
-  for the new `EditorView` — D13)
-- `lini-config` (L1 — `Theme`, `default_dark_theme`; the workbench renders themed chrome)
+  for the new `EditorView` — D13; Phase 5 also uses `symbols` for Quick-Open)
+- `lini-config` (L1 — `Theme`, `default_dark_theme`; evolved in Phase 5 to the full layered
+  loader with themes-as-data and `ConfigWatcher` hot-reload — D7/D8)
+- `lini-search` (L2 — Phase 5; the headless ripgrep content engine + `FuzzyMatcher` powering the
+  search panel and the fuzzy overlay — D2/D3; pre-reserved in xtask, no Constitution edit — D1)
+- `lini-commands` (L2 — Phase 5; the data-driven `Keymap` + `CommandRegistry` + `WhenClause`
+  evaluator + `ContextKeys` that replaces the hardcoded `default_keymap()` — D5/D6; pre-reserved
+  in xtask, no Constitution edit — D1)
 - `lini-text` (L1 — `Transaction`, `Origin`; dev-dependency only, used in buffer-store tests)
 - `gpui` (the GPU framework; pinned at workspace rev)
 - `gpui_platform` (platform abstractions; pinned at workspace rev)
 
 Permitted-but-not-yet-added (arrives in later phases):
 
-- `lini-commands` (L2 — Phase 5; replaces the hardcoded `default_keymap`)
-- `lini-search` (L2 — Phase 5; search panel)
 - `lini-extension` (L3 — Phase 6; replaces the `Panel` seam with the real contribution registry)
 
 ## Invariants
@@ -197,9 +201,9 @@ entity's view in every other pane to re-render. No explicit invalidation threadi
   They stay headlessly testable with no GPUI import.
 - Do NOT call `language_for_path` per-view. Call it once at open and store on the buffer-store
   entry. Two views of one file must use the same `LanguageId`.
-- Do NOT import `lini-extension`, `lini-commands`, or `lini-search` until their phases arrive
-  (Phase 6, 5, and 5 respectively). Use the Phase-4 seam (`Panel` trait, `default_keymap`) until
-  then.
+- Do NOT import `lini-extension` until Phase 6. Use the `Panel` trait seam until then.
+- `lini-commands` and `lini-search` are now wired (Phase 5). Use them via the public surfaces
+  documented in their own charters; do not bypass their APIs by calling internal helpers.
 - Do NOT abstract GPUI behind a god-wrapper (spec D5). Accept `Window`/`App`/`Entity` directly
   in the view and element layers.
 - Do NOT shape/realize rows outside the visible window in `ExplorerElement` — O(visible) is a
@@ -214,28 +218,38 @@ entity's view in every other pane to re-render. No explicit invalidation threadi
   `Entity<YourView>` field in `Workbench`. There is no `BuiltinPanelRegistry` in Phase 4.
   Step 2 of the playbook ("register as a contribution") applies only from Phase 6 onward when
   the `lini-extension` contribution registry is available.
-- **Adding a workbench keybinding:** `docs/workflows/add-a-keybinding.md`. Phase 4 adds bindings
-  to `default_keymap()` in `workbench`. Phase 5 migrates this to the `lini-commands` crate.
-- **Adding a command:** `docs/workflows/add-a-command.md`. Phase 4 wires commands directly.
+- **Adding a workbench keybinding:** `docs/workflows/add-a-keybinding.md`. Phase 5+: add a
+  `[[binding]]` entry to the bundled default-keymap TOML in `lini-commands` and register the
+  corresponding `CommandId` in the command registry (see `commands_setup`). The old
+  `default_keymap()` in `workbench/src/keymap.rs` is retired by Task 17.
+- **Adding a command:** `docs/workflows/add-a-command.md`. Phase 5+: register a `Command{id,
+  title, when}` in `lini_commands::CommandRegistry` and add a dispatch entry in
+  `workbench/src/commands_setup.rs`.
 - **New language:** `docs/workflows/add-a-language.md` (owned by `lini-syntax`; no workbench
   change needed unless a new file-type icon is required).
 
-## D10 Deviation — contribution registry deferred
+## D10 Deviation — contribution registry deferred; hardcoded keymap retired in Phase 5
 
 `docs/workflows/add-a-workbench-panel.md` step 2 mandates panels register through the `extension`
 contribution registry (L3). That registry arrives in Phase 6.
 
-**Phase 4 deviation (as-built):** `lini-workbench` defines a MINIMAL `Panel` trait with a single
-method (`fn title(&self) -> &str`) in `crates/workbench/src/panel.rs`. Built-in panels implement
-this trait directly; the `Workbench` mounts them as typed `Entity<T>` fields (currently
-`Entity<ExplorerView>` for the explorer sidebar). There is **no** `BuiltinPanelRegistry` and **no**
-`register_panel` function in Phase 4 — the workbench wires panels at construction time. The
-workbench also provides a hardcoded `default_keymap()` (the Phase-2 precedent from `lini-editor`)
-until the L2 `lini-commands` crate arrives in Phase 5.
+**Phase 4 (historical):** `lini-workbench` defined a MINIMAL `Panel` trait with a single method
+(`fn title(&self) -> &str`) in `crates/workbench/src/panel.rs`. Built-in panels implement this
+trait directly; the `Workbench` mounts them as typed `Entity<T>` fields (currently
+`Entity<ExplorerView>` for the explorer sidebar). There was **no** `BuiltinPanelRegistry` and **no**
+`register_panel` — the workbench wired panels at construction time. The workbench also provided a
+hardcoded `default_keymap()` as the D10 Phase-4 deviation — a temporary Phase-2 pattern from
+`lini-editor` until `lini-commands` arrived.
 
-**Phase 5** replaces `default_keymap()` with data-driven bindings from `lini-commands`.
+**Phase 5 (current):** The hardcoded `default_keymap()` is **replaced** by data-driven bindings
+loaded from `lini-commands::Keymap` (TOML layered default → user, last-layer-wins — D5). Every
+existing binding is preserved; a migration snapshot test asserts set-equality. The `Panel` trait
+seam and typed-field panel mounting remain (the contribution registry is Phase 6). Phase 5 also
+adds `lini-search`-backed surfaces (search panel, fuzzy overlay for Quick-Open ⌘P and command
+palette ⌘K) and `ContextKeys` updated by views as focus/selection change (D6).
+
 **Phase 6** replaces the minimal `Panel` seam with the real `lini-extension` contribution registry,
-removing this deviation entirely.
+removing the panel-mounting deviation entirely.
 
 This deviation is intentional, documented, and bounded. No Constitution edit is needed.
 

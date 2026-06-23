@@ -8,14 +8,16 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-lini-core    = { path = "../core" }
-lini-fs      = { path = "../fs" }
-lini-editor  = { path = "../editor" }
-lini-syntax  = { path = "../syntax" }
-lini-config  = { path = "../config" }
-gpui         = { workspace = true }
+lini-core     = { path = "../core" }
+lini-fs       = { path = "../fs" }
+lini-editor   = { path = "../editor" }
+lini-syntax   = { path = "../syntax" }
+lini-config   = { path = "../config" }
+lini-search   = { path = "../search" }
+lini-commands = { path = "../commands" }
+gpui          = { workspace = true }
 gpui_platform = { workspace = true }
-thiserror    = { workspace = true }
+thiserror     = { workspace = true }
 
 [features]
 # The deterministic "rows realized" probe used by the O(visible) virtualization gate. Off in release.

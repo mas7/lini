@@ -1,5 +1,6 @@
 //! `lini-workbench` — see AGENTS.md for this crate's charter.
 
+pub mod async_query;
 pub mod buffer_store;
 pub mod explorer;
 pub mod keymap;
@@ -14,6 +15,7 @@ pub mod workbench;
 #[cfg(test)]
 mod integration;
 
+pub use async_query::{DebounceToken, QueryEpoch};
 pub use buffer_store::{BufferStore, WorkbenchError};
 pub use explorer::ExplorerElement;
 pub use explorer::{

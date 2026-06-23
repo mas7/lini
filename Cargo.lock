@@ -3236,10 +3236,12 @@ version = "0.0.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "lini-commands",
  "lini-config",
  "lini-core",
  "lini-editor",
  "lini-fs",
+ "lini-search",
  "lini-syntax",
  "lini-text",
  "proptest 1.11.0",
