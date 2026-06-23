@@ -18,6 +18,13 @@ pub mod workbench;
 #[cfg(test)]
 mod integration;
 
+/// Phase-5 definition-of-done gate (spec §7): the four customization/search flows — content
+/// search parity/ranking, command-palette `when`-filtering, keymap rebinding, and live
+/// theme/keymap reload — exercised end-to-end through the assembled [`Workbench`], asserting
+/// internal state. In-crate (not `tests/`) for the same reason as [`integration`].
+#[cfg(test)]
+mod integration_phase5;
+
 pub use async_query::{DebounceToken, QueryEpoch};
 pub use buffer_store::{BufferStore, WorkbenchError};
 pub use commands_setup::{build_dispatch_table, build_registry, DispatchTable, PaletteAction};

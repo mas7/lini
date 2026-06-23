@@ -3246,6 +3246,7 @@ dependencies = [
  "lini-syntax",
  "lini-text",
  "proptest 1.11.0",
+ "regex",
  "tempfile",
  "thiserror 2.0.18",
 ]

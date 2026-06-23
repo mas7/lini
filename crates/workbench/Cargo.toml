@@ -29,3 +29,7 @@ gpui      = { workspace = true, features = ["test-support"] }
 lini-text = { path = "../text" }
 proptest  = { workspace = true }
 tempfile  = "3"
+# Used ONLY by the Phase-5 DoD gate (`integration_phase5.rs`) as an INDEPENDENT
+# in-test oracle for find-in-files parity — a synchronous `std::fs` re-walk that
+# must reproduce the workbench's streamed `Match` set (D3/D9). Not a runtime dep.
+regex     = { workspace = true }
