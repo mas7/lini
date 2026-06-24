@@ -8,6 +8,7 @@ pub mod populate;
 pub mod registry;
 pub mod themes;
 
-pub use populate::theme_set_from_contributions;
+pub use commands::command_contributions;
+pub use populate::{command_registry_from_contributions, theme_set_from_contributions};
 pub use registry::{builtin_registry, BUILTIN_MANIFEST_ID};
 pub use themes::theme_contributions;

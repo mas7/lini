@@ -31,7 +31,8 @@ pub mod registry;
 
 pub use activation::{ActivationEvent, ActivationSet, ActivationTrigger};
 pub use builtins::{
-    builtin_registry, theme_contributions, theme_set_from_contributions, BUILTIN_MANIFEST_ID,
+    builtin_registry, command_registry_from_contributions, theme_contributions,
+    theme_set_from_contributions, BUILTIN_MANIFEST_ID,
 };
 pub use capability::{Capability, GrantSet};
 pub use error::{

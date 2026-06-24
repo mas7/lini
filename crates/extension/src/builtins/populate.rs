@@ -6,10 +6,11 @@
 //! parser (and one warning shape), and degrades on malformed input with a
 //! [`ContributionWarning`] — never a panic, never an aborted load.
 
+use lini_commands::{Command, CommandRegistry, WhenClause};
 use lini_config::{parse_theme, ThemeSet};
 
 use crate::error::ContributionWarning;
-use crate::manifest::{ThemeContribution, ThemeScopeStyle};
+use crate::manifest::{CommandContribution, ThemeContribution, ThemeScopeStyle};
 
 /// Serialize one contributed scope to the exact TOML line `parse_theme` consumes.
 ///
@@ -68,6 +69,36 @@ pub fn theme_set_from_contributions(
         }
     }
     (set, warnings)
+}
+
+/// Build a [`CommandRegistry`] from command contributions, in slice (registration) order, returning
+/// it with any non-fatal [`ContributionWarning`]s. A contribution with no `when` becomes
+/// [`Command::always`]; a contribution whose `when` parses becomes [`Command::when`]; a malformed
+/// `when` degrades to always-available and pushes a [`ContributionWarning::CommandWhenParse`]
+/// (the command is kept, never dropped). The registry carries METADATA ONLY — dispatch stays in the
+/// workbench (consistent with the `commands` charter).
+pub fn command_registry_from_contributions(
+    contributions: &[CommandContribution],
+) -> (CommandRegistry, Vec<ContributionWarning>) {
+    let mut reg = CommandRegistry::new();
+    let mut warnings = Vec::new();
+    for c in contributions {
+        let cmd = match c.when.as_deref() {
+            None => Command::always(c.id.clone(), c.title.clone()),
+            Some(expr) => match WhenClause::parse(expr) {
+                Ok(clause) => Command::when(c.id.clone(), c.title.clone(), clause),
+                Err(e) => {
+                    warnings.push(ContributionWarning::CommandWhenParse {
+                        id: c.id.clone(),
+                        message: e.to_string(),
+                    });
+                    Command::always(c.id.clone(), c.title.clone())
+                }
+            },
+        };
+        reg.register(cmd);
+    }
+    (reg, warnings)
 }
 
 #[cfg(test)]
@@ -191,5 +222,56 @@ mod tests {
         let (set, warnings) = theme_set_from_contributions(&[]);
         assert!(set.themes().is_empty(), "no contributions → no themes");
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn command_registry_from_builtins_matches_frozen_set() {
+        use crate::builtins::command_contributions;
+        use lini_commands::{context::keys, ContextKeys};
+
+        let (reg, warnings) = command_registry_from_contributions(&command_contributions());
+        assert!(
+            warnings.is_empty(),
+            "built-in `when` clauses must parse: {warnings:?}"
+        );
+
+        // Order + ids preserved.
+        let ids: Vec<&str> = reg.all().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids[0], "workbench.saveFile");
+        assert_eq!(ids.last(), Some(&"explorer.delete"));
+        assert_eq!(ids.len(), 12);
+
+        // `when` semantics preserved: editor.undo hidden with no focus, shown when editorFocused.
+        let undo: lini_commands::CommandId = "editor.undo".into();
+        let no_ctx = ContextKeys::new();
+        assert!(
+            !reg.list_for_palette(&no_ctx).iter().any(|c| c.id == undo),
+            "editor.undo must be hidden when editorFocused=false"
+        );
+        let mut ctx = ContextKeys::new();
+        ctx.set(keys::EDITOR_FOCUSED, true);
+        assert!(
+            reg.list_for_palette(&ctx).iter().any(|c| c.id == undo),
+            "editor.undo must be visible when editorFocused=true"
+        );
+    }
+
+    #[test]
+    fn malformed_when_degrades_to_always_available_and_warns() {
+        use crate::manifest::CommandContribution;
+        let bad = vec![CommandContribution {
+            id: "x.bad".to_string(),
+            title: "Bad".to_string(),
+            when: Some("&& ||".to_string()), // unparseable
+        }];
+        let (reg, warnings) = command_registry_from_contributions(&bad);
+        assert_eq!(warnings.len(), 1);
+        assert!(matches!(
+            &warnings[0],
+            crate::error::ContributionWarning::CommandWhenParse { id, .. } if id == "x.bad"
+        ));
+        // Still registered, just always-available (no `when`).
+        let id: lini_commands::CommandId = "x.bad".into();
+        assert!(reg.get(&id).map(|c| c.when.is_none()).unwrap_or(false));
     }
 }
