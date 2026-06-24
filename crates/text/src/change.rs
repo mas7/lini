@@ -456,6 +456,12 @@ fn advance_over_removes(a: &[Section], ai: &mut usize, a_pos: &mut usize, out: &
 
 /// Consume `n` mid-document bytes from `a`, mapping them to `out`: kept-from-old bytes become
 /// Keep (if `keeping`) or Remove (if not); a-inserted bytes become Insert (if `keeping`) or vanish.
+// `advance_over_removes` drains every `Section::Remove` before we enter the `match`, so the
+// `Remove` arm is provably dead — this is a documented invariant, not defensive coding.
+#[allow(
+    clippy::unreachable,
+    reason = "advance_over_removes guarantees no Remove arm is reached"
+)]
 fn consume_a(
     a: &[Section],
     ai: &mut usize,
