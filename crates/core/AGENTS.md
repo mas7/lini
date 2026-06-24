@@ -39,8 +39,9 @@ None. `core` is layer L0 and depends on no other crate (internal or external) in
 
 ## Patterns
 
-Small `Copy` structs/enums with derived traits (`Debug, Clone, Copy, PartialEq, Eq`, plus `Ord` where a
-total order is meaningful, e.g. `Point`).
+Small `Copy` structs/enums with derived traits (`Debug, Clone, Copy, PartialEq, Eq, Hash`, plus `Ord`
+where a total order is meaningful, e.g. `Point`). `Hash` is derived on all position newtypes and `Bias`
+to enable their use as `HashMap`/`HashSet` keys without manual impls (mirrors `StyleId`'s derive set).
 
 ## Anti-patterns
 
