@@ -3,9 +3,9 @@
 //! This crate provides three capabilities for Lini:
 //!
 //! 1. **Content search** via the ripgrep crate-set (`grep`, `grep-searcher`, `grep-regex`,
-//!    `ignore`).  [`ContentSearch::run`] walks a project root natively — gitignore-aware, internally
-//!    parallel (ripgrep's threadpool), with literal SIMD prefilter and mmap — and streams batched
-//!    [`Match`] results to the caller.
+//!    `ignore`).  [`ContentSearch::run`] walks a project root natively — gitignore-aware, with a
+//!    sequential single-threaded walk (`ignore::Walk`, not `WalkParallel`) and a literal SIMD
+//!    prefilter — and streams batched [`Match`] results to the caller.
 //!    The caller is responsible for spawning this blocking call off-thread (spec D2/D3).
 //!
 //! 2. **Fuzzy matching** via `nucleo`.  [`FuzzyMatcher`] ranks opaque [`Candidate`] strings
