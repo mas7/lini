@@ -164,7 +164,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::context::keys;
+    use crate::{context::keys, WhenParseError};
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -448,6 +448,53 @@ mod tests {
         assert_eq!(keymap.len(), 0);
         assert_eq!(errors.len(), 1);
         assert!(matches!(&errors[0], KeymapError::InvalidWhen { .. }));
+    }
+
+    #[test]
+    fn too_deep_when_degrades_not_crashes() {
+        // A hostile workspace `.lini/` keymap whose `when` nests past the parser's
+        // bound must DEGRADE (binding recorded-and-skipped) — never overflow the
+        // stack. The too-deep `when` flows through the same InvalidWhen path as any
+        // other malformed guard, and the rest of the keymap stays usable.
+        let bomb = "!".repeat(100_000);
+        let layer = format!(
+            r#"
+            [[binding]]
+            key = "cmd-s"
+            command = "workbench.saveFile"
+
+            [[binding]]
+            key = "cmd-k"
+            command = "workbench.bomb"
+            when = "{bomb}"
+        "#
+        );
+        let (keymap, errors) = Keymap::parse_layered(&[&layer]);
+
+        // The bad binding is skipped; the good one survives.
+        assert_eq!(keymap.len(), 1);
+        assert_eq!(errors.len(), 1);
+        assert!(
+            matches!(
+                &errors[0],
+                KeymapError::InvalidWhen {
+                    source: WhenParseError::TooDeep { .. },
+                    ..
+                }
+            ),
+            "expected InvalidWhen(TooDeep), got {:?}",
+            errors[0]
+        );
+
+        // Resolve still works for the surviving binding.
+        assert_eq!(
+            keymap
+                .resolve(&ks("cmd-s"), &ContextKeys::new())
+                .map(|c| c.as_str().to_string()),
+            Some("workbench.saveFile".to_string())
+        );
+        // The skipped binding never resolves.
+        assert!(keymap.resolve(&ks("cmd-k"), &ContextKeys::new()).is_none());
     }
 
     #[test]

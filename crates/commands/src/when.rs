@@ -34,6 +34,13 @@ use thiserror::Error;
 
 use crate::ContextKeys;
 
+/// Maximum nesting depth the `when`-clause recursive-descent parser will accept.
+///
+/// Each `!`, `(`, or binary operator pushes one recursion frame; a hostile keymap
+/// layer (reachable via a cloned repo's workspace `.lini/`) could otherwise drive
+/// the parser to a stack-overflow abort. 64 is far beyond any human-authored guard.
+const MAX_WHEN_DEPTH: usize = 64;
+
 /// A structured error returned when [`WhenClause::parse`] encounters a malformed expression.
 ///
 /// The evaluator itself never returns errors; only parsing is fallible.
@@ -60,6 +67,17 @@ pub enum WhenParseError {
     UnclosedParen {
         /// The byte offset of the matching `(`.
         position: usize,
+    },
+
+    /// The expression nested deeper than [`MAX_WHEN_DEPTH`]; rejected to bound
+    /// parser stack usage against hostile input (a too-deep `when` degrades like
+    /// any other invalid `when` rather than overflowing the native stack).
+    #[error("expression nests deeper than the limit of {limit} at position {position}")]
+    TooDeep {
+        /// The byte offset at which the depth limit was exceeded.
+        position: usize,
+        /// The configured maximum depth ([`MAX_WHEN_DEPTH`]).
+        limit: usize,
     },
 }
 
@@ -139,11 +157,17 @@ struct Parser<'a> {
     src: &'a str,
     /// Byte offset of the current position.
     pos: usize,
+    /// Current recursive-descent nesting depth (bounded by [`MAX_WHEN_DEPTH`]).
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self {
+            src,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -190,39 +214,69 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Enter one recursion level, returning [`WhenParseError::TooDeep`] past the bound.
+    ///
+    /// Every recursive grammar rule (`parse_or`/`parse_and`/`parse_unary`) calls this
+    /// on entry and [`Parser::leave`] before returning `Ok`. Because `(` recurses back
+    /// into `parse_or` and `!` self-recurses into `parse_unary`, BOTH paren-nesting and
+    /// `!`-chains are counted — neither can grow the native stack without bound.
+    fn enter(&mut self) -> Result<(), WhenParseError> {
+        self.depth += 1;
+        if self.depth > MAX_WHEN_DEPTH {
+            return Err(WhenParseError::TooDeep {
+                position: self.pos,
+                limit: MAX_WHEN_DEPTH,
+            });
+        }
+        Ok(())
+    }
+
+    /// Leave one recursion level (paired with [`Parser::enter`]).
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
     // ── Grammar rules (lowest → highest precedence) ───────────────────────────
 
     /// `or_expr := and_expr ( '||' and_expr )*`
     fn parse_or(&mut self) -> Result<WhenClause, WhenParseError> {
+        self.enter()?;
         let mut left = self.parse_and()?;
         while self.eat_str("||") {
             let right = self.parse_and()?;
             left = WhenClause::Or(Box::new(left), Box::new(right));
         }
+        self.leave();
         Ok(left)
     }
 
     /// `and_expr := unary_expr ( '&&' unary_expr )*`
     fn parse_and(&mut self) -> Result<WhenClause, WhenParseError> {
+        self.enter()?;
         let mut left = self.parse_unary()?;
         while self.eat_str("&&") {
             let right = self.parse_unary()?;
             left = WhenClause::And(Box::new(left), Box::new(right));
         }
+        self.leave();
         Ok(left)
     }
 
     /// `unary_expr := '!' unary_expr | primary`
     fn parse_unary(&mut self) -> Result<WhenClause, WhenParseError> {
+        self.enter()?;
         self.skip_ws();
         if self.pos < self.src.len() && self.src.as_bytes()[self.pos] == b'!' {
             self.pos += 1;
             // Make sure we don't accidentally consume `!=` (not in grammar but guard
             // against future extension confusion).
             let inner = self.parse_unary()?;
+            self.leave();
             return Ok(WhenClause::Not(Box::new(inner)));
         }
-        self.parse_primary()
+        let primary = self.parse_primary()?;
+        self.leave();
+        Ok(primary)
     }
 
     /// `primary := 'true' | 'false' | identifier | '(' expr ')'`
@@ -545,6 +599,56 @@ mod tests {
             ctx.set("knownKey", a);
             // "unknownKey" is never set — must be false.
             prop_assert!(!eval("unknownKey", &ctx));
+        }
+    }
+
+    // ── Unit: recursion-depth bound (DoS guard) ───────────────────────────────
+
+    #[test]
+    fn deep_not_chain_is_err_not_crash() {
+        let bomb = "!".repeat(100_000);
+        let err = WhenClause::parse(&bomb).expect_err("must reject, not overflow");
+        assert!(matches!(err, WhenParseError::TooDeep { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn deep_paren_chain_is_err_not_crash() {
+        let bomb = "(".repeat(100_000);
+        let err = WhenClause::parse(&bomb).expect_err("must reject, not overflow");
+        assert!(matches!(err, WhenParseError::TooDeep { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn depth_at_limit_still_parses() {
+        // Frame accounting for a leading `!`-run: parse_or (1) → parse_and (2) →
+        // parse_unary (3) consumes the first `!`, then one more parse_unary frame
+        // per additional `!`. So a chain of `k` `!`s reaches depth `3 + k - 1`,
+        // and the deepest accepted expression has `k = MAX_WHEN_DEPTH - 3`.
+        let at_limit = format!("{}a", "!".repeat(MAX_WHEN_DEPTH - 3));
+        assert!(
+            WhenClause::parse(&at_limit).is_ok(),
+            "depth exactly at the limit must parse"
+        );
+
+        // One `!` deeper must be rejected as TooDeep (boundary is exact, not crashy).
+        let over_limit = format!("{}a", "!".repeat(MAX_WHEN_DEPTH - 2));
+        assert!(
+            matches!(
+                WhenClause::parse(&over_limit),
+                Err(WhenParseError::TooDeep { .. })
+            ),
+            "one level past the limit must be TooDeep"
+        );
+    }
+
+    proptest! {
+        /// No `when` string — however adversarial — ever panics/overflows the parser.
+        #[test]
+        fn parse_never_crashes_on_repeated_prefix(n in 0usize..200_000) {
+            let bomb = "!".repeat(n);
+            let _ = WhenClause::parse(&bomb); // Ok or Err, never a crash.
+            let bomb2 = "(".repeat(n);
+            let _ = WhenClause::parse(&bomb2);
         }
     }
 }
