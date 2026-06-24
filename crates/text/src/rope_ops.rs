@@ -85,7 +85,12 @@ pub(crate) fn chunk_at_byte(rope: &Rope, byte: usize) -> (&str, usize) {
     (chunk, chunk_byte_idx)
 }
 
-/// `Point` → byte offset, clamping `row` to a real line and `col` to that line's byte length.
+/// Convert a [`lini_core::Point`] to a byte offset within `rope`.
+///
+/// `row` is clamped to `[0, len_lines − 1]`; `col` is clamped to `[0, line_len_bytes]`.
+/// Clamping `col` to the full line byte length (which includes the trailing line-break byte)
+/// means a column equal to `line_len_bytes` is valid — it sits at the start of the next line.
+/// The function is total: any `Point` produces a byte offset in `[0, len_bytes]`.
 pub(crate) fn point_to_byte(rope: &Rope, p: lini_core::Point) -> usize {
     let row = p.row.min(rope.len_lines().saturating_sub(1));
     let line_len = rope.line(row).len_bytes();
