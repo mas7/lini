@@ -122,6 +122,11 @@ fn load_config(user_dir: Option<&PathBuf>, workspace_dir: Option<&PathBuf>) -> C
     }
 }
 
+/// Initial window width in logical pixels.
+const INITIAL_WINDOW_WIDTH_PX: f32 = 1200.0;
+/// Initial window height in logical pixels.
+const INITIAL_WINDOW_HEIGHT_PX: f32 = 800.0;
+
 fn main() {
     // R3 cold-start: capture the process-start time as early as possible in `main`.
     // The elapsed duration is handed to `lini_core::ColdStart` (pure; no clock inside `core`).
@@ -180,7 +185,11 @@ fn main() {
             }
         };
 
-        let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
+        let bounds = Bounds::centered(
+            None,
+            size(px(INITIAL_WINDOW_WIDTH_PX), px(INITIAL_WINDOW_HEIGHT_PX)),
+            cx,
+        );
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
