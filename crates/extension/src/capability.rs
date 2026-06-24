@@ -156,6 +156,15 @@ impl GrantSet {
         }
     }
 
+    /// Whether `cap` is granted — a membership check ignoring the requesting import.
+    ///
+    /// True iff [`check`](Self::check) succeeds (so `editor:write` subsumes an `editor:read` query,
+    /// and the empty set permits nothing). For path-scoped `fs:read` use
+    /// [`check_fs_read`](Self::check_fs_read) instead — this check ignores the glob/path dimension.
+    pub fn allows(&self, cap: &Capability) -> bool {
+        self.check("", cap).is_ok()
+    }
+
     /// Whether any granted glob is a broad wildcard (`**` / `*`), flagged for install-time review.
     pub fn has_wildcard(&self) -> bool {
         self.granted
@@ -248,6 +257,23 @@ mod tests {
     fn extension_id_is_retained_for_diagnostics() {
         let grants = GrantSet::from_manifest("word-count", &[Capability::EditorRead]);
         assert_eq!(grants.extension_id(), "word-count");
+    }
+
+    #[test]
+    fn allows_is_membership_with_subsumption_and_default_deny() {
+        let grants = GrantSet::from_manifest("word-count", &[Capability::EditorRead]);
+        // Granted → true.
+        assert!(grants.allows(&Capability::EditorRead));
+        // Ungranted → false.
+        assert!(!grants.allows(&Capability::FsWrite));
+        // Default-deny: the empty set permits nothing.
+        assert!(!GrantSet::default().allows(&Capability::EditorRead));
+        // editor:write subsumes the editor:read query (asymmetric, like `check`).
+        let writer = GrantSet::from_manifest("x", &[Capability::EditorWrite]);
+        assert!(writer.allows(&Capability::EditorRead));
+        assert!(writer.allows(&Capability::EditorWrite));
+        // ...but read alone never grants write.
+        assert!(!grants.allows(&Capability::EditorWrite));
     }
 
     #[test]

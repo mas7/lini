@@ -16,6 +16,8 @@
 
 use serde::Deserialize;
 
+use crate::activation::ActivationEvent;
+use crate::capability::{Capability, GrantSet};
 use crate::error::{ManifestError, ManifestWarning};
 
 /// A parsed, validated extension manifest.
@@ -188,6 +190,24 @@ impl Manifest {
             },
             warns,
         ))
+    }
+
+    /// The default-deny [`GrantSet`] derived from this manifest's requested capabilities.
+    ///
+    /// The raw `capabilities` strings are parsed via [`Capability::parse_all`] (junk degraded away),
+    /// then handed to [`GrantSet::from_manifest`] keyed on this manifest's [`id`](Self::id).
+    pub fn grant_set(&self) -> GrantSet {
+        GrantSet::from_manifest(&self.id, &Capability::parse_all(&self.capabilities))
+    }
+
+    /// Whether this manifest declares an `onLanguage:<lang>` activation event for `lang`.
+    ///
+    /// The raw `activation_events` are parsed via [`ActivationEvent::parse_all`] (junk degraded
+    /// away); true iff any parsed event is [`ActivationEvent::OnLanguage`] for exactly `lang`.
+    pub fn activates_on_language(&self, lang: &str) -> bool {
+        ActivationEvent::parse_all(&self.activation_events)
+            .iter()
+            .any(|e| matches!(e, ActivationEvent::OnLanguage(l) if l == lang))
     }
 }
 
@@ -532,6 +552,25 @@ mod tests {
         assert_eq!(m.contributes.commands[0].title, "Word Count: Refresh");
         assert_eq!(m.contributes.commands[0].when, None);
         assert!(warns.is_empty(), "clean manifest warns nothing: {warns:?}");
+    }
+
+    #[test]
+    fn grant_set_derives_from_requested_capabilities() {
+        let (m, _) = Manifest::parse(WORD_COUNT).unwrap();
+        let grants = m.grant_set();
+        assert_eq!(grants.extension_id(), "word-count");
+        assert!(grants.allows(&crate::Capability::EditorRead));
+        assert!(!grants.allows(&crate::Capability::FsWrite));
+    }
+
+    #[test]
+    fn activates_on_language_matches_only_the_declared_language() {
+        let (m, _) = Manifest::parse(WORD_COUNT).unwrap();
+        assert!(m.activates_on_language("markdown"));
+        assert!(!m.activates_on_language("rust"));
+        // A manifest with no activation events matches nothing.
+        let (empty, _) = Manifest::parse(r#"{ "id": "x", "version": "1.0.0" }"#).unwrap();
+        assert!(!empty.activates_on_language("markdown"));
     }
 
     #[test]
