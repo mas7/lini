@@ -2673,12 +2673,15 @@ mod proptests {
 
             let rows = ws.flatten();
             let root = ws.get(ws.root_id()).unwrap();
-            let expected_len = match &root.children {
-                Children::Loaded(ids) => ids.len(),
-                Children::Unloaded => 0,
+            let expected: Vec<String> = match &root.children {
+                Children::Loaded(ids) => ids
+                    .iter()
+                    .filter_map(|id| ws.get(*id).map(|n| n.name.clone()))
+                    .collect(),
+                Children::Unloaded => Vec::new(),
             };
-
-            assert_eq!(rows.len(), expected_len);
+            let got: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
+            assert_eq!(got, expected, "flatten must yield exactly the root's children, in order");
         }
 
         // ── nav in-range: down from last is None, up from first is None ───────
@@ -2766,8 +2769,8 @@ mod proptests {
             let first_id = rows[0].id;
             ws.rename_node(first_id, PathBuf::from("/r/renamed_node"));
 
-            // NodeId is still the same value after rename.
-            assert_eq!(first_id.0, first_id.0); // tautology as type-level proof
+            // The SAME NodeId resolves to the node after rename (id is rename-stable).
+            assert_eq!(ws.node_at_path(Path::new("/r/renamed_node")), Some(first_id));
             let node = ws.get(first_id).unwrap();
             assert_eq!(node.name, "renamed_node");
         }
