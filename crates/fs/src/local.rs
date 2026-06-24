@@ -1058,22 +1058,37 @@ mod watch_tests {
         // Should not panic — just verifying clean shutdown.
     }
 
+    /// A real write under a watched dir delivers at least one event within a generous,
+    /// CI-safe timeout. `notify` delivery is platform-dependent, so we assert "an event
+    /// affecting our file arrives", not an exact kind/count (mirrors config's gated test).
     #[test]
     fn watch_create_remove_sends_events() {
         let tmp = tempfile::tempdir().unwrap();
         let fs = LocalFs::new();
         let stream = fs.watch(tmp.path()).unwrap();
 
-        // Give the watcher a moment to initialize.
-        std::thread::sleep(Duration::from_millis(100));
+        // Let the watcher initialize before mutating (matches config's 150 ms warm-up).
+        std::thread::sleep(Duration::from_millis(150));
 
-        // Create a file.
         let file_path = tmp.path().join("test.txt");
         std::fs::write(&file_path, b"hello").unwrap();
 
-        // Wait for event with timeout — may or may not arrive depending on platform.
-        let event = stream.recv_timeout(Duration::from_secs(2));
-        // Just verify we don't hang; the event delivery is platform-dependent.
-        let _ = event;
+        // Drain up to a few events within the window; assert one names our file.
+        let mut saw_our_file = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match stream.recv_timeout(Duration::from_secs(1)) {
+                Some(ev) if ev.path.ends_with("test.txt") => {
+                    saw_our_file = true;
+                    break;
+                }
+                Some(_) => continue, // an unrelated event; keep draining
+                None => continue,    // this 1s slice was dry; retry until the 5s deadline
+            }
+        }
+        assert!(
+            saw_our_file,
+            "watcher must deliver an event for the created file within the timeout"
+        );
     }
 }
