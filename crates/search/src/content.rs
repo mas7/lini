@@ -48,6 +48,24 @@ use crate::types::{Match, Query, QueryKind, SearchError, SearchOpts};
 /// "Batch streaming").
 const MAX_BATCH: usize = 1024;
 
+/// Upper bound on the compiled regex (NFA) size for a single content-search pattern.
+///
+/// `grep_regex::RegexMatcherBuilder` defaults to 100 MiB; an explicit cap here
+/// pins the limit so a future dep bump cannot silently raise it.  10 MiB is
+/// ample for any human-authored search pattern while reliably rejecting
+/// bounded-repetition bombs (e.g. `a{1000}{1000}{1000}`) before they consume
+/// significant memory.  The cap is enforced at compile time (matcher build),
+/// not at match time, so the rejection is instantaneous and memory-safe.
+const MAX_REGEX_SIZE_BYTES: usize = 10 * (1 << 20); // 10 MiB
+
+/// Upper bound on the lazy-DFA cache a single content-search may build.
+///
+/// Analogous to [`MAX_REGEX_SIZE_BYTES`] but for the hybrid (lazy) DFA that
+/// `grep_regex` constructs at search time.  The `grep_regex` 0.1 default is
+/// 1 000 MiB; pinning to 10 MiB ensures the search layer never allocates a
+/// multi-GiB DFA regardless of future default changes.
+const MAX_REGEX_DFA_BYTES: usize = 10 * (1 << 20); // 10 MiB
+
 /// Native ripgrep content search over a project root.
 ///
 /// This is a zero-sized handle: all state lives in [`ContentSearch::run`]'s
@@ -215,6 +233,8 @@ fn build_matcher(
     RegexMatcherBuilder::new()
         .case_insensitive(!opts.case_sensitive)
         .word(matches!(query.kind, QueryKind::Word))
+        .size_limit(MAX_REGEX_SIZE_BYTES)
+        .dfa_size_limit(MAX_REGEX_DFA_BYTES)
         .build(&pattern)
         .map_err(|e| SearchError::Regex(regex_error_from(e)))
 }
@@ -992,6 +1012,41 @@ mod tests {
     }
 
     // ── error handling ────────────────────────────────────────────────────────
+
+    // ── regex size-limit enforcement ──────────────────────────────────────────
+
+    #[test]
+    fn pathological_pattern_fails_fast_not_oom() {
+        // A bounded-repetition bomb compiles to a huge NFA automaton.  The
+        // explicit `size_limit` / `dfa_size_limit` caps must turn the build
+        // into a typed `SearchError::Regex` rather than a multi-GiB alloc or
+        // a silent success that degrades to OOM at search time.
+        let query = Query {
+            pattern: "a{1000}{1000}{1000}".to_owned(),
+            kind: QueryKind::Regex,
+        };
+        let err = build_matcher(&query, &SearchOpts::default())
+            .expect_err("pathological pattern must error");
+        assert!(
+            matches!(err, SearchError::Regex(_)),
+            "expected SearchError::Regex, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn normal_pattern_compiles_and_matches_within_size_limit() {
+        // A typical human-authored search pattern must still compile cleanly
+        // and find matches, proving the 10 MiB cap is not too tight.
+        let dir = fixture(&[("a.txt", "hello world\n")]);
+        let token = SearchToken::new(1);
+        let q = Query {
+            pattern: r"hel+o".to_owned(),
+            kind: QueryKind::Regex,
+        };
+        let got = run_collect(dir.path(), &q, &SearchOpts::default(), &token).expect("ok");
+        assert_eq!(got.len(), 1, "normal regex must still match");
+        assert_eq!(got[0].byte_range, 0..5);
+    }
 
     #[test]
     fn malformed_regex_is_error_not_panic() {
