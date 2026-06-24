@@ -220,8 +220,7 @@ fn dedup_by_definition_node(symbols: Vec<Symbol>) -> Vec<Symbol> {
     use std::collections::HashMap;
     // (start, end) byte range → index of the kept symbol in `out`. Keying on the FULL
     // range (not just start) so two distinct definitions sharing a start byte never collide.
-    let mut seen: HashMap<(usize, usize), usize> =
-        HashMap::with_capacity(symbols.len());
+    let mut seen: HashMap<(usize, usize), usize> = HashMap::with_capacity(symbols.len());
     let mut out: Vec<Symbol> = Vec::with_capacity(symbols.len());
     for sym in symbols {
         let key = (sym.byte_range.start, sym.byte_range.end);
@@ -421,7 +420,11 @@ impl S {
             line: 1,
         };
         let out = dedup_by_definition_node(vec![a, b]);
-        assert_eq!(out.len(), 2, "distinct ranges sharing a start must not collapse");
+        assert_eq!(
+            out.len(),
+            2,
+            "distinct ranges sharing a start must not collapse"
+        );
     }
 
     // ── Python: golden ───────────────────────────────────────────────────────

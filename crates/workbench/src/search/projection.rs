@@ -95,10 +95,7 @@ pub fn highlight_span(m: &Match, snippet: &str) -> Option<std::ops::Range<usize>
     // start never silently shortens the highlight: end is derived from raw_start + len,
     // not from the already-floored start. Both are then boundary-safe and snippet-clamped.
     let start = floor_char_boundary(snippet, raw_start.min(snippet_len));
-    let end = floor_char_boundary(
-        snippet,
-        raw_start.saturating_add(len).min(snippet_len),
-    );
+    let end = floor_char_boundary(snippet, raw_start.saturating_add(len).min(snippet_len));
     if start >= end {
         None
     } else {
@@ -260,7 +257,11 @@ mod tests {
         // Match " x" at col 6 (byte 5), absolute width 2.
         let m = mk_match("/x", 1, 6, 100..102, snippet);
         let span = highlight_span(&m, snippet).expect("non-empty span");
-        assert_eq!(span, 5..7, "two-byte match width preserved on a char boundary");
+        assert_eq!(
+            span,
+            5..7,
+            "two-byte match width preserved on a char boundary"
+        );
         assert_eq!(&snippet[span], " x");
 
         // A col landing MID-codepoint (byte 4 = inside é): old code would compute
@@ -268,9 +269,18 @@ mod tests {
         let m2 = mk_match("/x", 1, 5, 100..102, snippet); // col 5 → raw_start 4 (mid-é)
         let span2 = highlight_span(&m2, snippet).expect("non-empty");
         // end must be floor(raw_start(4) + len(2)) = floor(6) = 6 (char boundary).
-        assert_eq!(span2.end, 6, "end computed from raw_start, not floored start");
-        assert!(snippet.is_char_boundary(span2.start), "start is a char boundary");
-        assert!(snippet.is_char_boundary(span2.end), "end is a char boundary");
+        assert_eq!(
+            span2.end, 6,
+            "end computed from raw_start, not floored start"
+        );
+        assert!(
+            snippet.is_char_boundary(span2.start),
+            "start is a char boundary"
+        );
+        assert!(
+            snippet.is_char_boundary(span2.end),
+            "end is a char boundary"
+        );
         assert!(span2.end <= snippet.len());
     }
 
