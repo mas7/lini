@@ -591,6 +591,44 @@ impl SplitView {
         }
     }
 
+    /// Open the buffer-local find bar (⌘F) over the focused pane's active editor.
+    ///
+    /// A no-op when the focused pane has no open tab. Used by the command-palette dispatch path
+    /// (`pane.openFind`); the keystroke path dispatches the `OpenFind` action on the [`Pane`] view
+    /// directly.
+    pub fn open_find_in_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.splits.focused();
+        if let Some(pane_entity) = self.panes.get(&id).cloned() {
+            pane_entity.update(cx, |pane, cx| pane.open_find(window, cx));
+        }
+    }
+
+    /// Advance the focused pane's find bar to the next match (`pane.findNext`). A no-op when no
+    /// pane is focused.
+    pub fn find_next_in_focused(&mut self, cx: &mut Context<Self>) {
+        let id = self.splits.focused();
+        if let Some(pane_entity) = self.panes.get(&id).cloned() {
+            pane_entity.update(cx, |pane, cx| pane.go_next(cx));
+        }
+    }
+
+    /// Move the focused pane's find bar to the previous match (`pane.findPrev`). A no-op when no
+    /// pane is focused.
+    pub fn find_prev_in_focused(&mut self, cx: &mut Context<Self>) {
+        let id = self.splits.focused();
+        if let Some(pane_entity) = self.panes.get(&id).cloned() {
+            pane_entity.update(cx, |pane, cx| pane.go_prev(cx));
+        }
+    }
+
+    /// Dismiss the focused pane's find bar (`pane.findDismiss`). A no-op when no pane is focused.
+    pub fn find_dismiss_in_focused(&mut self, cx: &mut Context<Self>) {
+        let id = self.splits.focused();
+        if let Some(pane_entity) = self.panes.get(&id).cloned() {
+            pane_entity.update(cx, |pane, cx| pane.find_dismiss(cx));
+        }
+    }
+
     /// Return a reference to the `Entity<Pane>` for `id`, or `None` if not present.
     ///
     /// Available for test-only inspection (e.g. asserting `active_doc_id` equality).

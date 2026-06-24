@@ -29,18 +29,37 @@ use crate::pane::tab_bar;
 
 // ── Actions ────────────────────────────────────────────────────────────────────
 
-actions!(pane, [NextTab, PrevTab, CloseActiveTab]);
+actions!(
+    pane,
+    [
+        NextTab,
+        PrevTab,
+        CloseActiveTab,
+        OpenFind,
+        FindNext,
+        FindPrev,
+        FindDismiss
+    ]
+);
 
 /// Build the hardcoded Phase-4 keymap for the pane.
 ///
 /// Retained as the Task-17 migration snapshot oracle. Bindings are scoped to the `"Pane"` key
 /// context so they do not interfere with editor or global bindings. Production compiles the
 /// data-driven keymap via [`bind_command`].
+///
+/// The ⌘F find bindings (C8) scope `OpenFind` to the `"Editor"` context (the find bar opens over
+/// the focused editor) and the next/prev/dismiss actions to the `"Find"` context (the find bar's
+/// own key-context); all four bubble up to the pane's `on_action` handlers.
 pub fn pane_keymap() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("ctrl-tab", NextTab, Some("Pane")),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Pane")),
         KeyBinding::new("cmd-w", CloseActiveTab, Some("Pane")),
+        KeyBinding::new("cmd-f", OpenFind, Some("Editor")),
+        KeyBinding::new("enter", FindNext, Some("Find")),
+        KeyBinding::new("shift-enter", FindPrev, Some("Find")),
+        KeyBinding::new("escape", FindDismiss, Some("Find")),
     ]
 }
 
@@ -54,6 +73,10 @@ pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Op
         "pane.nextTab" => KeyBinding::new(keystroke, NextTab, context),
         "pane.prevTab" => KeyBinding::new(keystroke, PrevTab, context),
         "pane.closeActiveTab" => KeyBinding::new(keystroke, CloseActiveTab, context),
+        "pane.openFind" => KeyBinding::new(keystroke, OpenFind, context),
+        "pane.findNext" => KeyBinding::new(keystroke, FindNext, context),
+        "pane.findPrev" => KeyBinding::new(keystroke, FindPrev, context),
+        "pane.findDismiss" => KeyBinding::new(keystroke, FindDismiss, context),
         _ => return None,
     })
 }
@@ -341,6 +364,16 @@ impl Pane {
             .update(cx, |f, cx| f.set_query(pattern, regex, cx));
     }
 
+    /// Advance the find bar to the next match and reveal it (Enter / `pane.findNext`).
+    pub fn go_next(&mut self, cx: &mut Context<Self>) {
+        self.find.update(cx, |f, cx| f.go_next(cx));
+    }
+
+    /// Move the find bar to the previous match and reveal it (Shift-Enter / `pane.findPrev`).
+    pub fn go_prev(&mut self, cx: &mut Context<Self>) {
+        self.find.update(cx, |f, cx| f.go_prev(cx));
+    }
+
     /// Dismiss the find bar (cancel-on-keystroke / Escape); clears the active editor's highlights
     /// via the subscribed [`FindEvent::Dismissed`].
     pub fn find_dismiss(&mut self, cx: &mut Context<Self>) {
@@ -441,6 +474,26 @@ impl Pane {
             self.close(i, cx);
         }
     }
+
+    /// Open the buffer-local find bar (⌘F → [`OpenFind`], dispatched from the `"Editor"` context).
+    fn on_open_find(&mut self, _: &OpenFind, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(window, cx);
+    }
+
+    /// Advance to the next match (Enter → [`FindNext`], dispatched from the `"Find"` context).
+    fn on_find_next(&mut self, _: &FindNext, _window: &mut Window, cx: &mut Context<Self>) {
+        self.go_next(cx);
+    }
+
+    /// Move to the previous match (Shift-Enter → [`FindPrev`], from the `"Find"` context).
+    fn on_find_prev(&mut self, _: &FindPrev, _window: &mut Window, cx: &mut Context<Self>) {
+        self.go_prev(cx);
+    }
+
+    /// Dismiss the find bar (Escape → [`FindDismiss`], from the `"Find"` context).
+    fn on_find_dismiss(&mut self, _: &FindDismiss, _window: &mut Window, cx: &mut Context<Self>) {
+        self.find_dismiss(cx);
+    }
 }
 
 impl Focusable for Pane {
@@ -460,10 +513,18 @@ impl Render for Pane {
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
             .on_action(cx.listener(Self::on_close_active_tab))
+            // ⌘F find actions (C8). `OpenFind` is dispatched from the nested editor's `"Editor"`
+            // context; next/prev/dismiss from the find bar's `"Find"` context — all bubble here.
+            .on_action(cx.listener(Self::on_open_find))
+            .on_action(cx.listener(Self::on_find_next))
+            .on_action(cx.listener(Self::on_find_prev))
+            .on_action(cx.listener(Self::on_find_dismiss))
             .child(tab_bar::render_tab_strip(self, cx))
             // The buffer-local find bar (⌘F) sits ABOVE the editor when open (decoration path, C6).
+            // Wrapped in the `"Find"` key-context so enter/shift-enter/escape dispatch the find
+            // actions while it is open (matching the `findFocused` keymap guard).
             .when(self.find.read(cx).is_open(), |col| {
-                col.child(self.find.clone())
+                col.child(div().key_context("Find").child(self.find.clone()))
             })
             .child(if let Some(i) = self.active {
                 div()
@@ -503,6 +564,30 @@ mod tests {
     }
 
     // ── Tests ─────────────────────────────────────────────────────────────────
+
+    /// ⌘F dispatches through the pane keymap end-to-end: binding the pane keymap, opening a file,
+    /// focusing the editor, then pressing `cmd-f` opens the buffer-local find bar (the `OpenFind`
+    /// action is scoped to the nested `"Editor"` context and bubbles to the pane's `on_action`).
+    #[gpui::test]
+    async fn cmd_f_keystroke_opens_find_bar(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(crate::pane::pane_keymap()));
+        let fs = Arc::new(InMemoryFs::new());
+        fs.create_dir(Path::new("/p")).unwrap();
+        fs.write(Path::new("/p/a.txt"), b"abc abc").unwrap();
+        let store = make_store_cx(fs, cx);
+        let (pane, vcx) = cx.add_window_view(|_w, c| Pane::new(store, c));
+        pane.update_in(vcx, |p, window, cx| {
+            p.open(Path::new("/p/a.txt"), window, cx).unwrap();
+            p.focus_active_editor(window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-f");
+        vcx.run_until_parked();
+        assert!(
+            pane.read_with(vcx, |p, cx| p.find().read(cx).is_open()),
+            "cmd-f opens the buffer-local find bar end-to-end through the pane keymap"
+        );
+    }
 
     /// Opening a file adds one tab; opening the same path again does NOT add a
     /// duplicate.  Opening a different path adds a second tab.

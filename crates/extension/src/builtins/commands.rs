@@ -80,6 +80,26 @@ pub fn command_contributions() -> Vec<CommandContribution> {
             title: "Delete Selected".to_string(),
             when: None,
         },
+        CommandContribution {
+            id: "pane.openFind".to_string(),
+            title: "Find in File".to_string(),
+            when: Some("editorFocused".to_string()),
+        },
+        CommandContribution {
+            id: "pane.findNext".to_string(),
+            title: "Find Next".to_string(),
+            when: Some("findFocused".to_string()),
+        },
+        CommandContribution {
+            id: "pane.findPrev".to_string(),
+            title: "Find Previous".to_string(),
+            when: Some("findFocused".to_string()),
+        },
+        CommandContribution {
+            id: "pane.findDismiss".to_string(),
+            title: "Close Find".to_string(),
+            when: Some("findFocused".to_string()),
+        },
     ]
 }
 
@@ -103,6 +123,10 @@ mod tests {
         ("editor.undo", "Undo", Some("editorFocused")),
         ("editor.redo", "Redo", Some("editorFocused")),
         ("explorer.delete", "Delete Selected", None),
+        ("pane.openFind", "Find in File", Some("editorFocused")),
+        ("pane.findNext", "Find Next", Some("findFocused")),
+        ("pane.findPrev", "Find Previous", Some("findFocused")),
+        ("pane.findDismiss", "Close Find", Some("findFocused")),
     ];
 
     #[test]

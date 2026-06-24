@@ -852,6 +852,20 @@ impl Workbench {
                         lini_editor::diag::error("palette delete", &e);
                     }
                 }
+                PaletteAction::OpenFind => {
+                    self.splits
+                        .update(cx, |sv, cx| sv.open_find_in_focused(window, cx));
+                }
+                PaletteAction::FindNext => {
+                    self.splits.update(cx, |sv, cx| sv.find_next_in_focused(cx));
+                }
+                PaletteAction::FindPrev => {
+                    self.splits.update(cx, |sv, cx| sv.find_prev_in_focused(cx));
+                }
+                PaletteAction::FindDismiss => {
+                    self.splits
+                        .update(cx, |sv, cx| sv.find_dismiss_in_focused(cx));
+                }
             },
         }
     }

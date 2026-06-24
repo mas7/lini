@@ -59,6 +59,14 @@ pub const CMD_EDITOR_UNDO: &str = "editor.undo";
 pub const CMD_EDITOR_REDO: &str = "editor.redo";
 /// `explorer.delete` — delete the selected entry in the explorer (Delete / Backspace).
 pub const CMD_EXPLORER_DELETE: &str = "explorer.delete";
+/// `pane.openFind` — open the buffer-local find bar (⌘F), gated on `editorFocused`.
+pub const CMD_OPEN_FIND: &str = "pane.openFind";
+/// `pane.findNext` — advance to the next find match (Enter), gated on `findFocused`.
+pub const CMD_FIND_NEXT: &str = "pane.findNext";
+/// `pane.findPrev` — move to the previous find match (Shift-Enter), gated on `findFocused`.
+pub const CMD_FIND_PREV: &str = "pane.findPrev";
+/// `pane.findDismiss` — close the find bar (Escape), gated on `findFocused`.
+pub const CMD_FIND_DISMISS: &str = "pane.findDismiss";
 
 // ── Registry builder ──────────────────────────────────────────────────────────
 
@@ -123,6 +131,14 @@ pub enum PaletteAction {
     EditorRedo,
     /// Delete the selected entry in the explorer.
     ExplorerDelete,
+    /// Open the buffer-local find bar over the focused pane's active editor.
+    OpenFind,
+    /// Advance the focused pane's find bar to the next match.
+    FindNext,
+    /// Move the focused pane's find bar to the previous match.
+    FindPrev,
+    /// Dismiss the focused pane's find bar.
+    FindDismiss,
 }
 
 /// A lookup table from [`CommandId`] to the workbench action it should fire.
@@ -164,6 +180,10 @@ pub fn build_dispatch_table() -> DispatchTable {
     ins(CMD_EDITOR_UNDO, PaletteAction::EditorUndo);
     ins(CMD_EDITOR_REDO, PaletteAction::EditorRedo);
     ins(CMD_EXPLORER_DELETE, PaletteAction::ExplorerDelete);
+    ins(CMD_OPEN_FIND, PaletteAction::OpenFind);
+    ins(CMD_FIND_NEXT, PaletteAction::FindNext);
+    ins(CMD_FIND_PREV, PaletteAction::FindPrev);
+    ins(CMD_FIND_DISMISS, PaletteAction::FindDismiss);
 
     t
 }
@@ -206,6 +226,10 @@ mod tests {
                 ("editor.undo", "Undo", true),
                 ("editor.redo", "Redo", true),
                 ("explorer.delete", "Delete Selected", false),
+                ("pane.openFind", "Find in File", true),
+                ("pane.findNext", "Find Next", true),
+                ("pane.findPrev", "Find Previous", true),
+                ("pane.findDismiss", "Close Find", true),
             ],
         );
     }
