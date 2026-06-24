@@ -63,6 +63,7 @@ use crate::overlay::palette::CommandPalette;
 use crate::overlay::quick_open::{collect_file_candidates, handle_activation, QuickOpen};
 use crate::search::{SearchEvent, SearchPanel};
 use crate::split::SplitView;
+use crate::status_bar::{StatusBarView, STATUS_BAR_HEIGHT_PX};
 
 /// Sidebar width in logical pixels. Named constant — no magic numbers.
 const SIDEBAR_WIDTH_PX: f32 = 240.0;
@@ -92,6 +93,8 @@ pub struct Workbench {
     splits: Entity<SplitView>,
     /// The shared document registry (one entry per canonical path).
     store: Entity<BufferStore>,
+    /// The bottom status bar (cursor `line:col`, language label, host-contributed items).
+    status_bar: Entity<StatusBarView>,
     /// Whether the sidebar is currently visible.
     sidebar_open: bool,
     /// Keyboard focus handle for the workbench container.
@@ -172,6 +175,9 @@ impl Workbench {
 
         // Step 5b: CommandPalette overlay (Task 18, Phase 5) for ⌘K command dispatch.
         let command_palette = cx.new(CommandPalette::new);
+
+        // Step 5c: StatusBarView (Task C9, Phase 6) — the bottom bar. Empty until an editor opens.
+        let status_bar = cx.new(StatusBarView::new);
         // Parse the bundled default keymap once — used to populate detail (binding) strings.
         let (keymap, keymap_errors) = Keymap::parse_layered(&[DEFAULT_KEYMAP_TOML]);
         for err in &keymap_errors {
@@ -203,6 +209,8 @@ impl Workbench {
                     if focused_editor {
                         // Reactive context: focus moved from the explorer to the editor.
                         this.set_editor_focused_context();
+                        // Drive the status bar from the freshly-active editor (cursor + language).
+                        this.sync_status_bar(cx);
                     }
                 }
                 ExplorerEvent::Deleted(path) => {
@@ -215,6 +223,8 @@ impl Workbench {
                         sv.close_path(&path, cx);
                     });
                     this.store.update(cx, |s, _| s.prune_dead());
+                    // The active editor may have changed (or gone) — resync the status bar.
+                    this.sync_status_bar(cx);
                 }
             },
         );
@@ -262,6 +272,8 @@ impl Workbench {
                     this.splits.update(cx, |sv, cx| {
                         sv.focus_active_editor(window, cx);
                     });
+                    // Drive the status bar: the match selection is now the active caret.
+                    this.sync_status_bar(cx);
                 }
             },
         );
@@ -278,13 +290,15 @@ impl Workbench {
         let quick_open_sub = cx.subscribe_in(
             &quick_open_overlay,
             window,
-            move |_this: &mut Workbench,
+            move |this: &mut Workbench,
                   _overlay,
                   event: &crate::overlay::PickerEvent<crate::overlay::quick_open::QuickOpenKey>,
                   window,
                   cx| {
                 let crate::overlay::PickerEvent::Activate(key) = event;
                 handle_activation(key, &splits_for_qo, &store_for_qo, window, cx);
+                // Drive the status bar from the newly-active editor (cursor + language).
+                this.sync_status_bar(cx);
             },
         );
 
@@ -321,6 +335,7 @@ impl Workbench {
             keymap,
             splits,
             store,
+            status_bar,
             sidebar_open: true,
             focus: cx.focus_handle(),
             context_keys,
@@ -376,6 +391,58 @@ impl Workbench {
     /// Read access to the reactive [`ContextKeys`] snapshot (for tests and Task 18).
     pub fn context_keys(&self) -> &ContextKeys {
         &self.context_keys
+    }
+
+    // ── Status bar drive (Task C9) ───────────────────────────────────────────────
+
+    /// Push the active editor's cursor `line:col` + language label into the status bar.
+    ///
+    /// Resolves the focused pane's active path; when one exists, reads the open document's
+    /// primary-selection head, converts the byte offset to a [`lini_core::Point`] via the
+    /// snapshot, and derives the language label from the path's detected [`LanguageId`]
+    /// (reusing [`BufferStore::language`], the single ext→language source). When there is no
+    /// active editor, clears the cursor and the language label so the bar shows nothing stale.
+    ///
+    /// Called on every active-editor-change path (open from the explorer / search / quick-open /
+    /// `open_path`). Never panics — a missing/unopened document gracefully clears the bar.
+    ///
+    /// TODO(phase6): live caret tracking on selection-change. The current push fires on open /
+    /// active-editor-change only; caret motion within an already-open editor does not yet update
+    /// the bar (no cheap selection-changed event seam exists on `Document`/`EditorView` today —
+    /// wiring one is its own task, deferred to avoid new editor event infrastructure here).
+    fn sync_status_bar(&mut self, cx: &mut Context<Self>) {
+        let active = self
+            .splits
+            .read(cx)
+            .focused_active_path(cx)
+            .and_then(|path| {
+                // Only an already-open document can supply a selection without forcing a disk read.
+                if !self.store.read(cx).is_open(&path) {
+                    return None;
+                }
+                let language = self
+                    .store
+                    .read(cx)
+                    .language(&path)
+                    .map(|l| l.label().to_string());
+                let doc = self.store.update(cx, |s, cx| s.open(&path, cx)).ok()?;
+                let head_point = doc
+                    .read(cx)
+                    .snapshot()
+                    .byte_to_point(doc.read(cx).selection().primary().head);
+                Some((head_point, language))
+            });
+
+        self.status_bar.update(cx, |s, cx| match active {
+            Some((head, language)) => {
+                s.update_cursor(head, cx);
+                s.set_language(language, cx);
+            }
+            None => {
+                s.clear_cursor(cx);
+                s.set_language(None, cx);
+            }
+        });
     }
 
     /// Spawn the live filesystem-watcher pump. Call this ONCE, after construction — the
@@ -987,6 +1054,8 @@ impl Workbench {
         if result.is_ok() {
             // Reactive context: focus is now on the editor.
             self.set_editor_focused_context();
+            // Drive the status bar from the freshly-opened editor (cursor + language).
+            self.sync_status_bar(cx);
         }
         result
     }
@@ -1022,6 +1091,14 @@ impl Workbench {
     /// Access the inner `CommandPalette` entity (for tests and render).
     pub fn command_palette(&self) -> &Entity<CommandPalette> {
         &self.command_palette
+    }
+
+    /// Access the inner `StatusBarView` entity.
+    ///
+    /// Exposed for the Phase-6 gate (asserting the bar reflects cursor + language) and the
+    /// host's `HostStatusBar` impl (workstream S), which drives `set_item` through this entity.
+    pub fn status_bar(&self) -> &Entity<StatusBarView> {
+        &self.status_bar
     }
 
     /// Access the injected `CommandRegistry` (the contribution-backed built-in set) for test
@@ -1071,10 +1148,27 @@ impl Render for Workbench {
             div().into_any_element()
         };
 
+        // The main horizontal area (sidebar + split-pane editor surface) fills the height above
+        // the status bar; the status bar is a full-width row pinned to the bottom of the column.
+        let main_area = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .w_full()
+            .child(sidebar)
+            .child(div().flex_1().h_full().child(self.splits.clone()));
+
+        let status_bar = div()
+            .h(px(STATUS_BAR_HEIGHT_PX))
+            .w_full()
+            .flex_shrink_0()
+            .child(self.status_bar.clone());
+
         div()
             .size_full()
             .flex()
-            .flex_row()
+            .flex_col()
             .track_focus(&self.focus)
             .key_context("Workbench")
             .on_action(cx.listener(Self::on_toggle_sidebar))
@@ -1082,8 +1176,8 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::on_toggle_quick_open))
             .on_action(cx.listener(Self::on_toggle_command_palette))
             .on_action(cx.listener(Self::on_focus_search))
-            .child(sidebar)
-            .child(div().flex_1().h_full().child(self.splits.clone()))
+            .child(main_area)
+            .child(status_bar)
     }
 }
 
@@ -1205,6 +1299,42 @@ mod tests {
         assert_ne!(
             after, before,
             "typing after opening a file must edit the document — the editor must be focused"
+        );
+    }
+
+    /// Opening a Rust file populates the status bar: the active editor's primary-selection head
+    /// drives the cursor segment (fresh caret ⇒ `Ln 1, Col 1`) and the `.rs` extension drives the
+    /// `Rust` language label, all through the assembled workbench's open-path flow.
+    #[gpui::test]
+    async fn status_bar_follows_active_editor_cursor(cx: &mut gpui::TestAppContext) {
+        let fs = Arc::new(InMemoryFs::new());
+        fs.create_dir(Path::new("/p")).unwrap();
+        fs.write(Path::new("/p/a.rs"), b"fn main() {}\n").unwrap();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) =
+            cx.add_window_view(|w, c| Workbench::new(provider, PathBuf::from("/p"), w, c));
+        vcx.run_until_parked();
+
+        let explorer = wb.read_with(vcx, |w, _| w.explorer().clone());
+        explorer.update(vcx, |_, cx| {
+            cx.emit(ExplorerEvent::OpenPath(PathBuf::from("/p/a.rs")))
+        });
+        vcx.run_until_parked();
+
+        // Opening a Rust file populates the status bar: a cursor segment + the Rust language label.
+        let (cursor, lang) = wb.read_with(vcx, |w, cx| {
+            let m = w.status_bar().read(cx).model().read(cx);
+            (m.cursor_text(), m.language().map(str::to_string))
+        });
+        assert_eq!(
+            cursor.as_deref(),
+            Some("Ln 1, Col 1"),
+            "fresh caret at Ln 1, Col 1"
+        );
+        assert_eq!(
+            lang.as_deref(),
+            Some("Rust"),
+            "the .rs language label is shown"
         );
     }
 

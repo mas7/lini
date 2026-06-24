@@ -56,6 +56,29 @@ pub enum LanguageId {
     Css,
 }
 
+impl LanguageId {
+    /// The human-readable display label for this language (e.g. `"Rust"`).
+    ///
+    /// Used by IDE chrome — notably the workbench status bar — to show the active document's
+    /// language. The single source of truth for the id → label mapping (no UI-side hand-rolling).
+    pub fn label(self) -> &'static str {
+        match self {
+            LanguageId::Rust => "Rust",
+            LanguageId::TypeScript => "TypeScript",
+            LanguageId::Tsx => "TSX",
+            LanguageId::JavaScript => "JavaScript",
+            LanguageId::Python => "Python",
+            LanguageId::Go => "Go",
+            LanguageId::C => "C",
+            LanguageId::Json => "JSON",
+            LanguageId::Markdown => "Markdown",
+            LanguageId::Php => "PHP",
+            LanguageId::Html => "HTML",
+            LanguageId::Css => "CSS",
+        }
+    }
+}
+
 /// Map a path's extension to a bundled language, or `None` if unrecognized.
 pub fn language_for_path(path: &Path) -> Option<LanguageId> {
     match path.extension().and_then(|e| e.to_str()) {
