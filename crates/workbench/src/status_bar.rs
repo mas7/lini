@@ -4,6 +4,10 @@
 //! language label, and the ordered set of host-contributed items (`set-status-item`, §3.3).
 //! It is pure so it is unit-testable headlessly; `StatusBarElement` (Task C2) renders it.
 
+use gpui::{
+    App, Bounds, Element, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
+    Pixels, ShapedLine, Style, TextAlign, TextRun, Window,
+};
 use lini_core::Point;
 
 /// A single host-contributed status-bar item: a stable `id` plus its current `text`.
@@ -88,6 +92,240 @@ impl StatusModel {
     /// The contributed items in render order (first-insertion).
     pub fn items(&self) -> &[StatusItem] {
         &self.items
+    }
+}
+
+// ── Chrome color/metric constants ───────────────────────────────────────────────
+//
+// The status bar is IDE chrome (not syntax-highlighted content), so colors are named chrome consts
+// — not theme lookups, mirroring `ExplorerElement`. A future theme-wiring pass can replace these
+// without touching layout/paint logic.
+
+/// Foreground color for status-bar text (light grey, readable on a dark background).
+const STATUS_FG: Hsla = Hsla {
+    h: 0.0,
+    s: 0.0,
+    l: 0.78,
+    a: 1.0,
+};
+
+/// Font size of the status-bar text, in logical px.
+const STATUS_FONT_PX: f32 = 12.0;
+
+/// Horizontal gap painted between adjacent segments, in logical px.
+const SEGMENT_GAP_PX: f32 = 16.0;
+
+// ── StatusPrepaint ──────────────────────────────────────────────────────────────
+
+/// Per-frame state produced by `prepaint`: the shaped segment lines, in render order.
+pub struct StatusPrepaint {
+    /// Shaped text lines, one per segment, painted left-to-right in `paint`.
+    shaped: Vec<ShapedLine>,
+}
+
+// ── StatusBarElement ────────────────────────────────────────────────────────────
+
+/// A non-virtualizing GPUI `Element` rendering a [`StatusModel`] left-to-right.
+///
+/// Mirrors `ExplorerElement`'s identity-less, shape-in-`prepaint`/draw-in-`paint` model
+/// (`id() -> None`, `source_location() -> None`); durable state lives in the view's model. The
+/// item count is bounded, so every segment is shaped each frame — O(visible) trivially, no
+/// virtualization needed. Reports `a11y_role() = Group` so the status bar is an a11y landmark.
+pub struct StatusBarElement {
+    /// The status model to render, shared from the view via a cheap `Rc` clone.
+    model: std::rc::Rc<StatusModel>,
+}
+
+impl StatusBarElement {
+    /// Build an element over the shared status model.
+    pub fn new(model: std::rc::Rc<StatusModel>) -> Self {
+        Self { model }
+    }
+
+    /// The ordered text segments: cursor (if any), language (if any), then contributed items.
+    pub fn segments(model: &StatusModel) -> Vec<String> {
+        let mut segs = Vec::new();
+        if let Some(c) = model.cursor_text() {
+            segs.push(c);
+        }
+        if let Some(l) = model.language() {
+            segs.push(l.to_string());
+        }
+        for it in model.items() {
+            segs.push(it.text.clone());
+        }
+        segs
+    }
+
+    /// The font used by the status bar (system default; monospace bundling is a later task).
+    fn font() -> Font {
+        Font::default()
+    }
+}
+
+impl IntoElement for StatusBarElement {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for StatusBarElement {
+    type RequestLayoutState = ();
+    type PrepaintState = StatusPrepaint;
+
+    /// Durable state lives in the view's model, so the element is identity-less (mirrors Zed).
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    /// No inspector source location: the element is constructed by the view, not a `div!` site.
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    /// The status bar is an a11y landmark group (spec §3.6); v1 reports the role only.
+    fn a11y_role(&self) -> Option<gpui::accesskit::Role> {
+        Some(gpui::accesskit::Role::Group)
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        // Fill the available space; the real bounds arrive in prepaint. Mirrors the explorer.
+        let style = Style {
+            size: gpui::Size::full(),
+            ..Default::default()
+        };
+        let layout_id = window.request_layout(style, [], cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        let font = Self::font();
+        let shaped = Self::segments(&self.model)
+            .into_iter()
+            .map(|seg| {
+                // One `TextRun` covering the entire segment string.
+                let runs = if seg.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![TextRun {
+                        len: seg.len(),
+                        font: font.clone(),
+                        color: STATUS_FG,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }]
+                };
+                window.text_system().shape_line(
+                    gpui::SharedString::from(seg),
+                    Pixels::from(STATUS_FONT_PX),
+                    &runs,
+                    None,
+                )
+            })
+            .collect();
+        StatusPrepaint { shaped }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Advance a "pen" left-to-right, drawing each segment then a fixed inter-segment gap.
+        let mut x = bounds.origin.x;
+        let row_height = bounds.size.height;
+        for line in &prepaint.shaped {
+            if let Err(e) = line.paint(
+                gpui::point(x, bounds.origin.y),
+                row_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            ) {
+                log_paint_error(&e);
+            }
+            x += line.width() + Pixels::from(SEGMENT_GAP_PX);
+        }
+    }
+}
+
+/// Log a segment-paint error without panicking. Takes a `Display` (gpui's `paint` returns
+/// `anyhow::Error`) so this module needs no direct `anyhow` dependency. A dropped segment is
+/// preferable to a crash (AGENTS.md error rule — no `unwrap`/`expect` on the draw path).
+fn log_paint_error(_e: &impl std::fmt::Display) {
+    lini_editor::diag::error("status bar segment paint", _e);
+}
+
+#[cfg(test)]
+mod element_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use gpui::{px, size, AvailableSpace, Element, TestAppContext};
+    use lini_core::Point;
+
+    #[gpui::test]
+    fn element_draws_segments_without_panic(cx: &mut TestAppContext) {
+        let mut model = StatusModel::new();
+        model.set_cursor(Point { row: 0, col: 0 });
+        model.set_language(Some("Rust".into()));
+        model.set_item("word-count.count", "3 words");
+
+        let (_view, vcx) = cx.add_window_view(|_w, _c| gpui::Empty);
+        let space = size(
+            AvailableSpace::Definite(px(800.0)),
+            AvailableSpace::Definite(px(24.0)),
+        );
+        // The real request_layout → prepaint → paint path; must not panic.
+        let model_rc = std::rc::Rc::new(model);
+        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_w, _c| {
+            StatusBarElement::new(model_rc.clone())
+        });
+    }
+
+    #[test]
+    fn element_reports_group_role_for_a11y() {
+        // The status bar is an a11y landmark group (Task C7 asserts via the chrome roster).
+        let el = StatusBarElement::new(std::rc::Rc::new(StatusModel::new()));
+        assert_eq!(el.a11y_role(), Some(gpui::accesskit::Role::Group));
+    }
+
+    #[test]
+    fn segments_join_built_in_then_items() {
+        let mut model = StatusModel::new();
+        model.set_cursor(Point { row: 4, col: 1 });
+        model.set_language(Some("Markdown".into()));
+        model.set_item("word-count.count", "12 words");
+        assert_eq!(
+            StatusBarElement::segments(&model),
+            vec![
+                "Ln 5, Col 2".to_string(),
+                "Markdown".to_string(),
+                "12 words".to_string(),
+            ],
+            "segments render cursor, then language, then contributed items in order"
+        );
     }
 }
 
