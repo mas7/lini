@@ -80,6 +80,9 @@ Dev-only:
 
 - `proptest` — oracle proptests for manifest parse/validate, registry dedup/precedence, the
   capability grant logic, and activation matching.
+- `wit-parser` (pinned `=0.251.0`) — `tests/wit_compat.rs` re-parses `wit/lini.wit` to prove the
+  frozen world stays loadable. Pinned to wasmtime 46.0.0's transitive `wit-parser` so the compat
+  test uses the same parser as the host `bindgen!`; bump in lockstep with the wasmtime locked unit.
 
 **Explicitly excluded (no upward or sideways edge):** `gpui` (any version), `lini-editor`,
 `lini-workbench`, `lini-fs`, `lini-text`, `lini-syntax`, `lini-search`. This crate must remain pure
