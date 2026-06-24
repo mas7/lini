@@ -274,8 +274,10 @@ fn main() {
                 u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
             ));
             if let Some(span) = cold_start.first_paint() {
-                // Informational diagnostic only; no CI gate.
-                // Replace with `editor::diag::info` when WS-E E1 lands.
+                // Informational stderr diagnostic at the binary edge — intentionally eprintln!.
+                // editor::diag routes structured warnings from library crates; this cold-start
+                // line is a binary-edge observation (the only place a clock lives) and is kept
+                // as eprintln! rather than routed through the facade.  No CI gate (Phase 6).
                 eprintln!(
                     "lini: cold-start (main→first-window, informational): {} ms",
                     span.0 / 1_000_000
