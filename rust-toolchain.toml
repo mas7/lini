@@ -4,3 +4,4 @@
 # stable that satisfies it. CI installs from this file, so no workflow change is needed.
 channel = "1.96.0"
 components = ["rustfmt", "clippy", "llvm-tools-preview"]
+targets = ["wasm32-wasip2"]
