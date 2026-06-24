@@ -30,10 +30,13 @@ pub mod manifest;
 pub mod registry;
 
 pub use activation::{ActivationEvent, ActivationSet, ActivationTrigger};
-pub use builtins::{builtin_registry, BUILTIN_MANIFEST_ID};
+pub use builtins::{
+    builtin_registry, theme_contributions, theme_set_from_contributions, BUILTIN_MANIFEST_ID,
+};
 pub use capability::{Capability, GrantSet};
 pub use error::{
-    CapabilityDenied, HostError, ManifestError, ManifestWarning, RegistryError, TrapKind,
+    CapabilityDenied, ContributionWarning, HostError, ManifestError, ManifestWarning,
+    RegistryError, TrapKind,
 };
 pub use host::{
     build_engine, build_linker, DenialLog, ExtensionHost, ExtensionHostBuilder, HostEdit,

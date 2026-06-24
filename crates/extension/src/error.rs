@@ -136,6 +136,31 @@ pub enum ManifestWarning {
     },
 }
 
+/// A non-fatal finding from loading contributions into live Phase-5 state. The load always still
+/// returns usable state; a warning records what was skipped or degraded (the binary prints these
+/// to stderr — never aborts boot), mirroring [`lini_config::ConfigWarning`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ContributionWarning {
+    /// A contributed theme's scope table failed to parse; the theme was skipped. The same friendly
+    /// shape as `lini_config::ConfigWarning::UserThemeParse`, since both paths share `parse_theme`.
+    #[error("contributed theme {name:?} could not be parsed and was ignored: {message}")]
+    ThemeParse {
+        /// The theme name that failed.
+        name: String,
+        /// The parse error message.
+        message: String,
+    },
+    /// A contributed command's `when` clause failed to parse; the command was registered with no
+    /// `when` guard (degraded to always-available) rather than dropped.
+    #[error("contributed command {id:?} has an invalid `when` clause, treated as always-available: {message}")]
+    CommandWhenParse {
+        /// The command id whose `when` failed.
+        id: String,
+        /// The parse error message.
+        message: String,
+    },
+}
+
 /// A fatal error ingesting a manifest into the contribution registry.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RegistryError {
@@ -259,6 +284,33 @@ mod tests {
         };
         assert!(w3.to_string().contains("displayName"));
         assert!(w3.to_string().contains("default"));
+    }
+
+    #[test]
+    fn contribution_warnings_render_friendly_and_carry_their_id() {
+        let t = ContributionWarning::ThemeParse {
+            name: "dark".to_string(),
+            message: "invalid color literal \"nope\"".to_string(),
+        };
+        let s = t.to_string();
+        assert!(s.contains("dark"), "theme name surfaced: {s}");
+        assert!(s.contains("ignored"), "skip is communicated: {s}");
+        assert!(s.contains("invalid color"), "cause surfaced: {s}");
+
+        let c = ContributionWarning::CommandWhenParse {
+            id: "x.bad".to_string(),
+            message: "unexpected token".to_string(),
+        };
+        let s = c.to_string();
+        assert!(s.contains("x.bad"), "command id surfaced: {s}");
+        assert!(
+            s.contains("always-available"),
+            "degrade-not-drop is communicated: {s}"
+        );
+
+        // Clone + Eq hold (collected into a Vec, compared in tests).
+        assert_eq!(t.clone(), t);
+        assert_ne!(t, c);
     }
 
     #[test]

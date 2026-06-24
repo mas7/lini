@@ -32,8 +32,12 @@ not listed stays private.
 - **Crate guard:** `CRATE_NAME: &str` — the package name (`"lini-extension"`), used by the
   governance smoke test and diagnostics. **(SHIPPED in this task.)**
 - **Errors / warnings** (`error`): `ManifestError`, `ManifestWarning`, `RegistryError`, `HostError`,
-  `CapabilityDenied`. Typed `thiserror` enums/struct; a malformed manifest, a denied capability, or a
-  guest trap is a *value*, never an abort. **(Stub shipped this task; variants grow with H2/H4/H6.)**
+  `CapabilityDenied`, `ContributionWarning`. Typed `thiserror` enums/struct; a malformed manifest, a
+  denied capability, or a guest trap is a *value*, never an abort. `ContributionWarning`
+  (`ThemeParse` / `CommandWhenParse`) mirrors `lini_config::ConfigWarning` for the
+  populate-into-live-state bridge — a malformed theme is skipped + warned, a malformed command
+  `when` degrades to always-available + warned; both non-fatal. **(Stub shipped this task; variants
+  grow with H2/H4/H6 + B4/B5.)**
 - **Manifest** (`manifest`): `Manifest`, `Contributions`, and the per-contribution descriptors;
   `Manifest::parse(&str) -> Result<(Manifest, Vec<ManifestWarning>), ManifestError>`.
 - **Registry** (`registry`): `Registry`, `PrecedenceTier`. **(SHIPPED in H7; registration-order +
@@ -57,6 +61,15 @@ not listed stays private.
   can replace one by key while a `Fallback` contribution can never shadow a built-in. Panic-free: the
   built-in set has no same-tier key collision, so the ingest is infallible by construction (the
   `Result` is matched, never `unwrap`/`expect`).
+- **Populate bridge** (`builtins::populate`):
+  `theme_set_from_contributions(&[ThemeContribution]) -> (ThemeSet, Vec<ContributionWarning>)`
+  (re-exported at the crate root alongside `theme_contributions`). **(SHIPPED in B4.)** Builds a
+  live `lini_config::ThemeSet` FROM theme contributions onto `ThemeSet::empty()`, re-serializing each
+  scope to the TOML shape `lini_config::parse_theme` consumes (quoted scope keys so dotted names stay
+  literal; modifier scopes use the `{ fg, … }` table form) and running it through that SAME parser —
+  one parser, one warning shape across the contribution path and the user-`[themes]` path. A
+  malformed scope is skipped with `ContributionWarning::ThemeParse`; total, never panics. The
+  command half (`command_registry_from_contributions`) lands in B5.
 - **Activation** (`activation`): `ActivationEvent`, `ActivationTrigger`, `ActivationSet`. **(SHIPPED
   in H4.)** Parses the manifest's raw `activation_events` (degrades on unknown/malformed, never
   panics) and matches a runtime trigger to the extensions it lazily activates (once-only); the

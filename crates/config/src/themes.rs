@@ -31,8 +31,24 @@ impl ThemeSet {
         Self { themes }
     }
 
-    /// Insert (or overwrite) a theme by name.
-    pub(crate) fn insert(&mut self, name: String, theme: Theme) {
+    /// Construct an EMPTY [`ThemeSet`] — no bundled themes. Used when the themes are supplied
+    /// entirely by the contribution registry (the `lini-extension` bridge populates them via
+    /// [`insert`](Self::insert)), so the bundled themes are not loaded twice. `bundled()` remains
+    /// for `lini_config`'s own non-registry path.
+    ///
+    /// The bridge inserts every contributed theme (including `dark`/`light`) before any
+    /// [`resolve`](Self::resolve), so the dark-fallback invariant `resolve` relies on is restored by
+    /// the populate step.
+    pub fn empty() -> Self {
+        Self {
+            themes: BTreeMap::new(),
+        }
+    }
+
+    /// Insert (or overwrite) a theme by name. `pub` so the contribution bridge in `lini-extension`
+    /// can populate the set from registry contributions through the same path as the user-`[themes]`
+    /// loader.
+    pub fn insert(&mut self, name: String, theme: Theme) {
         self.themes.insert(name, theme);
     }
 
