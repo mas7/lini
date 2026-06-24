@@ -140,6 +140,10 @@ impl GrantSet {
     ///
     /// `Ok` if a granted glob matches; else a [`CapabilityDenied`] naming the refused `import`
     /// (e.g. `"read-file"`) and the path-scoped capability label `fs:read:<path>`.
+    ///
+    /// `path` is assumed to be host-canonicalized and traversal-free (no `..` components): this is a
+    /// suffix/shape matcher, not a path-safety boundary. The host MUST canonicalize and reject
+    /// traversal before calling — never pass a raw guest-supplied path here.
     pub fn check_fs_read(&self, import: &str, path: &str) -> Result<(), CapabilityDenied> {
         let ok = self
             .granted
@@ -160,8 +164,9 @@ impl GrantSet {
     }
 
     /// Build a [`CapabilityDenied`] naming the refused host `import` and the needed `capability`.
+    /// The extension identity is not carried in the denial value — the host reads it via
+    /// [`extension_id`](Self::extension_id) when logging.
     fn deny(&self, import: &str, capability: String) -> CapabilityDenied {
-        let _ = &self.ext_id; // retained for diagnostics via `extension_id`; not in the denial value.
         CapabilityDenied {
             import: import.to_string(),
             capability,
