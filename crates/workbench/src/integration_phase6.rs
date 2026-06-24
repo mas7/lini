@@ -1,14 +1,27 @@
-//! Phase-6 extension-host definition-of-done gate (design §4.6).
+//! Phase-6 extension-host definition-of-done gate (design §4).
 //!
-//! The acceptance proof for the "built-ins are contributions too" change: the themes and commands
-//! present AFTER the registry-driven populate are byte-for-byte the same as the pre-change oracle.
-//! The pure-state portion (theme/command parity) lives as headless `lini-extension` unit tests
-//! (`no_theme_drift_vs_bundled_oracle` / `no_command_drift_vs_handwritten_oracle`); THIS gate pins
-//! the END-TO-END property: an assembled `Workbench`, constructed through the registry-injected
-//! `new_with_registry` seam the binary uses, lists the same always-available built-ins as before —
-//! and the editor-gated ones stay absent with no focus context (no `when` drift).
+//! The Phase-6 DoD is proven across two headless gates; this module holds the `workbench` half.
+//! The reconciled §4 coverage map:
 //!
-//! As in the other Phase-6/5.1 gates this runs in the NORMAL `cargo xtask check` (it asserts
+//! - **§4 items 4–5 — word-count pipeline through the REAL host + sandbox limits.** Proven by
+//!   `crates/extension/tests/host_integration.rs`, which drives the real `word_count` and
+//!   `spin-and-grow` wasm components built by `cargo xtask build-fixtures`: activate → `read-text`
+//!   (capability-gated host import) → `set-status-item` = "5 words", `fs` access default-denied
+//!   (never touches the real filesystem), an epoch-deadline interrupt on a spinning guest, and a
+//!   linear-memory cap denial on an over-growing guest. (Not re-driven here — there is no live
+//!   extension-host mount in the running editor; extensions are proven headlessly.)
+//! - **§4 item 6 — built-ins are contributions too, zero drift.** `built_ins_as_contributions_no_drift`
+//!   (this module): an assembled `Workbench` built through the registry-injected `new_with_registry`
+//!   seam the binary uses lists the same always-available built-ins as the pre-change oracle, and the
+//!   editor-gated ones stay absent with no focus context (no `when` drift). The pure-state theme/
+//!   command parity lives as headless `lini-extension` unit tests
+//!   (`no_theme_drift_vs_bundled_oracle` / `no_command_drift_vs_handwritten_oracle`).
+//! - **§4 items 7–8 — status bar + ⌘F, and AccessKit roles.** The C10 flows in this module:
+//!   `status_bar_shows_cursor_language_and_contributed_item` (cursor/language + a host-contributed
+//!   `set-status-item` sink), `cmd_f_finds_in_active_buffer_with_count` (buffer-local find/next),
+//!   and `chrome_a11y_roles_present` (the role roster every chrome surface honors).
+//!
+//! As in the other Phase-6/5.1 gates this module runs in the NORMAL `cargo xtask check` (it asserts
 //! internal state via the crate's `#[cfg(test)]` accessors, never pixels) and never starts the live
 //! fs/config watcher.
 

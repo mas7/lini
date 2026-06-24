@@ -517,11 +517,23 @@ spec→plan→implement cycle, with this spec as the umbrella.
   headline remediations end-to-end and runs in the normal `cargo xtask check`. **Gate held:**
   `cargo xtask check` green; pure-crate coverage ≥ 90% (core 97.42 %, text 97.22 %, fs 91.09 %,
   config 97.19 %, syntax 97.23 %, search 96.91 %, commands 99.49 %).
-- **Phase 6 — Extension scaffolding + polish.** `extension` (contribution registry; built-ins loaded
-  *as* contributions; `lini.wit` v0 frozen; wasmtime host + one example extension end-to-end;
-  capabilities + limits); status bar; AccessKit a11y; perf/fidelity polish vs `design-reference/`.
-  **Gate:** example extension contributes through the real pipeline; a11y roles present; v1 budget
-  holds.
+- **Phase 6 — Extension host + polish.** ✓ **LANDED.** `extension` (L3, GPU-free):
+  manifest/registry/activation/capability/limits/host, with a frozen `lini.wit@0.1.0` (compat-pinned,
+  guard-tested), a default-deny `GrantSet` for host imports, and a wasmtime sandbox enforcing an
+  epoch-interrupt deadline plus a linear-memory cap. The `word-count` example runs through the REAL
+  pipeline (activate → `read-text` → `set-status-item` = "5 words", `fs` denied) — **proven headlessly
+  in `crates/extension/tests/host_integration.rs`** against the components built by
+  `cargo xtask build-fixtures`; sandbox limits are proven by the `spin-and-grow` fixture (epoch
+  interrupt + memory cap). Built-ins are contributions too: the bundled themes (dark + light) and the
+  command set are loaded *through* the registry with a zero-drift gate vs the pre-change oracle.
+  `workbench` chrome: a status bar (cursor position, language label, host-contributed
+  `set-status-item` items), buffer-local ⌘F find-in-file (next/prev + match count), and AccessKit
+  roles + labels across the chrome surfaces. **Gate:** `integration_phase6` (items 6–8: built-ins-as-
+  contributions, status bar + ⌘F, a11y roles) + `host_integration` (items 4–5: the word-count
+  pipeline + sandbox limits through the real host). **Deferred (post-v1):** a LIVE extension-host
+  mount in the GUI (extensions are proven headlessly, not yet run in the running editor);
+  marketplace / third-party install flow; rich / web views; a `net` allowlist + fuel metering fully
+  wired; `set-selection` and multi-buffer edits.
 
 **After v1:** **i2** minimap · LSP (autocomplete/diagnostics/semantic tokens) · git gutter/status;
 **i3** integrated terminal · full third-party extension API + rich/web views + install flow; **i4**

@@ -3,7 +3,7 @@
 Lini is a native, GPU-rendered, open-source IDE written in Rust — built as a reference masterpiece
 for performance, structure, and extensibility.
 
-> **Status:** Phases 0–5 shipped + Phase 5.1 review remediation landed — governance scaffold →
+> **Status:** Phases 0–6 shipped + Phase 5.1 review remediation landed — governance scaffold →
 > `core`/`text` editor core → hardening → GPU shell → syntax highlighting → workspace/explorer/files
 > → **search, commands, and customization** (`search` L2: ripgrep content engine + `nucleo` fuzzy
 > matcher, gitignore-aware, epoch-superseded; `commands` L2: command registry + data-driven layered
@@ -15,7 +15,16 @@ for performance, structure, and extensibility.
 > UI-thread allocation breaches); `bytes_shaped` work probe + degraded long-line shaping; cold-start
 > instrumentation; `editor::diag` logging facade; fs disk-seam name validation + keymap-path
 > confinement; `compose`/`map_pos` + quick_open-epoch correctness fixes; reload collapsed to one
-> `reconcile_config` path; in-crate DoD gate (7 tests, runs in `cargo xtask check`). Run it:
+> `reconcile_config` path; in-crate DoD gate (7 tests, runs in `cargo xtask check`). **Phase 6**
+> (extension host + chrome polish): a GPU-free `extension` (L3) crate —
+> manifest/registry/activation/capability/limits/host — with a frozen `lini.wit@0.1.0`
+> (compat-pinned), a default-deny capability `GrantSet`, and a wasmtime sandbox enforcing an
+> epoch-interrupt deadline + linear-memory cap; built-ins (dark/light themes + the command set) are
+> loaded *as* contributions through the registry with a zero-drift gate; the `word-count` example
+> dogfoods the real pipeline (activate → read-text → set-status-item, `fs` denied) — proven via the
+> headless `host_integration` test (built by `cargo xtask build-fixtures`), **not yet live-mounted in
+> the running GUI**; `workbench` chrome adds a status bar (cursor/language + contributed items),
+> buffer-local ⌘F find-in-file, and AccessKit roles + labels. Run it:
 > `cargo run -p lini [folder|file]` (requires full Xcode, or build with
 > `--features lini-editor/runtime_shaders` for a non-Xcode environment). v1 builds a fast editor,
 > file explorer, and project-wide search with Tree-sitter highlighting, a command palette, a
