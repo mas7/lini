@@ -27,8 +27,11 @@ perf-probe = []
 [dev-dependencies]
 gpui          = { workspace = true, features = ["test-support"] }
 lini-text     = { path = "../text" }
-lini-commands = { path = "../commands" }
-lini-fs       = { path = "../fs" }
+# Enable the editor's `perf-probe` feature for the TEST build only (mirrors gpui's
+# `test-support` dev-dep above): the in-crate Phase-5.1 DoD gate reads the editor work
+# probe `lini_editor::bytes_shaped` through the real `EditorView` draw path. Dev-deps
+# never enter a downstream release graph, so the probe stays compiled OUT in release.
+lini-editor   = { path = "../editor", features = ["perf-probe"] }
 proptest      = { workspace = true }
 tempfile      = "3"
 # Used ONLY by the Phase-5 DoD gate (`integration_phase5.rs`) as an INDEPENDENT

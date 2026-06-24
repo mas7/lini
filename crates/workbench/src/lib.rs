@@ -26,6 +26,14 @@ mod integration;
 #[cfg(test)]
 mod integration_phase5;
 
+/// Phase-5.1 review-remediation definition-of-done gate (design §4 items 3,4,8; §6): the six
+/// *headline* security/perf/correctness remediations exercised end-to-end through the assembled
+/// [`Workbench`] (or the real cross-crate seam), asserting internal state via the crate's
+/// `#[cfg(test)]` accessors. In-crate (not `tests/`) for the same reason as [`integration`] — and
+/// so it runs in the NORMAL `cargo xtask check` (the perf probes are `cfg(any(test, perf-probe))`).
+#[cfg(test)]
+mod integration_phase5_1;
+
 pub use async_query::{DebounceToken, QueryEpoch};
 pub use buffer_store::{BufferStore, WorkbenchError};
 pub use commands_setup::{build_dispatch_table, build_registry, DispatchTable, PaletteAction};

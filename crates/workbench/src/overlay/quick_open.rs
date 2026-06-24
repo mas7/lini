@@ -262,6 +262,18 @@ impl QuickOpen {
         self.overlay.update(cx, |ov, cx| ov.set_items(items, cx));
         true
     }
+
+    /// Advance the host candidate epoch and return the new value (test-only seam).
+    ///
+    /// The `candidate_epoch` field is private to this module; the Phase-5.1 DoD gate
+    /// (a sibling `#[cfg(test)]` module) advances it through this accessor to drive
+    /// [`install_candidates`](Self::install_candidates) with an explicit stale vs current
+    /// epoch — proving the superseded-build drop is CONSULTED (D2), exactly as the in-module
+    /// `quick_open_drops_superseded_candidate_build` test does via the private field.
+    #[cfg(test)]
+    pub(crate) fn advance_candidate_epoch(&self) -> u64 {
+        self.candidate_epoch.advance()
+    }
 }
 
 impl EventEmitter<PickerEvent<QuickOpenKey>> for QuickOpen {}
