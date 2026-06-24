@@ -3,6 +3,7 @@
 mod bench;
 mod commit_lint;
 mod coverage;
+mod fixtures;
 mod new_crate;
 mod perf;
 mod preflight;
@@ -57,13 +58,14 @@ fn main() -> ExitCode {
         }
         Some("bench") => bench::run(),
         Some("perf") => perf::run(),
+        Some("build-fixtures") => fixtures::run(),
         Some(other) => {
             eprintln!("xtask: unknown subcommand `{other}`");
             ExitCode::FAILURE
         }
         None => {
             eprintln!(
-                "usage: cargo xtask <preflight|check|new-crate|book|commit-lint|coverage|bench|perf>"
+                "usage: cargo xtask <preflight|check|new-crate|book|commit-lint|coverage|bench|perf|build-fixtures>"
             );
             ExitCode::FAILURE
         }
