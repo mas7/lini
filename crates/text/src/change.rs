@@ -322,9 +322,11 @@ impl ChangeSet {
     }
 
     /// Whether these sections satisfy the well-formedness invariant `replace`/`compose` maintain:
-    /// no two consecutive sections of the same kind (they would have been merged), and at most one
-    /// `Insert` per old offset (an `Insert` is never directly followed by another `Insert`). Used
-    /// to assert the algebra's output and to gate any future checked builder.
+    /// no two consecutive sections of the same kind (they would have been merged), at most one
+    /// `Insert` per old offset (an `Insert` is never directly followed by another `Insert`), and a
+    /// co-located `Insert` always precedes its `Remove` (a `Remove` directly after an `Insert` is
+    /// rejected). That last ordering is the precondition [`ChangeSet::map_pos`] relies on for
+    /// bias correctness. Used to assert the algebra's output and to gate any future checked builder.
     // Only consumed by tests today; allow dead_code in the lib build so `-D warnings` stays green.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_well_formed(&self) -> bool {
@@ -344,6 +346,11 @@ impl ChangeSet {
                         | (Section::Insert(_), Section::Insert(_))
                 );
                 if same_kind {
+                    return false;
+                }
+                // A co-located Insert must precede its Remove, never follow it: an Insert
+                // directly after a Remove is the ill-formed ordering `map_pos` forbids.
+                if matches!((p, sec), (Section::Remove(_), Section::Insert(_))) {
                     return false;
                 }
             }
@@ -403,6 +410,19 @@ fn push_section(out: &mut Vec<Section>, sec: Section) {
         },
         Section::Insert(s) => match out.last_mut() {
             Some(Section::Insert(t)) => t.push_str(&s),
+            // Canonicalize Insert-before-Remove: a co-located Insert must precede its Remove
+            // (the `map_pos` precondition). If the tail is a Remove, splice the Insert ahead of
+            // it, merging with an Insert that may already sit before that Remove.
+            Some(Section::Remove(_)) => {
+                let removed = out.pop();
+                match out.last_mut() {
+                    Some(Section::Insert(t)) => t.push_str(&s),
+                    _ => out.push(Section::Insert(s)),
+                }
+                if let Some(r) = removed {
+                    out.push(r);
+                }
+            }
             _ => out.push(Section::Insert(s)),
         },
     }
@@ -825,6 +845,140 @@ mod tests {
             let bad_old = left.new_len() + extra;
             let right = ChangeSet::replace(bad_old, 0..0, "q").unwrap();
             prop_assert!(left.compose(right).is_err());
+        }
+    }
+
+    #[test]
+    fn compose_canonicalizes_insert_before_remove() {
+        // Doc "abc" (3 bytes).
+        // Change a removes byte 1 ("b"): replace(3, 1..2, "") = Keep(1), Remove(1), Keep(1).
+        //   New mid-doc "ac" (2 bytes).
+        // Change b inserts "Y" at mid-offset 1: replace(2, 1..1, "Y") = Keep(1), Insert("Y"), Keep(1).
+        // The inserted "Y" and a's pending Remove(1) are co-located at old offset 1. The
+        // documented map_pos precondition requires the Insert to precede the co-located Remove.
+        // Before the fix, compose flushed a's pending Remove ahead of b's Insert, emitting
+        // Keep(1), Remove(1), Insert("Y"), Keep(1) — Remove BEFORE Insert.
+        let a = ChangeSet::replace(3, 1..2, "").unwrap();
+        let b = ChangeSet::replace(2, 1..1, "Y").unwrap();
+        let composed = a.compose(b).unwrap();
+        assert_eq!(
+            composed.sections,
+            vec![
+                Section::Keep(1),
+                Section::Insert("Y".into()),
+                Section::Remove(1),
+                Section::Keep(1),
+            ],
+            "compose must canonicalize Insert before the co-located Remove"
+        );
+        // The strengthened well-formedness invariant must now accept this and reject the
+        // Remove-before-Insert ordering.
+        assert!(composed.is_well_formed());
+        let ill_formed = ChangeSet {
+            sections: vec![
+                Section::Keep(1),
+                Section::Remove(1),
+                Section::Insert("Y".into()),
+                Section::Keep(1),
+            ],
+        };
+        assert!(
+            !ill_formed.is_well_formed(),
+            "a Remove directly followed by a co-located Insert is ill-formed"
+        );
+    }
+
+    /// The composed sections with leading/trailing `Keep` stripped. Returns `None` if the
+    /// remaining middle is anything other than a single contiguous edit region (so a disjoint
+    /// two-region edit is excluded — its old→new transform is not a single `replace`).
+    fn single_edit_region(c: &ChangeSet) -> Option<&[Section]> {
+        let mut secs = c.sections.as_slice();
+        if let Some(Section::Keep(_)) = secs.first() {
+            secs = &secs[1..];
+        }
+        if let Some(Section::Keep(_)) = secs.last() {
+            secs = &secs[..secs.len() - 1];
+        }
+        // A single edit region has no interior Keep.
+        if secs.iter().any(|s| matches!(s, Section::Keep(_))) {
+            return None;
+        }
+        Some(secs)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+        /// For arbitrary composable change-set pairs, the composed output passes the
+        /// STRENGTHENED `is_well_formed` (no consecutive same-kind, at most one Insert per
+        /// old offset, AND Insert-before-Remove ordering).
+        #[test]
+        fn compose_output_is_well_formed(
+            doc in "[a-z]{0,30}",
+            s1 in 0usize..30, l1 in 0usize..6, ins1 in "[a-z]{0,4}",
+            s2 in 0usize..30, l2 in 0usize..6, ins2 in "[a-z]{0,4}",
+        ) {
+            let len0 = doc.len();
+            let a = ChangeSet::replace(len0, s1.min(len0)..(s1 + l1).min(len0), &ins1).unwrap();
+            let r1: String = a.apply(&Rope::from_str(&doc)).unwrap().chunks().collect();
+            let len1 = r1.len();
+            let b = ChangeSet::replace(len1, s2.min(len1)..(s2 + l2).min(len1), &ins2).unwrap();
+            let composed = a.compose(b).unwrap();
+            prop_assert!(
+                composed.is_well_formed(),
+                "compose produced an ill-formed change-set: {:?}", composed
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+        /// `map_pos` through a COMPOSED change-set equals `map_pos` through the equivalent
+        /// SINGLE `replace`, at every offset and both biases. The single replace is an
+        /// INDEPENDENT oracle: it is rebuilt from the composed change's edited byte range and
+        /// the applied new document — it never calls `compose`, and by construction can never
+        /// emit Remove-before-Insert. Cases whose composition is a disjoint two-region edit
+        /// (not expressible as one `replace`) are skipped via `prop_assume!`.
+        #[test]
+        fn compose_map_pos_matches_single_replace_oracle(
+            doc in "[a-z]{0,30}",
+            s1 in 0usize..30, l1 in 0usize..6, ins1 in "[a-z]{0,4}",
+            s2 in 0usize..30, l2 in 0usize..6, ins2 in "[a-z]{0,4}",
+        ) {
+            let len0 = doc.len();
+            let a = ChangeSet::replace(len0, s1.min(len0)..(s1 + l1).min(len0), &ins1).unwrap();
+            let r1: String = a.apply(&Rope::from_str(&doc)).unwrap().chunks().collect();
+            let len1 = r1.len();
+            let b = ChangeSet::replace(len1, s2.min(len1)..(s2 + l2).min(len1), &ins2).unwrap();
+            let composed = a.compose(b).unwrap();
+
+            // Only compare when the composition is a single contiguous edit region: then it is
+            // exactly one `replace(old_len, start..old_end, new_region)`.
+            prop_assume!(single_edit_region(&composed).is_some());
+
+            // Independent oracle: rebuild that single replace from the edited byte range and the
+            // applied new document — no reference to `compose`.
+            let new_doc: String = composed.apply(&Rope::from_str(&doc)).unwrap().chunks().collect();
+            let (start, old_end, new_end) = composed.edited_byte_range();
+            let oracle = ChangeSet::replace(len0, start..old_end, &new_doc[start..new_end]).unwrap();
+
+            // The oracle must be the same old→new transform.
+            prop_assert_eq!(oracle.old_len(), composed.old_len());
+            prop_assert_eq!(oracle.new_len(), composed.new_len());
+
+            for p in 0..=len0 {
+                prop_assert_eq!(
+                    composed.map_pos(p, Bias::Left),
+                    oracle.map_pos(p, Bias::Left),
+                    "Left-bias map_pos diverges at p={} (composed {:?} vs oracle {:?})",
+                    p, composed, oracle
+                );
+                prop_assert_eq!(
+                    composed.map_pos(p, Bias::Right),
+                    oracle.map_pos(p, Bias::Right),
+                    "Right-bias map_pos diverges at p={} (composed {:?} vs oracle {:?})",
+                    p, composed, oracle
+                );
+            }
         }
     }
 
