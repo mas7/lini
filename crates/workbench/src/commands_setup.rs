@@ -31,7 +31,7 @@
 
 use std::collections::HashMap;
 
-use lini_commands::{Command, CommandId, CommandRegistry, WhenClause};
+use lini_commands::{CommandId, CommandRegistry};
 
 // ── Command ids (named constants — no magic strings) ─────────────────────────
 
@@ -66,52 +66,25 @@ pub const CMD_EXPLORER_DELETE: &str = "explorer.delete";
 ///
 /// Registration order defines the default palette ordering (always-available
 /// workbench commands first, then splits/pane, then editor-gated, then explorer).
+///
+/// This is a thin shim over the extension crate's built-in command contributions
+/// ([`command_contributions`] → [`command_registry_from_contributions`]) so the running
+/// editor's palette metadata flows *through* the contribution registry. The `CMD_*` id
+/// constants and [`build_dispatch_table`] remain the workbench's source of truth for
+/// dispatch; only the registry *metadata* (id, title, `when`) now comes from contributions.
+///
+/// [`command_contributions`]: lini_extension::builtins::command_contributions
+/// [`command_registry_from_contributions`]: lini_extension::builtins::command_registry_from_contributions
 pub fn build_registry() -> CommandRegistry {
-    let mut r = CommandRegistry::new();
-
-    // ── Workbench-level (always available) ────────────────────────────────────
-    r.register(Command::always(CMD_SAVE_FILE, "Save File"));
-    r.register(Command::always(CMD_TOGGLE_SIDEBAR, "Toggle Sidebar"));
-    r.register(Command::always(CMD_QUICK_OPEN, "Quick Open\u{2026}"));
-    r.register(Command::always(
-        CMD_COMMAND_PALETTE,
-        "Command Palette\u{2026}",
-    ));
-    r.register(Command::always(CMD_FOCUS_SEARCH, "Search in Files"));
-
-    // ── Splits / pane (always available) ─────────────────────────────────────
-    r.register(Command::always(CMD_SPLIT_RIGHT, "Split Right"));
-    r.register(Command::always(CMD_SPLIT_DOWN, "Split Down"));
-    r.register(Command::always(CMD_CLOSE_PANE, "Close Pane"));
-    r.register(Command::always(CMD_CLOSE_ACTIVE_TAB, "Close Tab"));
-
-    // ── Editor (only when an editor pane is focused) ──────────────────────────
-    //
-    // Undo and Redo are genuinely "invoke by name" commands (reversible edits) worth
-    // surfacing. The raw cursor-motion primitives (MoveLeft, MoveRight …) and insertion
-    // primitives are keystroke-only — see module-level documentation. SelectAll / Copy /
-    // Paste / Cut do not exist as editor actions in this phase (no clipboard layer yet),
-    // so they are intentionally excluded.
-    let editor_focused = WhenClause::Key("editorFocused".into());
-    r.register(Command::when(
-        CMD_EDITOR_UNDO,
-        "Undo",
-        editor_focused.clone(),
-    ));
-    r.register(Command::when(
-        CMD_EDITOR_REDO,
-        "Redo",
-        editor_focused.clone(),
-    ));
-
-    // ── Explorer (always available — works on the currently selected entry) ───
-    // Modal operations (New File, New Folder, Rename) are intentionally excluded:
-    // they require a follow-up name-input dialog to be useful and cannot be dispatched
-    // as one-shot actions. Delete is included because it acts on the selected entry
-    // immediately, matching the behavior of the Delete key in the Explorer panel.
-    r.register(Command::always(CMD_EXPLORER_DELETE, "Delete Selected"));
-
-    r
+    let (registry, warnings) = lini_extension::builtins::command_registry_from_contributions(
+        &lini_extension::builtins::command_contributions(),
+    );
+    for w in &warnings {
+        // Built-in contributions are statically valid; a warning here is a build-time regression.
+        debug_assert!(false, "built-in command contribution warning: {w}");
+        eprintln!("[lini-workbench] built-in command contribution warning: {w}");
+    }
+    registry
 }
 
 // ── Dispatch table ─────────────────────────────────────────────────────────────
@@ -204,6 +177,38 @@ mod tests {
     use lini_commands::{context::keys, ContextKeys};
 
     use super::*;
+
+    // ── Registry: backed by the contribution registry (shim parity) ─────────────
+
+    /// `build_registry` is now a thin shim over the extension crate's built-in command
+    /// contributions. This freezes the exact `(id, title, when.is_some())` rows in order so
+    /// the contribution-backed path stays byte-for-byte identical to the hand-written set it
+    /// replaced — any drift (added/removed/reordered/retitled command) trips this test.
+    #[test]
+    fn build_registry_is_backed_by_contributions_unchanged() {
+        let reg = build_registry();
+        let rows: Vec<(&str, &str, bool)> = reg
+            .all()
+            .map(|c| (c.id.as_str(), c.title.as_str(), c.when.is_some()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("workbench.saveFile", "Save File", false),
+                ("workbench.toggleSidebar", "Toggle Sidebar", false),
+                ("workbench.quickOpen", "Quick Open\u{2026}", false),
+                ("workbench.commandPalette", "Command Palette\u{2026}", false),
+                ("workbench.focusSearch", "Search in Files", false),
+                ("splits.splitRight", "Split Right", false),
+                ("splits.splitDown", "Split Down", false),
+                ("splits.closePane", "Close Pane", false),
+                ("pane.closeActiveTab", "Close Tab", false),
+                ("editor.undo", "Undo", true),
+                ("editor.redo", "Redo", true),
+                ("explorer.delete", "Delete Selected", false),
+            ],
+        );
+    }
 
     // ── Registry: basic completeness ────────────────────────────────────────────
 

@@ -114,7 +114,14 @@ pub struct Workbench {
 }
 
 impl Workbench {
-    /// Construct a new `Workbench` rooted at `root`.
+    /// Construct a `Workbench` with an explicitly-injected command registry.
+    ///
+    /// The registry carries the palette's command *metadata* (id, title, `when`). The binary
+    /// builds it from the contribution registry at boot (see `crates/lini/src/main.rs`) so the
+    /// running editor's palette flows *through* the contribution registry; [`Workbench::new`]
+    /// delegates here with the built-in set ([`build_registry`]), so tests and the binary share
+    /// one construction path. The GPUI [`DispatchTable`] is unaffected — it is always built from
+    /// the workbench's own `CMD_*` constants via [`build_dispatch_table`].
     ///
     /// # Provider sharing
     ///
@@ -131,9 +138,10 @@ impl Workbench {
     ///
     /// The subscription to [`ExplorerEvent::OpenPath`] is stored in `_subscriptions`
     /// to prevent it from being silently dropped.
-    pub fn new(
+    pub fn new_with_registry(
         provider: Arc<dyn FileSystemProvider>,
         root: PathBuf,
+        command_registry: CommandRegistry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -169,7 +177,8 @@ impl Workbench {
         for err in &keymap_errors {
             lini_editor::diag::error("keymap parse during Workbench::new", err);
         }
-        let command_registry = build_registry();
+        // `command_registry` is injected (see `new_with_registry` doc); the dispatch table is
+        // always built from the workbench's own `CMD_*` constants — its source never moves.
         let dispatch_table = build_dispatch_table();
 
         // Step 6: wire ExplorerEvent::OpenPath → SplitView::open_in_focused.
@@ -319,6 +328,22 @@ impl Workbench {
             initial_focus_done: false,
             workspace_config_dir: None,
         }
+    }
+
+    /// Construct a new `Workbench` rooted at `root` with the built-in command registry.
+    ///
+    /// A thin convenience over [`Workbench::new_with_registry`] that injects [`build_registry`]
+    /// (the contribution-backed built-in set). The binary uses `new_with_registry` directly to
+    /// pass a registry derived from the live contribution registry; tests use this. See
+    /// [`Workbench::new_with_registry`] for the construction details (provider sharing, root
+    /// expansion, event subscriptions).
+    pub fn new(
+        provider: Arc<dyn FileSystemProvider>,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_registry(provider, root, build_registry(), window, cx)
     }
 
     // ── Reactive ContextKeys ─────────────────────────────────────────────────────

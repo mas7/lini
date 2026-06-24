@@ -121,12 +121,11 @@ Currently wired (Phase 4 + Phase 5 additions):
   in xtask, no Constitution edit — D1)
 - `lini-text` (L1 — `Transaction`, `Origin`; production dependency used in `BufferStore` and split-pane
   wiring; also a dev-dependency so integration tests under `tests/` can import it directly)
+- `lini-extension` (L3 — Phase 6 B6; `commands_setup::build_registry` is a thin shim over
+  `builtins::command_registry_from_contributions(&command_contributions())`, so the palette's
+  command metadata flows through the contribution registry — the GPUI `DispatchTable` is unchanged)
 - `gpui` (the GPU framework; pinned at workspace rev)
 - `gpui_platform` (platform abstractions; pinned at workspace rev)
-
-Permitted-but-not-yet-added (arrives in later phases):
-
-- `lini-extension` (L3 — Phase 6; replaces the `Panel` seam with the real contribution registry)
 
 ## Invariants
 
@@ -229,7 +228,9 @@ entity's view in every other pane to re-render. No explicit invalidation threadi
   They stay headlessly testable with no GPUI import.
 - Do NOT call `language_for_path` per-view. Call it once at open and store on the buffer-store
   entry. Two views of one file must use the same `LanguageId`.
-- Do NOT import `lini-extension` until Phase 6. Use the `Panel` trait seam until then.
+- `lini-extension` is wired (Phase 6 B6) ONLY as the metadata source for `build_registry`'s
+  contribution-backed shim. Do NOT route GPUI dispatch through it — the `DispatchTable` stays the
+  workbench's own source of truth, built from the `CMD_*` constants.
 - `lini-commands` and `lini-search` are now wired (Phase 5). Use them via the public surfaces
   documented in their own charters; do not bypass their APIs by calling internal helpers.
 - Do NOT abstract GPUI behind a god-wrapper (spec D5). Accept `Window`/`App`/`Entity` directly

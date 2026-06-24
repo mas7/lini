@@ -17,6 +17,7 @@ gpui_platform = { workspace = true }
 anyhow = { workspace = true }
 lini-core = { path = "../core" }
 lini-config = { path = "../config" }
+lini-extension = { path = "../extension" }
 lini-fs = { path = "../fs" }
 lini-workbench = { path = "../workbench" }
 

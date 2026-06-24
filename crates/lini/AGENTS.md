@@ -21,6 +21,9 @@ private helpers).
   duration into the pure `ColdStart` recorder at the binary edge — R3, informational only)
 - `lini-config` (L1 — `Config`, `DEFAULT_CONFIG_TOML`, `watch_existing`, `ConfigWatcher`; the
   binary loads the layered config at boot and starts the hot-reload watcher)
+- `lini-extension` (L3 — `builtins::{builtin_registry, theme_set_from_contributions,
+  command_registry_from_contributions}`; the binary builds the contribution registry once at
+  boot and derives the live `ThemeSet` + `CommandRegistry` from it — Phase 6 B6)
 - `lini-fs` (L1 — `LocalFs`, `FileSystemProvider`; the binary constructs the shared provider and
   passes it to `Workbench::new` and `Workbench::start_file_watcher`)
 - `lini-workbench` (L5 — `Workbench`, `default_keymap`, `default_keymap_with_user`; the binary mounts the full IDE shell)

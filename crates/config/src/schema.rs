@@ -182,6 +182,14 @@ impl Config {
         self.theme_set = set;
     }
 
+    /// Replace this config's theme set with one built from the contribution registry, returning
+    /// `self` for chaining. Used by the binary so `themes()` reflects the registry, not just the
+    /// bundled set. The active-theme name is re-validated lazily by `theme()` (dark fallback).
+    pub fn with_theme_set(mut self, set: ThemeSet) -> Self {
+        self.set_theme_set(set);
+        self
+    }
+
     /// Build a `Config` from an already-merged TOML table with friendly validation: unknown top-level
     /// keys are dropped with a warning, a known key of the wrong type degrades to its default with a
     /// warning, and the result is **always** a usable `Config`. Never panics.
