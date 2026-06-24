@@ -198,6 +198,12 @@ impl Element for ExplorerElement {
         None
     }
 
+    /// Reports `a11y_role() = Tree` so the explorer is an AccessKit tree landmark (spec §3.6,
+    /// [`crate::a11y::ChromeSurface::ExplorerTree`]).
+    fn a11y_role(&self) -> Option<gpui::Role> {
+        Some(gpui::Role::Tree)
+    }
+
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -510,5 +516,19 @@ mod tests {
             text.starts_with("  "),
             "file must start with two spaces, got {text:?}"
         );
+    }
+
+    /// The explorer element reports the AccessKit `Tree` role (spec §3.6 a11y roster). Pins the
+    /// custom-element half of the `ChromeSurface::ExplorerTree` contract.
+    #[test]
+    fn explorer_element_reports_tree_role() {
+        let el = ExplorerElement::new(
+            std::rc::Rc::new(Vec::new()),
+            0.0,
+            None,
+            std::rc::Rc::new(std::cell::Cell::new(1.0)),
+            std::rc::Rc::new(std::cell::Cell::new(0.0)),
+        );
+        assert_eq!(gpui::Element::a11y_role(&el), Some(gpui::Role::Tree));
     }
 }

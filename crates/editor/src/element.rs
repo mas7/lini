@@ -324,6 +324,12 @@ impl Element for EditorElement {
         None
     }
 
+    /// Reports `a11y_role() = TextInput` so the editor text area reads as an AccessKit text input
+    /// (spec §3.6; the `EditorTextArea` chrome-surface contract in `lini-workbench`'s a11y roster).
+    fn a11y_role(&self) -> Option<gpui::Role> {
+        Some(gpui::Role::TextInput)
+    }
+
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -862,6 +868,28 @@ mod tests {
         assert!(
             shaped >= 1,
             "a non-empty doc should shape at least one line"
+        );
+    }
+
+    /// The editor element reports the AccessKit `TextInput` role (spec §3.6 a11y roster). Pins the
+    /// custom-element half of the `EditorTextArea` chrome-surface contract.
+    #[gpui::test]
+    fn editor_element_reports_text_input_a11y_role(cx: &mut TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("hi\n"));
+        let el = EditorElement::new(
+            doc,
+            0.0,
+            std::rc::Rc::new(std::cell::Cell::new(1.0)),
+            None,
+            std::rc::Rc::new(lini_config::default_dark_theme()),
+            None,
+            None,
+            Vec::new(),
+        );
+        assert_eq!(
+            gpui::Element::a11y_role(&el),
+            Some(gpui::Role::TextInput),
+            "editor element must report the TextInput a11y role"
         );
     }
 

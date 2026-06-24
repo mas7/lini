@@ -391,9 +391,15 @@ impl StatusBarView {
 
 impl Render for StatusBarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::a11y::ChromeSurface;
         let model = std::rc::Rc::new(self.model.read(cx).clone());
+        // The status-bar container carries the AccessKit `Group` role + "Status bar" label (spec
+        // §3.6 roster); `.id("status-bar")` makes the role/label builders attach. The inner
+        // `StatusBarElement` also reports `Group` via `a11y_role` (complementary).
         div()
             .id("status-bar")
+            .role(ChromeSurface::StatusBar.role())
+            .aria_label(ChromeSurface::StatusBar.label())
             .h(Pixels::from(STATUS_BAR_HEIGHT_PX))
             .w_full()
             .px(Pixels::from(8.0))

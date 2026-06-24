@@ -1,5 +1,6 @@
 //! `lini-workbench` — see AGENTS.md for this crate's charter.
 
+pub mod a11y;
 pub mod async_query;
 pub mod buffer_store;
 pub mod commands_setup;
@@ -43,6 +44,7 @@ mod integration_phase5_1;
 #[cfg(test)]
 mod integration_phase6;
 
+pub use a11y::ChromeSurface;
 pub use async_query::{DebounceToken, QueryEpoch};
 pub use buffer_store::{BufferStore, WorkbenchError};
 pub use commands_setup::{build_dispatch_table, build_registry, DispatchTable, PaletteAction};

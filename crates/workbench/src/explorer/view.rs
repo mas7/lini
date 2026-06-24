@@ -786,7 +786,15 @@ impl Focusable for ExplorerView {
 
 impl Render for ExplorerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::a11y::ChromeSurface;
         div()
+            // The tree container carries the AccessKit `Tree` role + "Explorer" label (spec §3.6
+            // roster). `.id` makes the role/label builders attach (they live on
+            // `StatefulInteractiveElement`); the inner `ExplorerElement` also reports `Tree` via
+            // `a11y_role` (complementary).
+            .id("explorer-tree")
+            .role(ChromeSurface::ExplorerTree.role())
+            .aria_label(ChromeSurface::ExplorerTree.label())
             .size_full()
             .track_focus(&self.focus)
             .key_context("Explorer")
