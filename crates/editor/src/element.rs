@@ -876,18 +876,32 @@ mod tests {
         );
     }
 
-    // Pure clamp check mirroring the paint loop's contract: a selection/caret byte-column past the
-    // shaped prefix is clamped to the prefix length, never exceeding it. `x_for_index` clamps an
-    // out-of-range index to the line end on this gpui rev, so this models the same boundary.
+    // Pin the real `floor_char_boundary` clamp that the prepaint path uses on over-cap lines
+    // (R1 degraded shaping, master spec §5.4): the shaped prefix returned by
+    // `floor_char_boundary(s, MAX_SHAPED_BYTES)` must (1) not exceed MAX_SHAPED_BYTES,
+    // (2) land on a valid char boundary, and (3) be safely sliceable — exactly what the
+    // production path does at `element.rs` to obtain the prefix fed to `shape_line`.
+    // This test would FAIL if `floor_char_boundary` returned a mid-codepoint index (the
+    // `while !is_char_boundary` loop is the only thing preventing panic on slicing).
     #[test]
-    fn selection_span_columns_clamp_to_shaped_prefix() {
-        let prefix_len = MAX_SHAPED_BYTES;
-        let span_end = MAX_SHAPED_BYTES + 5_000;
-        let col = span_end.saturating_sub(0usize).min(prefix_len);
+    fn floor_char_boundary_clamps_selection_prefix_to_valid_boundary() {
+        // Build a multi-byte-codepoint string that crosses the MAX_SHAPED_BYTES cap.
+        // '€' is 3 bytes (U+20AC); padding with 5 000 extra bytes ensures the boundary
+        // can only be correct if the backward-scan loop fires.
+        let euro_count = (MAX_SHAPED_BYTES + 5_000) / '€'.len_utf8() + 1;
+        let s = "€".repeat(euro_count);
+        let end = super::floor_char_boundary(&s, MAX_SHAPED_BYTES);
+
         assert!(
-            col <= prefix_len,
-            "span column {col} must clamp to prefix {prefix_len}"
+            end <= MAX_SHAPED_BYTES,
+            "floor_char_boundary returned {end} which exceeds MAX_SHAPED_BYTES ({MAX_SHAPED_BYTES})"
         );
+        assert!(
+            s.is_char_boundary(end),
+            "floor_char_boundary returned {end} which is not a char boundary"
+        );
+        // The production slice — this panics if either invariant above is violated.
+        let _prefix = &s[..end];
     }
 
     // GPU-free gate (task 9): confirm that `selection_spans_for_row` is called for each visible row
