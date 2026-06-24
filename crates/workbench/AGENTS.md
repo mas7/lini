@@ -88,8 +88,15 @@ extension contribution registry (`lini-extension`, Phase 6).
   deferred to Phase 6 (D10). The `Panel` trait lives in `crates/workbench/src/panel.rs` and is the
   documented seam Phase 6 will replace.
 
-`EditorElement` and the internal projection helpers are crate-private. The `rows_realized` probe
-is not a release surface.
+`EditorElement` and the internal projection helpers are crate-private. The following perf probes are
+exposed ONLY under `#[cfg(any(test, feature = "perf-probe"))]` — none is a release surface:
+
+- `rows_realized()` / `rows_realized_reset()` — explorer row-realization gate (O(visible) hard CI assertion).
+- `overlay_realized()` / `overlay_realized_reset()` — fuzzy-overlay row-realization gate (O(visible) hard CI assertion).
+- `results_realized()` / `results_realized_reset()` — search-results row-realization gate (O(visible) hard CI assertion).
+- `picker_materialized()` / `picker_materialized_reset()` — counts owned-label materializations in the overlay picker per frame (R2 materialization probe, WS-C).
+- `corpus_materialized()` / `corpus_materialized_reset()` — counts candidate-corpus Arc re-allocations per keystroke in the fuzzy overlay (R2, WS-C).
+- `group_materialized()` / `group_materialized_reset()` — counts `FileGroup` materializations in the search panel per batch (R2, WS-C).
 
 ## Allowed dependencies
 
