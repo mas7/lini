@@ -6,7 +6,10 @@ use lini_text::Snapshot;
 /// Skip highlighting above this total byte size (a huge file).
 const MAX_HIGHLIGHT_BYTES: usize = 4 * 1024 * 1024;
 /// Skip highlighting when any line exceeds this (a minified single line defeats the viewport bound).
-const MAX_LINE_BYTES: usize = 32 * 1024;
+///
+/// Re-exported at the crate root as `lini_syntax::MAX_LINE_BYTES` so that downstream crates
+/// (e.g. `lini-editor`) can assert they use the same threshold without duplicating the literal.
+pub const MAX_LINE_BYTES: usize = 32 * 1024;
 
 /// Whether `snapshot` is safe to highlight, or so pathological that the editor should render it plain.
 ///

@@ -96,6 +96,13 @@ const LINE_HEIGHT_FACTOR: f32 = 1.4;
 /// and disables soft-wrap/bidi for that row (C2). It also bounds the per-row contribution to the
 /// `bytes_shaped` work probe (C1), so `bytes_shaped <= visible_rows * MAX_SHAPED_BYTES` holds.
 pub(crate) const MAX_SHAPED_BYTES: usize = 32 * 1024;
+// Drift guard: MAX_SHAPED_BYTES must equal lini_syntax::MAX_LINE_BYTES or the degraded-shaping
+// threshold and the highlighting gate will silently diverge. This assert fails at compile time if
+// either constant is changed without updating the other.
+const _: () = assert!(
+    MAX_SHAPED_BYTES == lini_syntax::MAX_LINE_BYTES,
+    "MAX_SHAPED_BYTES (editor) and MAX_LINE_BYTES (syntax) must be equal"
+);
 
 /// The line height in logical pixels: `FONT_SIZE_PX * LINE_HEIGHT_FACTOR`.
 /// Exposed so `view.rs` can use the same value for scroll calculations without duplicating the constant.
