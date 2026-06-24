@@ -72,6 +72,21 @@ pub enum ConfigWarning {
         /// The parse error message.
         message: String,
     },
+    /// An inline keymap table could not be serialized back to TOML.
+    #[error("inline keymap could not be serialized: {message}")]
+    KeymapSerialize {
+        /// The serialization error message.
+        message: String,
+    },
+    /// The user keymap file at `path` could not be read (permissions, deleted after config was
+    /// loaded, etc.).
+    #[error("user keymap file {path:?} could not be read: {message}")]
+    KeymapRead {
+        /// The path that was attempted.
+        path: std::path::PathBuf,
+        /// The I/O error message.
+        message: String,
+    },
 }
 
 #[cfg(test)]

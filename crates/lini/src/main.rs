@@ -146,7 +146,13 @@ fn main() {
     // trust boundary so a workspace-committed `keymap = "..."` cannot escape the project to read
     // an arbitrary file. The `Option<String>` is moved into the closure (it owns it; `.as_deref()`
     // borrows it safely inside).
-    let user_keymap_toml: Option<String> = config.user_keymap_toml(workspace_dir.as_deref());
+    let user_keymap_toml: Option<String> = match config.user_keymap_toml(workspace_dir.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("lini: keymap warning: {e}");
+            None
+        }
+    };
 
     application().run(move |cx: &mut App| {
         // Register the full composed keymap exactly once, before any window opens.
