@@ -45,6 +45,11 @@ IME (Phase 2.5).
   "perf-probe"))]` — the deterministic virtualization gate's read/reset hooks; not a release surface.
   and `bytes_shaped()` / `bytes_shaped_reset()` — the per-frame shaped-byte work probe (R2); same
   `cfg`-gating.
+- `editor::diag::error(context: &str, err: &dyn std::fmt::Display)` — non-fatal diagnostic sink
+  (E1, Phase 5.1). In production: `eprintln!("[lini] {context}: {err}")`. In tests: pushes to a
+  thread-local buffer drained by `editor::diag::taken_logs()`. Library crates (`config`, `fs`, …)
+  do NOT call this — they return typed warnings/errors to their callers; only `workbench` (and the
+  thin binary for binary-edge observations) call through this facade.
 
 ## Allowed dependencies
 
