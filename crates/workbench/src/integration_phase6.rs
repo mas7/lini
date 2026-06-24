@@ -34,6 +34,176 @@ fn seed_proj() -> Arc<InMemoryFs> {
 // §4.6 — built-ins-as-contributions: zero theme/command drift, end-to-end.
 // ════════════════════════════════════════════════════════════════════════════════
 
+// ════════════════════════════════════════════════════════════════════════════════
+// §4.7 — status bar + ⌘F: chrome contributions exercise the real assembled workbench.
+// §4.8 — a11y roles: the chrome role roster is the contract every surface honors.
+// ════════════════════════════════════════════════════════════════════════════════
+
+// ── Flow C1: STATUS BAR — cursor + language + a host-contributed item (DoD §4.7) ──
+
+/// §4.7 — status bar renders cursor position, language label, AND a host-contributed item
+/// (the `set-status-item` sink) through the real assembled `Workbench`. Opens a `.rs` file via
+/// `ExplorerEvent::OpenPath`, asserts the bar shows `"Ln 1, Col 1"` + `"Rust"`, then injects a
+/// contributed item and asserts it lands in the bar's item list.
+#[gpui::test]
+async fn status_bar_shows_cursor_language_and_contributed_item(cx: &mut TestAppContext) {
+    use crate::explorer::ExplorerEvent;
+    use lini_fs::FileSystemProvider as _;
+
+    let fs = Arc::new(InMemoryFs::new());
+    fs.create_dir(Path::new("/p")).unwrap();
+    fs.write(Path::new("/p/a.rs"), b"fn main() {}\n").unwrap();
+    let provider: Arc<dyn FileSystemProvider> = fs;
+    let (wb, vcx) = cx.add_window_view(|w, c| Workbench::new(provider, PathBuf::from("/p"), w, c));
+    vcx.run_until_parked();
+
+    // Open the file via the explorer subscription — the same path the binary takes.
+    let explorer = wb.read_with(vcx, |w, _| w.explorer().clone());
+    explorer.update(vcx, |_, cx| {
+        cx.emit(ExplorerEvent::OpenPath(PathBuf::from("/p/a.rs")));
+    });
+    vcx.run_until_parked();
+
+    // A host-mediated contributed item (the `set-status-item` sink) lands in the same bar.
+    let status_bar = wb.read_with(vcx, |w, _| w.status_bar().clone());
+    status_bar.update(vcx, |s, cx| s.set_item("word-count.count", "3 words", cx));
+    vcx.run_until_parked();
+
+    wb.read_with(vcx, |w, cx| {
+        let m = w.status_bar().read(cx).model().read(cx);
+        assert_eq!(
+            m.cursor_text().as_deref(),
+            Some("Ln 1, Col 1"),
+            "cursor segment (DoD §4.7)"
+        );
+        assert_eq!(m.language(), Some("Rust"), "language segment (DoD §4.7)");
+        assert_eq!(
+            m.items().len(),
+            1,
+            "the contributed item renders (DoD §4.7)"
+        );
+        assert_eq!(m.items()[0].text, "3 words");
+    });
+}
+
+// ── Flow C2: ⌘F — finds in the active buffer with next/prev + count (DoD §4.7) ──
+
+/// §4.7 — ⌘F buffer-local find locates all `"alpha"` matches in the active buffer, yields the
+/// correct count, and `go_next` advances the active-match ordinal. Exercises the full
+/// C5/C6/C8 find pipeline through the assembled `Workbench`.
+#[gpui::test]
+async fn cmd_f_finds_in_active_buffer_with_count(cx: &mut TestAppContext) {
+    use crate::explorer::ExplorerEvent;
+    use lini_fs::FileSystemProvider as _;
+
+    cx.update(|cx| cx.bind_keys(crate::pane::pane_keymap()));
+
+    let fs = Arc::new(InMemoryFs::new());
+    fs.create_dir(Path::new("/p")).unwrap();
+    fs.write(Path::new("/p/a.txt"), b"alpha beta alpha gamma alpha")
+        .unwrap();
+    let provider: Arc<dyn FileSystemProvider> = fs;
+    let (wb, vcx) = cx.add_window_view(|w, c| Workbench::new(provider, PathBuf::from("/p"), w, c));
+    vcx.run_until_parked();
+
+    // Open the file via the explorer event so the subscription wires up the pane.
+    let explorer = wb.read_with(vcx, |w, _| w.explorer().clone());
+    explorer.update(vcx, |_, cx| {
+        cx.emit(ExplorerEvent::OpenPath(PathBuf::from("/p/a.txt")));
+    });
+    vcx.run_until_parked();
+
+    // Resolve the focused pane entity from the split layout.
+    let splits = wb.read_with(vcx, |w, _| w.splits().clone());
+    let focused_id = splits.read_with(vcx, |sv, _| sv.focused_id());
+    let pane = splits
+        .read_with(vcx, |sv, _| sv.pane(focused_id).cloned())
+        .expect("focused pane must exist");
+
+    // Focus the active editor so the `"Editor"` key context is active for cmd-f dispatch.
+    pane.update_in(vcx, |p, window, cx| p.focus_active_editor(window, cx));
+    vcx.run_until_parked();
+
+    // ⌘F opens the find bar (OpenFind action dispatches from the "Editor" context).
+    vcx.simulate_keystrokes("cmd-f");
+    vcx.run_until_parked();
+
+    // Feed the query programmatically — the literal "alpha" matches three times.
+    pane.update(vcx, |p, cx| p.find_set_query("alpha", false, cx));
+    vcx.run_until_parked();
+
+    assert_eq!(
+        pane.read_with(vcx, |p, cx| p.find().read(cx).match_count()),
+        3,
+        "⌘F finds all three 'alpha' hits in the active buffer (DoD §4.7)"
+    );
+
+    // go_next advances from ordinal 1 → 2.
+    pane.update(vcx, |p, cx| p.go_next(cx));
+    vcx.run_until_parked();
+
+    assert_eq!(
+        pane.read_with(vcx, |p, cx| p.find().read(cx).active_ordinal()),
+        Some(2),
+        "next/prev navigates the match set (DoD §4.7)"
+    );
+}
+
+// ── Flow C3: A11Y — the chrome role roster is the contract every surface honors (DoD §4.8) ──
+
+/// §4.8 — the AccessKit role roster is the contract every chrome surface honors.
+/// Assembles a `Workbench` (draws all roles, no panic), then asserts the `ChromeSurface` enum
+/// reports the correct roles and that `ExplorerElement::a11y_role()` matches the roster contract.
+#[gpui::test]
+async fn chrome_a11y_roles_present(cx: &mut TestAppContext) {
+    use crate::a11y::ChromeSurface;
+    use gpui::Role;
+    use lini_fs::FileSystemProvider as _;
+
+    let fs = Arc::new(InMemoryFs::new());
+    fs.create_dir(Path::new("/p")).unwrap();
+    fs.write(Path::new("/p/a.rs"), b"fn a(){}\n").unwrap();
+    let provider: Arc<dyn FileSystemProvider> = fs;
+    let (_wb, vcx) = cx.add_window_view(|w, c| Workbench::new(provider, PathBuf::from("/p"), w, c));
+    // Assembled chrome draws (every `.role()`/`a11y_role` path) without panic.
+    vcx.run_until_parked();
+
+    // The custom elements expose the roster's roles directly (headless assertion seam).
+    assert_eq!(
+        ChromeSurface::ExplorerTree.role(),
+        Role::Tree,
+        "explorer tree role (DoD §4.8)"
+    );
+    assert_eq!(
+        ChromeSurface::StatusBar.role(),
+        Role::Group,
+        "status bar role (DoD §4.8)"
+    );
+    assert_eq!(
+        ChromeSurface::PaletteListbox.role(),
+        Role::ListBox,
+        "palette listbox role (DoD §4.8)"
+    );
+
+    // ExplorerElement carries the Tree role via `Element::a11y_role` (spec §3.6 contract).
+    let el = crate::ExplorerElement::new(
+        std::rc::Rc::new(Vec::new()),
+        0.0,
+        None,
+        std::rc::Rc::new(std::cell::Cell::new(1.0)),
+        std::rc::Rc::new(std::cell::Cell::new(0.0)),
+    );
+    assert_eq!(
+        gpui::Element::a11y_role(&el),
+        Some(Role::Tree),
+        "explorer element carries the tree role (DoD §4.8)"
+    );
+}
+
+// ════════════════════════════════════════════════════════════════════════════════
+// §4.6 — built-ins-as-contributions: zero theme/command drift, end-to-end.
+// ════════════════════════════════════════════════════════════════════════════════
+
 /// §4.6 (the no-drift acceptance proof). Themes: the registry path yields exactly the bundled
 /// `dark` + `light` names with no warnings. Commands: an assembled `Workbench` built through the
 /// registry-injected `new_with_registry` seam lists the always-available built-ins
