@@ -307,12 +307,11 @@ pub fn handle_activation(
                 Ok(doc) => {
                     doc.update(cx, |d, _| {
                         let snap = d.snapshot();
-                        // Convert 1-based `line` to a 0-based row, then sum preceding
-                        // line byte lengths to find the byte offset of that line's start.
+                        // Convert 1-based `line` to a 0-based row, then use the rope's
+                        // O(log n) B-tree index. byte_offset_for_line clamps to
+                        // len_bytes() when row >= len_lines().
                         let row = (line as usize).saturating_sub(1);
-                        let byte_offset: usize = snap.line_byte_lens().take(row).sum();
-                        // Clamp to document length in case `line` exceeds the file.
-                        let byte_offset = byte_offset.min(snap.len_bytes());
+                        let byte_offset = snap.byte_offset_for_line(row);
                         // Collapsed selection: anchor == head at the line start.
                         d.set_selection(Selection::new(
                             vec![SelectionRange {
