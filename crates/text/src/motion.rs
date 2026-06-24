@@ -4,6 +4,11 @@
 use crate::Buffer;
 use unicode_segmentation::UnicodeSegmentation;
 
+/// The maximum byte length of any Unicode line terminator recognised by `line_end`. The longest
+/// are U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR, each 3 bytes in UTF-8. `\r\n` is
+/// only 2 bytes, so 3 bytes is the tightest safe tail probe for stripping all terminators.
+const MAX_TERMINATOR_BYTES: usize = 3;
+
 impl Buffer {
     /// The next grapheme-cluster boundary at or after `byte` (clamped to the document end).
     pub fn next_grapheme_boundary(&self, byte: usize) -> usize {
@@ -122,12 +127,20 @@ impl Buffer {
             rope.len_bytes()
         };
         let start = self.line_start(byte);
-        let s: String = rope.byte_slice(start..next).chunks().collect();
-        next - (s.len()
-            - s.trim_end_matches([
+        // Only the row's final ≤ MAX_TERMINATOR_BYTES can hold a line terminator; probe just that
+        // tail rather than collecting the full (possibly 32 KiB) line into a String. The longest
+        // recognised terminator is U+2028/U+2029 (3 bytes in UTF-8); `\r\n` is 2 bytes.
+        // Anchoring at `prev_grapheme_boundary` ensures `tail_start` lands on a char boundary.
+        let tail_start = self
+            .prev_grapheme_boundary(next.saturating_sub(MAX_TERMINATOR_BYTES))
+            .max(start);
+        let tail: String = rope.byte_slice(tail_start..next).chunks().collect();
+        let trimmed_len = tail
+            .trim_end_matches([
                 '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
             ])
-            .len())
+            .len();
+        next - (tail.len() - trimmed_len)
     }
 }
 
@@ -250,5 +263,29 @@ mod tests {
                 b.line_end(0)
             );
         }
+    }
+
+    /// B6: `line_end` must compute the correct offset using only a bounded tail probe (≤
+    /// [`MAX_TERMINATOR_BYTES`]), not a full-row String. Pin with a multibyte terminator case
+    /// (U+2028, 3 bytes) and a multibyte content row to confirm content bytes are not trimmed.
+    #[test]
+    fn line_end_tail_probe_multibyte_terminator() {
+        // Row 0: "café" (5 bytes: c-a-f-é(2)) + U+2028 (3 bytes) → line_end = 5.
+        // Row 1: "hi" (no terminator) → line_end = 7 (5 + 3 + 2 = 10, but row 1 starts at 8).
+        let src = "café\u{2028}hi";
+        let b = Buffer::new(src);
+        // "café" = 5 bytes, then U+2028 = 3 bytes → next row starts at byte 8.
+        assert_eq!(
+            b.line_end(0),
+            5,
+            "line_end for row with U+2028 must exclude the 3-byte terminator"
+        );
+        // "hi" has no terminator.
+        let hi_start = b.line_start(8);
+        assert_eq!(
+            b.line_end(hi_start),
+            src.len(),
+            "last row has no terminator"
+        );
     }
 }
