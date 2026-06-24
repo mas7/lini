@@ -21,6 +21,7 @@
 pub const CRATE_NAME: &str = "lini-extension";
 
 pub mod activation;
+pub mod builtins;
 pub mod capability;
 pub mod error;
 pub mod host;

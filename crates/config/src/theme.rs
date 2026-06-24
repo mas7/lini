@@ -116,6 +116,24 @@ impl Theme {
     pub fn style_count(&self) -> usize {
         self.styles.len()
     }
+
+    /// The scope → `#rrggbb` color map for this theme, in deterministic (sorted) order.
+    ///
+    /// This is the inverse of [`crate::default_theme::parse_theme`]'s color column: it lets a caller
+    /// (the extension crate's built-in theme exporter) reconstruct the theme as a
+    /// `ThemeContribution` without duplicating the bundled color tables. The result is keyed by the
+    /// `scopes` index (already a `BTreeMap`, so iteration is sorted/deterministic) and each value is
+    /// the opaque-foreground color formatted as `#rrggbb` — exactly the form [`Rgba::parse`] reads,
+    /// so it round-trips. The alpha channel is not emitted (the contribution color column is RGB).
+    pub fn scope_colors(&self) -> BTreeMap<String, String> {
+        self.scopes
+            .iter()
+            .map(|(scope, &id)| {
+                let c = self.style(id).color;
+                (scope.clone(), format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b))
+            })
+            .collect()
+    }
 }
 
 /// Accumulates de-duplicated styles into a `StyleId` table while building a `Theme`. `StyleId(0)` is
@@ -217,6 +235,33 @@ mod tests {
         let id = t.resolve("keyword.control");
         assert!(t.style(id).bold);
         assert_eq!(t.style(StyleId::DEFAULT), &ResolvedStyle::default());
+    }
+
+    #[test]
+    fn theme_exposes_scope_color_pairs_in_sorted_order() {
+        let t = crate::default_dark_theme();
+        let pairs = t.scope_colors();
+        // The dark theme defines a `keyword` scope; its value is a 7-char #rrggbb string.
+        let kw = pairs.get("keyword").expect("dark theme defines `keyword`");
+        assert!(kw.starts_with('#') && kw.len() == 7, "got {kw:?}");
+        // Sorted: keys are in ascending order (BTreeMap invariant, asserted explicitly).
+        let keys: Vec<&String> = pairs.keys().collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(
+            keys, sorted,
+            "scope_colors must be deterministically ordered"
+        );
+    }
+
+    #[test]
+    fn scope_colors_round_trips_through_parse() {
+        // Each emitted `#rrggbb` is exactly what `Rgba::parse` consumes: the color round-trips.
+        let t = crate::default_dark_theme();
+        for (scope, hex) in t.scope_colors() {
+            let parsed = Rgba::parse(&hex, &scope).expect("emitted color must re-parse");
+            assert_eq!(parsed, t.style(t.resolve(&scope)).color);
+        }
     }
 
     proptest::proptest! {

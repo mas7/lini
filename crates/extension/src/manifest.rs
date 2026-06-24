@@ -86,8 +86,15 @@ pub struct KeybindingContribution {
 pub struct ThemeContribution {
     /// The theme name (registry key).
     pub name: String,
-    /// The theme file path, relative to the extension root.
+    /// The theme file path, relative to the extension root (external file-based extensions; empty
+    /// for built-ins, which carry their color data inline in [`scopes`](Self::scopes) instead).
+    #[serde(default)]
     pub path: String,
+    /// The resolved scope → `#rrggbb` color map. Built-ins fill this directly (from
+    /// `lini_config::Theme::scope_colors`); external file-based themes leave it empty until the
+    /// referenced [`path`](Self::path) is loaded (deferred — v1 wires only the built-in themes).
+    #[serde(default)]
+    pub scopes: std::collections::BTreeMap<String, String>,
 }
 
 /// A contributed language/grammar.
