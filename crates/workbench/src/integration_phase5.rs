@@ -27,7 +27,7 @@
 //!    default binding for a `(key, when)` pair (last-layer-wins), end-to-end through the workbench
 //!    keymap path — both as resolved-keymap STATE and as a real keystroke dispatch.
 //! 4. **Live theme/keymap reload (D8).** Construct a new [`Config`] (a DIFFERENT active theme AND
-//!    a keymap override) and call [`Workbench::apply_reloaded_config`] DIRECTLY (deterministic — NOT
+//!    a keymap override) and call [`Workbench::reconcile_config`] DIRECTLY (deterministic — NOT
 //!    a real `notify` event). Assert the workbench re-applies the active theme (an open editor's
 //!    resolved style reflects the new theme) AND the resolved keymap reflects the override —
 //!    WITHOUT reconstructing the `Workbench`. A reload carrying warnings is non-fatal (prior good
@@ -45,7 +45,7 @@
 //! # Watcher discipline
 //!
 //! As in Phase 4, the gate NEVER starts the live filesystem or config watcher: a blocking `recv`
-//! would hang `run_until_parked`. The reload flow drives [`Workbench::apply_reloaded_config`]
+//! would hang `run_until_parked`. The reload flow drives [`Workbench::reconcile_config`]
 //! directly with a constructed `Config` (the same reconcile path the binary's pump would call).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -639,11 +639,11 @@ command = "workbench.toggleSidebar"
 }
 
 // ════════════════════════════════════════════════════════════════════════════════
-// Flow 4: LIVE RELOAD — apply_reloaded_config re-applies theme + keymap, in place (D8)
+// Flow 4: LIVE RELOAD — reconcile_config re-applies theme + keymap, in place (D8)
 // ════════════════════════════════════════════════════════════════════════════════
 
 /// §7 / D8 — **live theme + keymap reload**. Open a Rust file (so there is a live editor whose
-/// resolved style is observable), then call [`Workbench::apply_reloaded_config`] DIRECTLY with a
+/// resolved style is observable), then call [`Workbench::reconcile_config`] DIRECTLY with a
 /// constructed `Config` carrying a DIFFERENT active theme (`light`) AND a keymap override. Assert,
 /// WITHOUT reconstructing the workbench:
 ///   1. the open editor's resolved `keyword` style now matches the LIGHT theme (it differs from
@@ -706,8 +706,8 @@ binding = [ { key = "cmd-shift-b", command = "workbench.toggleSidebar" } ]
     // Bind the layered keymap into the app first (mirrors what the binary does at startup; the
     // reload's clear+rebind then re-applies it). Then drive the in-place reconcile.
     vcx.update(|_window, cx| cx.bind_keys(crate::keymap::default_keymap()));
-    wb.update_in(vcx, |w, window, cx| {
-        w.apply_reloaded_config(config, warnings, window, cx);
+    wb.update(vcx, |w, cx| {
+        w.reconcile_config(config, warnings, cx);
     });
     vcx.run_until_parked();
 
@@ -717,7 +717,7 @@ binding = [ { key = "cmd-shift-b", command = "workbench.toggleSidebar" } ]
     let after = editor.read_with(vcx, |e, _| e.resolve_scope("keyword"));
     assert_eq!(
         after, expected_light,
-        "after apply_reloaded_config the open editor must resolve the LIGHT theme (D8, in place)"
+        "after reconcile_config the open editor must resolve the LIGHT theme (D8, in place)"
     );
     assert_ne!(
         after, expected_dark,
@@ -737,7 +737,7 @@ binding = [ { key = "cmd-shift-b", command = "workbench.toggleSidebar" } ]
 
 /// §7 / D7+D8 — **a warning-bearing / malformed-derived reload is non-fatal**. A reload whose user
 /// layer is malformed TOML degrades per D7: the layer is skipped, a `LayerParse` warning is
-/// recorded, and `apply_reloaded_config` still applies the valid (default) config WITHOUT panicking
+/// recorded, and `reconcile_config` still applies the valid (default) config WITHOUT panicking
 /// and WITHOUT reconstructing the workbench. Prior good state (an open editor) is preserved.
 #[gpui::test]
 async fn live_reload_with_warnings_is_non_fatal(cx: &mut TestAppContext) {
@@ -777,8 +777,8 @@ async fn live_reload_with_warnings_is_non_fatal(cx: &mut TestAppContext) {
     );
 
     // Applying it must not panic and must keep prior good state (the open tab survives).
-    wb.update_in(vcx, |w, window, cx| {
-        w.apply_reloaded_config(config, warnings, window, cx);
+    wb.update(vcx, |w, cx| {
+        w.reconcile_config(config, warnings, cx);
     });
     vcx.run_until_parked();
 

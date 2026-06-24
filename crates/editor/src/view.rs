@@ -599,7 +599,7 @@ impl EditorView {
     /// In plain-text mode (`syntax` is `None`) only the theme `Rc` is swapped; the repaint
     /// picks up the new background/foreground colours from the element's render pass.
     ///
-    /// Called by [`crate::Workbench::apply_reloaded_config`] (Task 19) for every open
+    /// Called by `lini_workbench::Workbench::reconcile_config` (Task 19) for every open
     /// [`EditorView`] when the config watcher fires and the reload resolves a different active theme.
     pub fn set_theme(&mut self, theme: &Theme, cx: &mut Context<Self>) {
         // Replace the Rc so the element's next render uses the new palette.

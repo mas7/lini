@@ -38,9 +38,9 @@ private helpers).
 - `cx.bind_keys(lini_workbench::default_keymap())` is called ONCE before any window opens.
   `default_keymap()` already includes the editor keymap — do NOT call `lini_editor::default_keymap()`
   separately.
-- `Workbench::apply_reloaded_config(config, vec![], window, cx)` is called immediately after
-  `Workbench::new` so the first render uses the configured theme.  It re-uses the Task-19 reconcile
-  path — one authoritative apply code path for both boot and live hot-reload.
+- `Workbench::reconcile_config(config, vec![], cx)` is called immediately after
+  `Workbench::new` so the first render uses the configured theme.  It is the single, window-free
+  reconcile path — one authoritative apply code path for both boot, live hot-reload, and tests.
 - `Workbench::start_file_watcher` is called ONCE, immediately after `Workbench::new`, inside the
   window builder closure.  It is NOT called in tests (the blocking `recv` hangs `run_until_parked`).
 - `Workbench::start_config_watcher` is called ONCE (if `watch_existing` found dirs to watch),
@@ -49,7 +49,7 @@ private helpers).
 - User-keymap layering is **shipped** (Phase 5): `Config::user_keymap_toml()` resolves the
   `KeymapSelector` from the loaded config, and `default_keymap_with_user(toml)` appends the user
   layer after the bundled default (last-layer-wins). `cx.bind_keys(default_keymap_with_user(…))`
-  is called ONCE at boot; live keymap reload re-runs the same call via `apply_reloaded_config`.
+  is called ONCE at boot; live keymap reload re-runs the same call via `reconcile_config`.
 - Building requires full Xcode (Metal shader compilers) or `--features runtime_shaders`.
 - GPUI is pinned at rev `f99df1a155673598965d35b73528557cedcfe6f2` (validated for build + launch by
   Phase 2 task 1; this rev post-dates the 120 fps frame-pacing work — CADisplayLink + triple-buffering
@@ -75,7 +75,7 @@ application().run(move |cx: &mut App| {
         cx.new(|cx| {
             let mut wb = Workbench::new(provider.clone(), root.clone(), window, cx);
             // 3. Apply boot config (theme + keymap baseline) before first render.
-            wb.apply_reloaded_config(config, Vec::new(), window, cx);
+            wb.reconcile_config(config, Vec::new(), cx);
             // 4. Start watcher pumps (never in tests).
             wb.start_file_watcher(provider.clone(), root.clone(), cx);
             if let Some((_watcher, stream)) = watcher_and_stream {
@@ -119,7 +119,7 @@ Spike API findings vs the research brief (rev `f99df1a1`), recorded for tasks 5/
 - Do NOT construct `EditorView` or `Document` directly — mount `Workbench` and let it own the
   editor surface.
 - Do NOT call `start_file_watcher` or `start_config_watcher` in tests — the blocking `recv` hangs
-  `run_until_parked`.  Drive config reconcile in tests via `apply_reloaded_config` directly.
+  `run_until_parked`.  Drive config reconcile in tests via `reconcile_config` directly.
 - Do NOT call `lini_editor::default_keymap()` separately — `lini_workbench::default_keymap()`
   already includes it.
 - Do NOT abort boot on a `ConfigError` — print it and fall back to `Config::load(DEFAULT_CONFIG_TOML, None, None)`.
@@ -136,7 +136,7 @@ A headless `gpui::test` suite under `crates/lini/tests/smoke.rs`:
    `tempfile::TempDir` workspace without panicking.
 2. **`workbench_mounts_empty_workspace`** — an empty directory also boots cleanly.
 3. **`boot_with_layered_config_applies_cleanly`** — seeds a `.lini/config.toml` in the temp dir,
-   loads via `Config::load_from_dirs`, applies via `apply_reloaded_config`; asserts no panic,
+   loads via `Config::load_from_dirs`, applies via `reconcile_config`; asserts no panic,
    sidebar open, render parks (D7 never-panic).
 4. **`malformed_workspace_config_degrades_gracefully`** — a deliberately malformed workspace TOML:
    `load_from_dirs` returns `Ok((config, ≥1 warnings))` (not `Err`); the workbench still mounts

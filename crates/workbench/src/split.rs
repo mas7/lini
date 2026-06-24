@@ -601,7 +601,7 @@ impl SplitView {
 
     /// Collect every open [`Entity<EditorView>`] across ALL panes and ALL their tabs.
     ///
-    /// Used by [`crate::Workbench::apply_reloaded_config`] to push a new theme into every open
+    /// Used by [`crate::Workbench::reconcile_config`] to push a new theme into every open
     /// editor without needing to know the pane topology.  The order is left-to-right pane order
     /// (matching [`SplitView::pane_ids`]), tab-order within each pane — deterministic for tests.
     pub fn all_editor_views(&self, cx: &App) -> Vec<Entity<lini_editor::EditorView>> {

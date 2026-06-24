@@ -20,7 +20,7 @@
 //!    string, confining a `Path` keymap to the workspace config dir (untrusted-input guard).
 //!    `cx.bind_keys(default_keymap_with_user(…))` registers the layered keymap ONCE at boot:
 //!    bundled default first, user layer second (last-layer-wins so a user binding overrides).
-//! 5. `Workbench::new` mounts the full IDE shell; `apply_reloaded_config` immediately applies
+//! 5. `Workbench::new` mounts the full IDE shell; `reconcile_config` immediately applies
 //!    the boot config (active theme → all open editors, keymap baseline).
 //! 6. `start_file_watcher` and `start_config_watcher` are each started ONCE, immediately after
 //!    `Workbench::new`.  Neither is called in tests (`run_until_parked` would hang).
@@ -199,9 +199,9 @@ fn main() {
                         wb.set_workspace_config_dir(workspace_dir.clone());
 
                         // Apply the boot config immediately so the first render uses the configured
-                        // theme.  Re-uses the Task-19 reconcile path — one authoritative apply
-                        // code path for both boot and live hot-reload.
-                        wb.apply_reloaded_config(config, Vec::new(), window, cx);
+                        // theme.  Re-uses the single window-free reconcile path — one authoritative
+                        // apply code path for both boot and live hot-reload.
+                        wb.reconcile_config(config, Vec::new(), cx);
 
                         // Start the live fs-watcher pump (blocking recv on a background thread;
                         // do NOT call this in gpui tests — `run_until_parked` would hang).

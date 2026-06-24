@@ -198,7 +198,7 @@ pub fn default_keymap_with_user(user_keymap_toml: Option<&str>) -> Vec<KeyBindin
 /// Compile the full application keymap from the bundled default only.
 ///
 /// A convenience alias for `default_keymap_with_user(None)`.  The binary calls this at
-/// startup when no user keymap has been loaded yet; `apply_reloaded_config` calls
+/// startup when no user keymap has been loaded yet; `reconcile_config` calls
 /// `default_keymap_with_user(Some(…))` when a user layer is configured.
 pub fn default_keymap() -> Vec<KeyBinding> {
     default_keymap_with_user(None)
