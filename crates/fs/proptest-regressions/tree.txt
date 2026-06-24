@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc df6be30485bd5a7ce5771dcad14015976523a8b07b5b3604c255ccd3c8def4be # shrinks to names = ["a"]
 cc 14ad835ca34fe5a77dca07518a3c267ae13b241e67a744395e53b111eb4e0757 # shrinks to names = ["a"]
+cc bf16da2631a3e197b63ace80e78a2cb178f57560addd946188e4612a3b3148df # shrinks to name = "..🛜"

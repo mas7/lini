@@ -868,13 +868,46 @@ impl Workspace {
 
     // ── Provider-backed mutation methods ──────────────────────────────────────
 
+    /// Reject a child `name` that could escape `parent` at the disk seam.
+    ///
+    /// This is the **authoritative, non-bypassable gate** for every disk
+    /// mutation that joins a caller-supplied name onto a parent path
+    /// ([`child_path`](Self::child_path) and [`rename`](Self::rename)). The L5
+    /// `lini_workbench::explorer::mutations::validate_name` is a friendly UX
+    /// pre-flight; this is the security backstop (defense-in-depth) — `fs` is the
+    /// only disk seam, so validation must live here too.
+    ///
+    /// A valid child name must be a single, ordinary path component: not empty,
+    /// not `.` or `..`, containing no path separator (`/` or `\`), no NUL byte,
+    /// not absolute, and parsing to exactly one `Normal` component. Anything else
+    /// returns [`FsError::InvalidPath`] carrying `parent.join(name)` for context.
+    fn validate_child_name(parent: &Path, name: &str) -> Result<(), FsError> {
+        let as_path = Path::new(name);
+        let invalid = name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+            || as_path.is_absolute()
+            || as_path.components().count() != 1
+            || !matches!(
+                as_path.components().next(),
+                Some(std::path::Component::Normal(_))
+            );
+        if invalid {
+            return Err(FsError::InvalidPath(parent.join(name)));
+        }
+        Ok(())
+    }
+
     /// Resolve the absolute path for a child named `name` inside directory `parent`.
     ///
-    /// Returns [`FsError::NotFound`] when `parent` is not in the arena, and
-    /// [`FsError::NotADirectory`] when `parent` is a file node.
-    ///
-    /// `name` is assumed pre-validated by the caller (e.g. via
-    /// `lini_workbench::explorer::mutations::validate_name`).
+    /// Returns [`FsError::NotFound`] when `parent` is not in the arena,
+    /// [`FsError::NotADirectory`] when `parent` is a file node, and
+    /// [`FsError::InvalidPath`] when `name` is not a single, non-traversing path
+    /// component (see [`validate_child_name`](Self::validate_child_name)). The
+    /// returned path is therefore always a direct child of `parent`.
     fn child_path(&self, parent: NodeId, name: &str) -> Result<PathBuf, FsError> {
         let node = self
             .get(parent)
@@ -882,6 +915,7 @@ impl Workspace {
         if node.kind != FileKind::Dir {
             return Err(FsError::NotADirectory(node.path.clone()));
         }
+        Self::validate_child_name(&node.path, name)?;
         Ok(node.path.join(name))
     }
 
@@ -946,10 +980,12 @@ impl Workspace {
             .ok_or_else(|| FsError::NotFound(PathBuf::new()))?
             .path
             .clone();
-        let to = from
+        let parent = from
             .parent()
-            .map(|p| p.join(new_name))
             .ok_or_else(|| FsError::InvalidPath(from.clone()))?;
+        // Defense-in-depth: validate at the disk seam, not just the L5 caller.
+        Self::validate_child_name(parent, new_name)?;
+        let to = parent.join(new_name);
         self.provider.rename(&from, &to)?;
         self.apply_events(&[WatchEvent {
             path: from.clone(),
@@ -2304,6 +2340,116 @@ mod tests {
             other => panic!("expected Loaded(empty) children for a file, got {other:?}"),
         }
     }
+
+    // ── Disk-seam child-name validation (defense-in-depth, spec A2) ────────────
+    //
+    // `child_path`/`rename` are the only place a raw `&str` becomes a disk path.
+    // They reject any name that is not a single, non-traversing path component so
+    // a caller that forgets the L5 `explorer::validate_name` pre-flight can never
+    // write outside the parent directory.
+
+    #[test]
+    fn create_file_rejects_separator_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        let err = ws
+            .create_file(root, "a/b")
+            .expect_err("separator must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn create_file_rejects_backslash_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        let err = ws
+            .create_file(root, "a\\b")
+            .expect_err("backslash must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn create_dir_rejects_dotdot_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        let err = ws
+            .create_dir(root, "..")
+            .expect_err("`..` must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn create_file_rejects_dot_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        let err = ws.create_file(root, ".").expect_err("`.` must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn create_file_rejects_empty_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        let err = ws
+            .create_file(root, "")
+            .expect_err("empty name must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn create_file_rejects_nul_and_absolute_names() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        assert!(matches!(
+            ws.create_file(root, "a\0b"),
+            Err(FsError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            ws.create_file(root, "/etc/passwd"),
+            Err(FsError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn create_dir_rejects_traversal_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        let err = ws
+            .create_dir(root, "../../etc/cron.d/x")
+            .expect_err("multi-component traversal must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn rename_rejects_traversal_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let child = ws.node_at_path(Path::new("/r/Cargo.toml")).unwrap();
+        let err = ws
+            .rename(child, "../escapee")
+            .expect_err("traversal must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn rename_rejects_separator_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let child = ws.node_at_path(Path::new("/r/Cargo.toml")).unwrap();
+        let err = ws
+            .rename(child, "sub/dir")
+            .expect_err("separator must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn create_file_accepts_ordinary_and_hidden_names() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        // Ordinary and dotfile names are single components → accepted.
+        assert!(ws.create_file(root, "README.md").is_ok());
+        assert!(ws.create_file(root, ".gitignore").is_ok());
+        assert!(ws.node_at_path(Path::new("/r/README.md")).is_some());
+        assert!(ws.node_at_path(Path::new("/r/.gitignore")).is_some());
+    }
 }
 
 // ── Proptests ─────────────────────────────────────────────────────────────────
@@ -2727,6 +2873,50 @@ mod proptests {
                 rows2,
                 "incremental apply_events must equal fresh rebuild (full tuple compare)"
             );
+        }
+
+        // ── Disk-seam child-name validation: never escapes the parent ─────────
+        //
+        // Spec A2 (defense-in-depth): `child_path` is the only place a raw `&str`
+        // becomes a disk path. However adversarial the name (any printable char,
+        // including `/`, `\`, `..`, NUL via the broader category below), either
+        //   (a) it is rejected with `FsError::InvalidPath`, or
+        //   (b) it resolves to a single child *directly under the parent* — its
+        //       `.parent()` equals the original parent path, so it never escapes.
+        #[test]
+        fn child_path_never_escapes_parent(name in "\\PC{0,40}") {
+            let fs = InMemoryFs::new();
+            fs.create_dir(Path::new("/r")).unwrap();
+            let mut ws = Workspace::open(
+                PathBuf::from("/r"),
+                Arc::new(fs),
+                Box::new(NoIgnore),
+            );
+            ws.expand(ws.root_id()).unwrap();
+            let root = ws.root_id();
+            let parent_path = ws.get(root).unwrap().path.clone();
+
+            match ws.child_path(root, &name) {
+                Ok(p) => {
+                    // The load-bearing security invariant: an accepted name always
+                    // resolves to a direct child of the parent, so it can never
+                    // escape the workspace root. (A legal single-component filename
+                    // may still *contain* the substring "..", e.g. "..foo" — that
+                    // does not traverse, hence we assert on the parent, not the text.)
+                    prop_assert_eq!(p.parent(), Some(parent_path.as_path()));
+                    prop_assert_eq!(
+                        Path::new(&name).components().count(),
+                        1,
+                        "accepted name must be a single component"
+                    );
+                    // And it is never the traversal component itself.
+                    prop_assert!(name != "." && name != "..");
+                }
+                Err(e) => {
+                    // Rejected ⇒ must be the typed, non-bypassable backstop.
+                    prop_assert!(matches!(e, FsError::InvalidPath(_)), "got {e:?}");
+                }
+            }
         }
     }
 }
