@@ -2,7 +2,9 @@
 //! log-bucketed histogram. Wall-clock *sampling* lives in the perf harness / GPUI frame loop —
 //! `core` stays pure (a caller injects already-measured durations).
 
-/// A duration in nanoseconds. The unit of the 8.33 ms/frame (120 Hz) latency budget.
+/// A duration in nanoseconds. Wraps a raw `u64` to prevent accidental mixing with other
+/// numeric quantities. The 8.33 ms/frame (120 Hz) budget corresponds to
+/// `DurationNanos(8_333_333)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DurationNanos(pub u64);
 
@@ -64,8 +66,11 @@ impl LatencyHistogram {
         self.total
     }
 
-    /// The `p`-th percentile (`0.0..=100.0`) as the lower bound of the bucket it falls in. Returns
-    /// `DurationNanos(0)` for an empty histogram. Clock-free and deterministic.
+    /// The `p`-th percentile (`0.0..=100.0`) as the lower bound of the bucket it falls in.
+    ///
+    /// Returns `DurationNanos(0)` for an empty histogram. Fractional percentiles are rounded up
+    /// to the next whole sample (1-based rank via `ceil`). The f64 cast of `total` is exact for
+    /// counts up to 2^53 (≈ 9 × 10^15 samples). Clock-free and deterministic — no wall-clock reads.
     pub fn percentile(&self, p: f64) -> DurationNanos {
         if self.total == 0 {
             return DurationNanos(0);
