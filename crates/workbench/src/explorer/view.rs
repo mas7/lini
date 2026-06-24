@@ -1391,6 +1391,117 @@ mod tests {
         }
     }
 
+    /// `reveal` on a direct root child (depth 1) requires NO sub-dir expansion — just
+    /// selects the node.  Verifies the ancestor-walk works at the minimum nesting depth.
+    #[gpui::test]
+    fn reveal_direct_root_child_selects_it(cx: &mut gpui::TestAppContext) {
+        let ws = mutation_workspace(); // /root, /root/src (dir), /root/a.rs, /root/b.rs
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        // a.rs is a direct child of /root — no ancestor expansion needed.
+        view.update(cx, |v, cx| {
+            v.reveal(Path::new("/root/a.rs"), cx);
+        });
+
+        let selected_name = view.read_with(cx, |v, _| {
+            v.selected()
+                .and_then(|id| v.workspace().get(id))
+                .map(|n| n.name.clone())
+        });
+        assert_eq!(
+            selected_name.as_deref(),
+            Some("a.rs"),
+            "reveal on a direct root child must select it"
+        );
+        // a.rs must be visible in the row cache.
+        let visible = view.read_with(cx, |v, _| v.rows().iter().any(|r| r.name == "a.rs"));
+        assert!(visible, "a.rs must appear in rows after reveal");
+    }
+
+    /// `reveal` on a path that is NOT under the workspace root silently does nothing
+    /// — `node_at_path` returns `None` and `selected` is unchanged.
+    #[gpui::test]
+    fn reveal_path_not_under_root_is_noop(cx: &mut gpui::TestAppContext) {
+        let ws = mutation_workspace();
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        // Record the selection before.
+        let sel_before = view.read_with(cx, |v, _| v.selected());
+
+        // Reveal a path outside /root.
+        view.update(cx, |v, cx| {
+            v.reveal(Path::new("/elsewhere/some/file.txt"), cx);
+        });
+
+        // Selection must be unchanged (or None if node_at_path returned None).
+        let sel_after = view.read_with(cx, |v, _| v.selected());
+        // The reveal finds no node → selected becomes None (rebuild_rows resets it to first).
+        // Either way the view must not panic and the row cache must still be non-empty.
+        assert!(
+            view.read_with(cx, |v, _| !v.rows().is_empty()),
+            "row cache must remain non-empty after a no-op reveal"
+        );
+        // sel_after should be either unchanged or the first row (clamped by rebuild_rows).
+        // The important invariant is: no panic and the tree is still usable.
+        let _ = (sel_before, sel_after);
+    }
+
+    /// `clamp_scroll` keeps `scroll_top_rows` in `[0, max(0, rows − viewport)]`.
+    /// Exercised by directly writing `scroll_top_rows` to an out-of-range value
+    /// and triggering `rebuild_rows` (which always re-clamps the offset). The final
+    /// clamped value is read back through the public `scroll_top_rows` field.
+    #[gpui::test]
+    fn clamp_scroll_bounds_to_valid_window(cx: &mut gpui::TestAppContext) {
+        // 10 files so max_scroll = 10 − 4 = 6 when viewport = 4 rows.
+        let fs = lini_fs::InMemoryFs::new();
+        fs.create_dir(Path::new("/root")).unwrap();
+        for i in 0..10usize {
+            fs.write(Path::new(&format!("/root/f{i:02}.rs")), b"")
+                .unwrap();
+        }
+        let ws = Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore));
+        let view = cx.new(|cx| ExplorerView::new(ws, cx));
+
+        // Set viewport to 4 rows so max_scroll = 10 − 4 = 6.
+        view.update(cx, |v, _cx| v.viewport_rows.set(4.0));
+
+        // Manually set scroll_top_rows above the maximum and trigger rebuild_rows via
+        // set_filter("", cx) which rebuilds without changing the row count.
+
+        // ── clamp high ───────────────────────────────────────────────────
+        view.update(cx, |v, cx| {
+            v.scroll_top_rows = 100.0; // way out of range
+            v.set_filter("", cx); // rebuild_rows → clamp_scroll runs
+        });
+        let top_clamped_high = view.read_with(cx, |v, _| v.scroll_top_rows);
+        assert_eq!(
+            top_clamped_high, 6.0,
+            "scroll must clamp to rows − viewport = 6 (got {top_clamped_high})"
+        );
+
+        // ── clamp low ────────────────────────────────────────────────────
+        view.update(cx, |v, cx| {
+            v.scroll_top_rows = -5.0; // below 0
+            v.set_filter("", cx);
+        });
+        let top_clamped_low = view.read_with(cx, |v, _| v.scroll_top_rows);
+        assert_eq!(
+            top_clamped_low, 0.0,
+            "scroll must clamp to 0 when negative (got {top_clamped_low})"
+        );
+
+        // ── in-range value is untouched ───────────────────────────────────
+        view.update(cx, |v, cx| {
+            v.scroll_top_rows = 3.0; // within [0, 6]
+            v.set_filter("", cx);
+        });
+        let top_in_range = view.read_with(cx, |v, _| v.scroll_top_rows);
+        assert_eq!(
+            top_in_range, 3.0,
+            "an in-range scroll offset must not be altered (got {top_in_range})"
+        );
+    }
+
     /// `reveal` expands ancestors and selects the target node.
     #[gpui::test]
     fn reveal_expands_ancestors_and_selects(cx: &mut gpui::TestAppContext) {

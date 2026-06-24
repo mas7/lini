@@ -171,6 +171,12 @@ pub struct FuzzyOverlay<K: Clone + 'static> {
     /// top `y` (logical px) here so the click handler can map a window `y`
     /// back to a row index.
     content_top: Rc<Cell<f32>>,
+
+    /// The current scroll offset in fractional rows.  Written by the host's
+    /// scroll handler and threaded into `click_at_y` so a click's row index
+    /// accounts for how far the list has been scrolled (a click at the same
+    /// physical `y` maps to a different item when the list is scrolled down).
+    scroll_top_rows: f32,
 }
 
 impl<K: Clone + 'static> FuzzyOverlay<K> {
@@ -186,6 +192,7 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
             selected: 0,
             query_epoch: QueryEpoch::new(),
             content_top: Rc::new(Cell::new(0.0)),
+            scroll_top_rows: 0.0,
         }
     }
 
@@ -257,13 +264,18 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
     ///
     /// The host wires this to `on_mouse_down` so a click directly activates the
     /// picked row (see D10b, Task 15 click→row spec).
+    ///
+    /// The row index accounts for the current `scroll_top_rows` offset: a click
+    /// at viewport row 0 maps to item `floor(scroll_top_rows)`, not always item 0.
     pub fn click_at_y(&mut self, y: f32, cx: &mut Context<Self>) -> bool {
         let top = self.content_top.get();
         let rel = y - top;
         if rel < 0.0 {
             return false;
         }
-        let row_idx = (rel / projection::ROW_HEIGHT_PX) as usize;
+        // Add scroll_top_rows so a click at the SAME physical y maps to the
+        // correct item when the list has been scrolled down.
+        let row_idx = (rel / projection::ROW_HEIGHT_PX + self.scroll_top_rows) as usize;
         if row_idx >= self.scored.len() {
             return false;
         }
@@ -345,6 +357,17 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
     /// back to a row index.
     pub fn content_top_cell(&self) -> Rc<Cell<f32>> {
         Rc::clone(&self.content_top)
+    }
+
+    /// Set the scroll offset (fractional rows) so that `click_at_y` maps click
+    /// positions correctly when the picker list has been scrolled.
+    pub fn set_scroll_top_rows(&mut self, rows: f32) {
+        self.scroll_top_rows = rows;
+    }
+
+    /// The current scroll offset in fractional rows (read-only access for tests).
+    pub fn scroll_top_rows(&self) -> f32 {
+        self.scroll_top_rows
     }
 
     /// The shared corpus + scored display order the element borrows from.
@@ -656,6 +679,71 @@ mod tests {
         let ev = events.borrow();
         assert_eq!(ev.len(), 1, "exactly one activate event");
         assert_eq!(ev[0], 2, "y=22.5 must map to the SECOND row (key 2)");
+    }
+
+    // ── click_at_y honors non-zero scroll offset ─────────────────────────
+
+    /// A click at the same physical `y` must map to a different row when the
+    /// picker has been scrolled. With `content_top = 100.0` and
+    /// `scroll_top_rows = 2`, a click at `y = 100.0 + 0.5 * ROW_HEIGHT_PX`
+    /// lands at viewport-row 0.5 → absolute row `floor(0.5 + 2.0)` = 2.
+    #[gpui::test]
+    async fn click_at_y_honors_nonzero_scroll_offset(cx: &mut TestAppContext) {
+        let events: std::rc::Rc<std::cell::RefCell<Vec<u32>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+
+        let overlay = cx.new(|cx| {
+            let mut o = FuzzyOverlay::<u32>::new(cx);
+            o.set_items(
+                items(&[
+                    ("item0", None, 0),
+                    ("item1", None, 1),
+                    ("item2", None, 2),
+                    ("item3", None, 3),
+                ]),
+                cx,
+            );
+            // Simulate the list having been scrolled down 2 rows.
+            o.set_scroll_top_rows(2.0);
+            // Simulate the element having been painted at y=100 (non-zero).
+            o.content_top_cell().set(100.0);
+            o
+        });
+        cx.run_until_parked();
+
+        let events_clone = std::rc::Rc::clone(&events);
+        let overlay_for_sub = overlay.clone();
+        cx.update(|app| {
+            app.subscribe(&overlay_for_sub, move |_, ev, _app| {
+                let PickerEvent::Activate(k) = ev;
+                events_clone.borrow_mut().push(*k);
+            })
+            .detach();
+        });
+
+        // Click at y = 100.0 + 0.5 * ROW_HEIGHT_PX:
+        //   rel = 0.5 * ROW_HEIGHT_PX
+        //   row_idx = floor(rel / ROW_HEIGHT_PX + scroll_top_rows) = floor(0.5 + 2.0) = 2
+        //   → activates item at scored index 2, which is key 2.
+        let y = 100.0 + 0.5 * projection::ROW_HEIGHT_PX;
+        overlay.update(cx, |o, cx| {
+            let activated = o.click_at_y(y, cx);
+            assert!(activated, "click within the list must return true");
+        });
+        cx.run_until_parked();
+
+        let ev = events.borrow();
+        assert_eq!(ev.len(), 1, "exactly one activate event");
+        assert_eq!(
+            ev[0], 2,
+            "click with non-zero scroll must map to item 2 (scroll_top_rows=2)"
+        );
+
+        // A click above content_top (y < 100) must return false.
+        overlay.update(cx, |o, cx| {
+            let activated = o.click_at_y(99.0, cx);
+            assert!(!activated, "click above content_top must return false");
+        });
     }
 
     // ── C4: corpus-materialization probe (Arc<[Candidate]> gate) ─────────
