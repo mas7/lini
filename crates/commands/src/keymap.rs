@@ -595,7 +595,7 @@ mod tests {
         /// `resolve` never panics for arbitrary keystroke strings and context bits.
         #[test]
         fn resolve_is_total(
-            key in "[a-z]{1,3}",
+            key in r"(cmd-|ctrl-|alt-|shift-|)[a-z0-9]{1,3}",
             editor in any::<bool>(),
             explorer in any::<bool>(),
         ) {
@@ -628,6 +628,35 @@ mod tests {
                 .resolve(&ks("cmd-s"), &ContextKeys::new())
                 .map(|c| c.as_str().to_string());
             prop_assert_eq!(resolved, Some(second));
+        }
+
+        /// With a `when`-guarded binding in the LAST layer, the last layer wins ONLY when
+        /// its `when` is satisfied; otherwise an earlier unconditional binding wins.
+        #[test]
+        fn when_filtered_last_layer_wins(
+            base in "[a-z]{3,8}",
+            guarded in "[a-z]{3,8}",
+        ) {
+            prop_assume!(base != guarded);
+            let layer0 = format!("[[binding]]\nkey = \"cmd-s\"\ncommand = \"{base}\"\n");
+            let layer1 = format!(
+                "[[binding]]\nkey = \"cmd-s\"\ncommand = \"{guarded}\"\nwhen = \"editorFocused\"\n"
+            );
+            let (keymap, errors) = Keymap::parse_layered(&[&layer0, &layer1]);
+            prop_assert!(errors.is_empty());
+
+            // when satisfied → last (guarded) layer wins.
+            let mut on = ContextKeys::new();
+            on.set(keys::EDITOR_FOCUSED, true);
+            prop_assert_eq!(
+                keymap.resolve(&ks("cmd-s"), &on).map(|c| c.as_str().to_string()),
+                Some(guarded.clone())
+            );
+            // when NOT satisfied → falls back to the unconditional base layer.
+            prop_assert_eq!(
+                keymap.resolve(&ks("cmd-s"), &ContextKeys::new()).map(|c| c.as_str().to_string()),
+                Some(base)
+            );
         }
 
         /// A malformed binding is always skipped without dropping the good ones around it.
