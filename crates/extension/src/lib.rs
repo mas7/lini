@@ -29,3 +29,7 @@ pub mod manifest;
 pub mod registry;
 
 pub use error::{CapabilityDenied, HostError, ManifestError, ManifestWarning, RegistryError};
+pub use manifest::{
+    Alignment, CommandContribution, Contributions, KeybindingContribution, LanguageContribution,
+    Manifest, SettingsContribution, StatusBarItemContribution, ThemeContribution,
+};

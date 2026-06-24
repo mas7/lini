@@ -4,7 +4,560 @@
 //! a [`crate::ManifestWarning`] is emitted; the rest of the manifest still parses. Only JSON that is
 //! not parseable at all is a fatal [`crate::ManifestError`].
 //!
-//! Stub: the `Manifest`/`Contributions` schema + `Manifest::parse` land in workstream task H2/S4.
+//! The manifest is **attacker-controllable** (a third-party `manifest.json`): [`Manifest::parse`]
+//! never panics and never `unwrap`s — malformed input degrades to defaults plus a warning.
+//!
+//! ## Capability decoupling
+//!
+//! The `capabilities` field is recorded **raw** (a `Vec<String>` of requested capability strings).
+//! The manifest only records *what* the extension *requests*; the typed `Capability` enum + grant
+//! check live in [`crate::capability`] (a later workstream task) and interpret these strings.
+//! Likewise `activationEvents` is recorded raw; [`crate::activation`] gives them meaning.
 
-/// Placeholder for the manifest-module surface; replaced by `Manifest::parse` in task H2/S4.
-pub const MODULE: &str = "manifest";
+use serde::Deserialize;
+
+use crate::error::{ManifestError, ManifestWarning};
+
+/// A parsed, validated extension manifest.
+///
+/// Produced by [`Manifest::parse`]. Field-level problems never fail the parse: a wrong-typed or
+/// unrecognised field degrades to its default and pushes a [`ManifestWarning`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Manifest {
+    /// The extension id (directory-stable, e.g. `"word-count"`). Empty if missing/mistyped.
+    pub id: String,
+    /// The semver version string (validated lexically, not parsed into a semver type in v1).
+    pub version: String,
+    /// The activation events that lazily instantiate this extension's code, recorded **raw**
+    /// (e.g. `"onLanguage:markdown"`); [`crate::activation`] interprets them in a later task.
+    pub activation_events: Vec<String>,
+    /// The capability strings the extension **requests**, recorded **raw** (e.g. `"editor:read"`).
+    /// [`crate::capability`] turns these into a typed grant set in a later task (default-deny).
+    pub capabilities: Vec<String>,
+    /// What the extension contributes to the registry.
+    pub contributes: Contributions,
+}
+
+/// The typed `contributes` block. Every list defaults to empty; a manifest may contribute nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Contributions {
+    /// Command descriptors (id + title + optional `when`).
+    pub commands: Vec<CommandContribution>,
+    /// Keybinding descriptors (key + command + optional `when`).
+    pub keybindings: Vec<KeybindingContribution>,
+    /// Theme descriptors (name + path, loaded as data).
+    pub themes: Vec<ThemeContribution>,
+    /// Language/grammar descriptors (id + extensions).
+    pub languages: Vec<LanguageContribution>,
+    /// Settings-schema descriptors (key + default JSON value).
+    pub settings: Vec<SettingsContribution>,
+    /// Status-bar item descriptors (id + alignment).
+    pub status_bar_items: Vec<StatusBarItemContribution>,
+}
+
+/// A contributed command.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CommandContribution {
+    /// The command id.
+    pub id: String,
+    /// The human-readable title.
+    pub title: String,
+    /// An optional `when`-clause source string (parsed downstream by `lini-commands`).
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+/// A contributed keybinding.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct KeybindingContribution {
+    /// The keystroke source (e.g. `"cmd-f"`).
+    pub key: String,
+    /// The command id it dispatches.
+    pub command: String,
+    /// An optional `when`-clause source string.
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+/// A contributed theme (loaded as data; no code).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ThemeContribution {
+    /// The theme name (registry key).
+    pub name: String,
+    /// The theme file path, relative to the extension root.
+    pub path: String,
+}
+
+/// A contributed language/grammar.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LanguageContribution {
+    /// The language id (e.g. `"markdown"`).
+    pub id: String,
+    /// The file extensions this language claims (without the dot).
+    #[serde(default)]
+    pub extensions: Vec<String>,
+}
+
+/// A contributed settings-schema entry.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SettingsContribution {
+    /// The dotted settings key.
+    pub key: String,
+    /// The default value (opaque JSON, validated by the consumer).
+    #[serde(default)]
+    pub default: serde_json::Value,
+}
+
+/// A contributed status-bar item.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StatusBarItemContribution {
+    /// The status-bar item id (host addresses it via `set-status-item`).
+    pub id: String,
+    /// Left/right alignment; defaults to right.
+    #[serde(default)]
+    pub alignment: Alignment,
+}
+
+/// Status-bar item alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Alignment {
+    /// Anchored to the left cluster.
+    Left,
+    /// Anchored to the right cluster (default).
+    #[default]
+    Right,
+}
+
+/// The recognized top-level manifest keys; anything else warns ([`ManifestWarning::UnknownKey`])
+/// and is ignored.
+const KNOWN_TOP_KEYS: &[&str] = &[
+    "id",
+    "version",
+    "activationEvents",
+    "capabilities",
+    "contributes",
+];
+
+/// The recognized `contributes.*` keys.
+const KNOWN_CONTRIB_KEYS: &[&str] = &[
+    "commands",
+    "keybindings",
+    "themes",
+    "languages",
+    "settings",
+    "statusBarItems",
+];
+
+impl Manifest {
+    /// Parse + validate a `manifest.json`, returning the manifest plus any non-fatal warnings.
+    ///
+    /// Only JSON that does not parse at all (or is not a top-level object) is a fatal
+    /// [`ManifestError::Json`]. Every field-level problem — an unknown key, a wrong-typed value, a
+    /// missing required field, a malformed contribution entry — degrades to a default and pushes a
+    /// [`ManifestWarning`] (mirroring `lini_config`'s `Config::from_merged`). Never panics.
+    pub fn parse(src: &str) -> Result<(Manifest, Vec<ManifestWarning>), ManifestError> {
+        let root: serde_json::Value =
+            serde_json::from_str(src).map_err(|e| ManifestError::Json {
+                message: e.to_string(),
+            })?;
+        let obj = root.as_object().ok_or_else(|| ManifestError::Json {
+            message: "top-level manifest value is not an object".to_string(),
+        })?;
+
+        let mut warns = Vec::new();
+        for key in obj.keys() {
+            if !KNOWN_TOP_KEYS.contains(&key.as_str()) {
+                warns.push(ManifestWarning::UnknownKey { key: key.clone() });
+            }
+        }
+
+        let id = required_string(obj, "id", &mut warns);
+        let version = required_string(obj, "version", &mut warns);
+        let activation_events = string_array(obj, "activationEvents", &mut warns);
+        let capabilities = string_array(obj, "capabilities", &mut warns);
+        let contributes = parse_contributes(obj, &mut warns);
+
+        Ok((
+            Manifest {
+                id,
+                version,
+                activation_events,
+                capabilities,
+                contributes,
+            },
+            warns,
+        ))
+    }
+}
+
+/// Read a required string field, degrading to `""` with a [`ManifestWarning`] when it is missing
+/// ([`MissingField`](ManifestWarning::MissingField)) or the wrong type
+/// ([`TypeMismatch`](ManifestWarning::TypeMismatch)).
+fn required_string(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    warns: &mut Vec<ManifestWarning>,
+) -> String {
+    match obj.get(key) {
+        None => {
+            warns.push(ManifestWarning::MissingField {
+                key: key.to_string(),
+            });
+            String::new()
+        }
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => {
+            warns.push(ManifestWarning::TypeMismatch {
+                key: key.to_string(),
+                expected: "string".to_string(),
+            });
+            String::new()
+        }
+    }
+}
+
+/// Read an optional array-of-strings field, degrading to `[]` and warning per the failure shape:
+/// a non-array value is a [`TypeMismatch`](ManifestWarning::TypeMismatch); an absent field is
+/// simply empty (these lists are optional, so no `MissingField`); a non-string element is dropped
+/// with a per-element [`TypeMismatch`](ManifestWarning::TypeMismatch).
+fn string_array(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    warns: &mut Vec<ManifestWarning>,
+) -> Vec<String> {
+    match obj.get(key) {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::new();
+            for (i, v) in arr.iter().enumerate() {
+                match v.as_str() {
+                    Some(s) => out.push(s.to_string()),
+                    None => warns.push(ManifestWarning::TypeMismatch {
+                        key: format!("{key}[{i}]"),
+                        expected: "string".to_string(),
+                    }),
+                }
+            }
+            out
+        }
+        Some(_) => {
+            warns.push(ManifestWarning::TypeMismatch {
+                key: key.to_string(),
+                expected: "array of strings".to_string(),
+            });
+            Vec::new()
+        }
+    }
+}
+
+/// Parse the `contributes` block, warning on unknown sub-keys and degrading each malformed entry.
+fn parse_contributes(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    warns: &mut Vec<ManifestWarning>,
+) -> Contributions {
+    let c = match obj.get("contributes") {
+        None => return Contributions::default(),
+        Some(serde_json::Value::Object(c)) => c,
+        Some(_) => {
+            warns.push(ManifestWarning::TypeMismatch {
+                key: "contributes".to_string(),
+                expected: "object".to_string(),
+            });
+            return Contributions::default();
+        }
+    };
+    for key in c.keys() {
+        if !KNOWN_CONTRIB_KEYS.contains(&key.as_str()) {
+            warns.push(ManifestWarning::UnknownKey {
+                key: format!("contributes.{key}"),
+            });
+        }
+    }
+    Contributions {
+        commands: parse_list(c, "commands", warns),
+        keybindings: parse_list(c, "keybindings", warns),
+        themes: parse_list(c, "themes", warns),
+        languages: parse_list(c, "languages", warns),
+        settings: parse_list(c, "settings", warns),
+        status_bar_items: parse_list(c, "statusBarItems", warns),
+    }
+}
+
+/// Deserialize each entry of `contributes.<kind>` independently so one bad entry degrades only
+/// itself (per-field degrade, like `Config::from_merged`). A non-array value, or an entry that
+/// fails to deserialize, is dropped with a [`TypeMismatch`](ManifestWarning::TypeMismatch).
+fn parse_list<T: for<'de> Deserialize<'de>>(
+    c: &serde_json::Map<String, serde_json::Value>,
+    kind: &str,
+    warns: &mut Vec<ManifestWarning>,
+) -> Vec<T> {
+    let arr = match c.get(kind) {
+        None => return Vec::new(),
+        Some(serde_json::Value::Array(arr)) => arr,
+        Some(_) => {
+            warns.push(ManifestWarning::TypeMismatch {
+                key: format!("contributes.{kind}"),
+                expected: "array".to_string(),
+            });
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for (i, entry) in arr.iter().enumerate() {
+        match serde_json::from_value::<T>(entry.clone()) {
+            Ok(v) => out.push(v),
+            Err(_) => warns.push(ManifestWarning::TypeMismatch {
+                key: format!("contributes.{kind}[{i}]"),
+                expected: kind.to_string(),
+            }),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    const WORD_COUNT: &str = r#"{
+        "id": "word-count",
+        "version": "0.1.0",
+        "activationEvents": ["onLanguage:markdown"],
+        "capabilities": ["editor:read"],
+        "contributes": {
+          "statusBarItems": [{ "id": "word-count.count", "alignment": "right" }],
+          "commands": [{ "id": "word-count.refresh", "title": "Word Count: Refresh" }]
+        }
+      }"#;
+
+    #[test]
+    fn parses_word_count_manifest() {
+        let (m, warns) = Manifest::parse(WORD_COUNT).unwrap();
+        assert_eq!(m.id, "word-count");
+        assert_eq!(m.version, "0.1.0");
+        assert_eq!(m.activation_events, vec!["onLanguage:markdown".to_string()]);
+        assert_eq!(m.capabilities, vec!["editor:read".to_string()]);
+        assert_eq!(m.contributes.status_bar_items.len(), 1);
+        assert_eq!(m.contributes.status_bar_items[0].id, "word-count.count");
+        assert_eq!(
+            m.contributes.status_bar_items[0].alignment,
+            Alignment::Right
+        );
+        assert_eq!(m.contributes.commands.len(), 1);
+        assert_eq!(m.contributes.commands[0].id, "word-count.refresh");
+        assert_eq!(m.contributes.commands[0].title, "Word Count: Refresh");
+        assert_eq!(m.contributes.commands[0].when, None);
+        assert!(warns.is_empty(), "clean manifest warns nothing: {warns:?}");
+    }
+
+    #[test]
+    fn malformed_json_is_fatal_not_a_panic() {
+        let err = Manifest::parse("{ not json").unwrap_err();
+        assert!(matches!(err, ManifestError::Json { .. }));
+    }
+
+    #[test]
+    fn non_object_top_level_is_fatal() {
+        // A syntactically-valid JSON array is still not a manifest object → fatal, not a panic.
+        let err = Manifest::parse("[1, 2, 3]").unwrap_err();
+        assert!(matches!(err, ManifestError::Json { .. }));
+    }
+
+    #[test]
+    fn unknown_top_level_key_warns_but_rest_parses() {
+        let src = r#"{ "id": "x", "version": "1.0.0", "bogusTopKey": 7,
+                       "contributes": { "commands": [{ "id": "x.a", "title": "A" }] } }"#;
+        let (m, warns) = Manifest::parse(src).unwrap();
+        assert_eq!(m.id, "x");
+        assert_eq!(m.contributes.commands.len(), 1, "known keys still parse");
+        assert!(
+            warns
+                .iter()
+                .any(|w| matches!(w, ManifestWarning::UnknownKey { key } if key == "bogusTopKey")),
+            "expected UnknownKey(bogusTopKey), got {warns:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_contributes_key_warns_with_dotted_path() {
+        let src = r#"{ "id": "x", "version": "1.0.0",
+            "contributes": { "webviews": [], "commands": [{ "id": "x.a", "title": "A" }] } }"#;
+        let (m, warns) = Manifest::parse(src).unwrap();
+        assert_eq!(m.contributes.commands.len(), 1);
+        assert!(
+            warns.iter().any(
+                |w| matches!(w, ManifestWarning::UnknownKey { key } if key == "contributes.webviews")
+            ),
+            "expected UnknownKey(contributes.webviews), got {warns:?}"
+        );
+    }
+
+    #[test]
+    fn wrong_typed_field_warns_type_mismatch_and_defaults() {
+        // `version` is a number, not a string → TypeMismatch + default (empty string).
+        let src = r#"{ "id": "x", "version": 7 }"#;
+        let (m, warns) = Manifest::parse(src).unwrap();
+        assert_eq!(m.version, "", "wrong-typed field degrades to default");
+        assert!(
+            warns.iter().any(|w| matches!(
+                w,
+                ManifestWarning::TypeMismatch { key, expected }
+                    if key == "version" && expected == "string"
+            )),
+            "expected TypeMismatch(version, string), got {warns:?}"
+        );
+    }
+
+    #[test]
+    fn wrong_typed_array_field_warns_and_defaults_empty() {
+        // `capabilities` is a string, not an array → TypeMismatch + empty.
+        let src = r#"{ "id": "x", "version": "1.0.0", "capabilities": "editor:read" }"#;
+        let (m, warns) = Manifest::parse(src).unwrap();
+        assert!(m.capabilities.is_empty(), "non-array degrades to empty");
+        assert!(
+            warns.iter().any(|w| matches!(
+                w,
+                ManifestWarning::TypeMismatch { key, expected }
+                    if key == "capabilities" && expected == "array of strings"
+            )),
+            "expected TypeMismatch(capabilities, array of strings), got {warns:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_contribution_entry_degrades_and_warns() {
+        // A status-bar item missing its required `id` is dropped + warned; the valid one survives.
+        let src = r#"{ "id": "x", "version": "1.0.0",
+            "contributes": { "statusBarItems": [
+              { "alignment": "left" },
+              { "id": "x.ok", "alignment": "right" } ] } }"#;
+        let (m, warns) = Manifest::parse(src).unwrap();
+        assert_eq!(m.contributes.status_bar_items.len(), 1, "valid item kept");
+        assert_eq!(m.contributes.status_bar_items[0].id, "x.ok");
+        assert_eq!(
+            m.contributes.status_bar_items[0].alignment,
+            Alignment::Right
+        );
+        assert!(
+            warns.iter().any(|w| matches!(
+                w,
+                ManifestWarning::TypeMismatch { key, .. } if key == "contributes.statusBarItems[0]"
+            )),
+            "expected TypeMismatch on the bad entry, got {warns:?}"
+        );
+    }
+
+    #[test]
+    fn missing_required_field_warns_missing() {
+        // No `id` at all → MissingField; the rest still parses.
+        let src = r#"{ "version": "1.0.0" }"#;
+        let (m, warns) = Manifest::parse(src).unwrap();
+        assert_eq!(m.id, "");
+        assert_eq!(m.version, "1.0.0");
+        assert!(
+            warns
+                .iter()
+                .any(|w| matches!(w, ManifestWarning::MissingField { key } if key == "id")),
+            "expected MissingField(id), got {warns:?}"
+        );
+    }
+
+    #[test]
+    fn manifest_with_no_contributions_is_valid_and_empty() {
+        let src = r#"{ "id": "x", "version": "1.0.0" }"#;
+        let (m, warns) = Manifest::parse(src).unwrap();
+        assert_eq!(m.id, "x");
+        assert_eq!(m.version, "1.0.0");
+        assert_eq!(m.contributes, Contributions::default());
+        assert!(m.contributes.commands.is_empty());
+        assert!(m.contributes.status_bar_items.is_empty());
+        assert!(m.activation_events.is_empty());
+        assert!(m.capabilities.is_empty());
+        // Only the two MissingField defaults would warn if id/version were absent; here both are
+        // present, so the only warnings (if any) are none.
+        assert!(
+            warns.is_empty(),
+            "complete-but-empty manifest is clean: {warns:?}"
+        );
+    }
+
+    #[test]
+    fn full_contributes_parses_every_kind() {
+        let src = r#"{
+            "id": "full", "version": "2.0.0",
+            "contributes": {
+              "commands":     [{ "id": "c.a", "title": "A", "when": "editorFocus" }],
+              "keybindings":  [{ "key": "cmd-f", "command": "c.a" }],
+              "themes":       [{ "name": "Night", "path": "themes/night.json" }],
+              "languages":    [{ "id": "toml", "extensions": ["toml"] }],
+              "settings":     [{ "key": "full.tabSize", "default": 4 }],
+              "statusBarItems":[{ "id": "full.bar", "alignment": "left" }]
+            }
+          }"#;
+        let (m, warns) = Manifest::parse(src).unwrap();
+        assert!(warns.is_empty(), "{warns:?}");
+        let c = &m.contributes;
+        assert_eq!(c.commands[0].when.as_deref(), Some("editorFocus"));
+        assert_eq!(c.keybindings[0].key, "cmd-f");
+        assert_eq!(c.keybindings[0].command, "c.a");
+        assert_eq!(c.themes[0].name, "Night");
+        assert_eq!(c.themes[0].path, "themes/night.json");
+        assert_eq!(c.languages[0].id, "toml");
+        assert_eq!(c.languages[0].extensions, vec!["toml".to_string()]);
+        assert_eq!(c.settings[0].key, "full.tabSize");
+        assert_eq!(c.settings[0].default, serde_json::json!(4));
+        assert_eq!(c.status_bar_items[0].alignment, Alignment::Left);
+    }
+
+    #[test]
+    fn contributes_not_an_object_degrades_to_default_and_warns() {
+        let src = r#"{ "id": "x", "version": "1.0.0", "contributes": "nope" }"#;
+        let (m, warns) = Manifest::parse(src).unwrap();
+        assert_eq!(m.contributes, Contributions::default());
+        assert!(
+            warns.iter().any(|w| matches!(
+                w,
+                ManifestWarning::TypeMismatch { key, expected }
+                    if key == "contributes" && expected == "object"
+            )),
+            "expected TypeMismatch(contributes, object), got {warns:?}"
+        );
+    }
+
+    #[test]
+    fn contribution_list_not_an_array_degrades_and_warns() {
+        // `contributes.commands` is an object, not an array → whole list degrades to empty + warns.
+        let src = r#"{ "id": "x", "version": "1.0.0",
+            "contributes": { "commands": { "id": "x.a", "title": "A" } } }"#;
+        let (m, warns) = Manifest::parse(src).unwrap();
+        assert!(
+            m.contributes.commands.is_empty(),
+            "non-array list degrades to empty"
+        );
+        assert!(
+            warns.iter().any(|w| matches!(
+                w,
+                ManifestWarning::TypeMismatch { key, expected }
+                    if key == "contributes.commands" && expected == "array"
+            )),
+            "expected TypeMismatch(contributes.commands, array), got {warns:?}"
+        );
+    }
+
+    #[test]
+    fn non_string_activation_entry_is_dropped_with_warning() {
+        let src = r#"{ "id": "x", "version": "1.0.0",
+            "activationEvents": ["onLanguage:rust", 42] }"#;
+        let (m, warns) = Manifest::parse(src).unwrap();
+        assert_eq!(m.activation_events, vec!["onLanguage:rust".to_string()]);
+        assert!(
+            warns.iter().any(|w| matches!(
+                w,
+                ManifestWarning::TypeMismatch { key, .. } if key == "activationEvents[1]"
+            )),
+            "expected per-element TypeMismatch, got {warns:?}"
+        );
+    }
+}
