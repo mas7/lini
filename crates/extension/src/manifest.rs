@@ -81,20 +81,40 @@ pub struct KeybindingContribution {
     pub when: Option<String>,
 }
 
+/// A contributed scope's resolved style: its `#rrggbb` foreground plus font modifiers. Mirrors the
+/// `{ fg, bold, italic, underline }` table form `lini_config`'s theme parser round-trips, so a
+/// theme rebuilt from these contributions equals the bundled one byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ThemeScopeStyle {
+    /// Foreground color as `#rrggbb`.
+    pub color: String,
+    /// Bold weight.
+    #[serde(default)]
+    pub bold: bool,
+    /// Italic slant.
+    #[serde(default)]
+    pub italic: bool,
+    /// Underline decoration.
+    #[serde(default)]
+    pub underline: bool,
+}
+
 /// A contributed theme (loaded as data; no code).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ThemeContribution {
     /// The theme name (registry key).
     pub name: String,
     /// The theme file path, relative to the extension root (external file-based extensions; empty
-    /// for built-ins, which carry their color data inline in [`scopes`](Self::scopes) instead).
+    /// for built-ins, which carry their style data inline in [`scopes`](Self::scopes) instead).
     #[serde(default)]
     pub path: String,
-    /// The resolved scope → `#rrggbb` color map. Built-ins fill this directly (from
-    /// `lini_config::Theme::scope_colors`); external file-based themes leave it empty until the
+    /// The resolved scope → style map. Built-ins fill this directly (from
+    /// `lini_config::Theme::scope_styles`); external file-based themes leave it empty until the
     /// referenced [`path`](Self::path) is loaded (deferred — v1 wires only the built-in themes).
+    /// Each entry carries the full style (color + bold/italic/underline) so a theme rebuilt from
+    /// these contributions equals the bundled one byte-for-byte.
     #[serde(default)]
-    pub scopes: std::collections::BTreeMap<String, String>,
+    pub scopes: std::collections::BTreeMap<String, ThemeScopeStyle>,
 }
 
 /// A contributed language/grammar.

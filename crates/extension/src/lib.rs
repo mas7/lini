@@ -42,6 +42,6 @@ pub use host::{
 pub use limits::{StoreLimitsSpec, MAX_ACTIVATION_DEADLINE, MAX_GUEST_MEMORY_BYTES};
 pub use manifest::{
     Alignment, CommandContribution, Contributions, KeybindingContribution, LanguageContribution,
-    Manifest, SettingsContribution, StatusBarItemContribution, ThemeContribution,
+    Manifest, SettingsContribution, StatusBarItemContribution, ThemeContribution, ThemeScopeStyle,
 };
 pub use registry::{PrecedenceTier, Registry};
