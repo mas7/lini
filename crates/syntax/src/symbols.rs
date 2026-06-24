@@ -209,24 +209,30 @@ pub fn symbols(snapshot: &Snapshot, lang: LanguageId) -> Vec<Symbol> {
     dedup_by_definition_node(out)
 }
 
-/// Collapse symbols that name the same definition node (same `byte_range.start`) into one, keeping
+/// Collapse symbols that name the same definition node (same `byte_range`) into one, keeping
 /// the more-specific kind ([`SymbolKind::specificity`]). Overlapping tags rules can fire twice for
 /// one node (e.g. Rust impl methods → `Method` *and* `Function`); document order is preserved (the
 /// surviving symbol stays at the colliding group's first position).
+///
+/// The key is the FULL `(start, end)` byte range — not just `start` — so two distinct definitions
+/// that share a start byte (possible with nested-node tag rules) are never wrongly collapsed.
 fn dedup_by_definition_node(symbols: Vec<Symbol>) -> Vec<Symbol> {
     use std::collections::HashMap;
-    // start byte → index of the kept symbol in `out`.
-    let mut seen: HashMap<usize, usize> = HashMap::with_capacity(symbols.len());
+    // (start, end) byte range → index of the kept symbol in `out`. Keying on the FULL
+    // range (not just start) so two distinct definitions sharing a start byte never collide.
+    let mut seen: HashMap<(usize, usize), usize> =
+        HashMap::with_capacity(symbols.len());
     let mut out: Vec<Symbol> = Vec::with_capacity(symbols.len());
     for sym in symbols {
-        match seen.get(&sym.byte_range.start) {
+        let key = (sym.byte_range.start, sym.byte_range.end);
+        match seen.get(&key) {
             Some(&idx) => {
                 if sym.kind.specificity() > out[idx].kind.specificity() {
                     out[idx] = sym; // a more-specific kind wins (e.g. Method over Function).
                 }
             }
             None => {
-                seen.insert(sym.byte_range.start, out.len());
+                seen.insert(key, out.len());
                 out.push(sym);
             }
         }
@@ -394,6 +400,28 @@ impl S {
             ],
             "exact ordered symbol list (no duplicate impl methods)"
         );
+    }
+
+    // ── dedup full-range key ─────────────────────────────────────────────────
+
+    #[test]
+    fn dedup_keys_on_full_range_not_just_start() {
+        // Two definitions sharing a start byte but DIFFERENT end bytes must both survive.
+        // Under the old (start-only) key they would collide; the full (start, end) key keeps both.
+        let a = Symbol {
+            name: "a".into(),
+            kind: SymbolKind::Function,
+            byte_range: 0..3,
+            line: 1,
+        };
+        let b = Symbol {
+            name: "b".into(),
+            kind: SymbolKind::Function,
+            byte_range: 0..5,
+            line: 1,
+        };
+        let out = dedup_by_definition_node(vec![a, b]);
+        assert_eq!(out.len(), 2, "distinct ranges sharing a start must not collapse");
     }
 
     // ── Python: golden ───────────────────────────────────────────────────────
