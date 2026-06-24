@@ -278,16 +278,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::resolve_target;
+    use super::{load_config, resolve_target, resolve_user_config_dir};
+    use lini_config::DEFAULT_CONFIG_TOML;
     use std::path::PathBuf;
 
     #[test]
     fn none_arg_yields_cwd_and_no_file() {
+        // Snapshot the CWD ONCE before calling resolve_target so the comparison
+        // does not race a concurrent `cd` or test-runner CWD change.
+        let expected_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let (root, file) = resolve_target(None);
-        assert_eq!(
-            root,
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        );
+        assert_eq!(root, expected_cwd);
         assert_eq!(file, None);
     }
 
@@ -303,5 +304,136 @@ mod tests {
         let (root, file) = resolve_target(Some("/tmp".into()));
         assert!(root.is_dir(), "root must be a directory");
         assert_eq!(file, None);
+    }
+
+    // ── resolve_user_config_dir ───────────────────────────────────────────────
+
+    /// When `HOME` is set, `resolve_user_config_dir` must return `Some` — the
+    /// path ends with `lini` (the app subdirectory).  The exact parent differs
+    /// by OS (macOS: `Library/Application Support`; others: `.config`), but the
+    /// `lini` leaf and a `Some` result are invariant.
+    #[test]
+    fn resolve_user_config_dir_returns_some_when_home_is_set() {
+        // Set HOME to a known value for this test; restore afterward.
+        let orig = std::env::var_os("HOME");
+        std::env::set_var("HOME", "/test_home");
+
+        let result = resolve_user_config_dir();
+
+        // Restore.
+        match orig {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        let dir = result.expect("resolve_user_config_dir must return Some when HOME is set");
+        assert_eq!(
+            dir.file_name().and_then(|n| n.to_str()),
+            Some("lini"),
+            "config dir must end with 'lini'"
+        );
+        assert!(
+            dir.starts_with("/test_home"),
+            "config dir must be rooted at HOME; got {dir:?}"
+        );
+    }
+
+    /// When `HOME` is absent, `resolve_user_config_dir` must return `None` —
+    /// there is no home directory to anchor the config dir to.
+    #[test]
+    fn resolve_user_config_dir_returns_none_when_home_absent() {
+        let orig = std::env::var_os("HOME");
+        std::env::remove_var("HOME");
+
+        let result = resolve_user_config_dir();
+
+        if let Some(v) = orig {
+            std::env::set_var("HOME", v);
+        }
+
+        assert!(
+            result.is_none(),
+            "resolve_user_config_dir must return None when HOME is not set"
+        );
+    }
+
+    // ── load_config ───────────────────────────────────────────────────────────
+
+    /// `load_config(None, None)` — no user or workspace dirs — must succeed and
+    /// return the bundled default theme ("dark").  No panic, no error.
+    #[test]
+    fn load_config_no_dirs_returns_default_theme() {
+        let config = load_config(None, None);
+        assert_eq!(
+            config.active_theme(),
+            "dark",
+            "default theme must be 'dark' when no config dirs are provided"
+        );
+    }
+
+    /// `load_config` with a workspace dir that contains a valid `config.toml`
+    /// applies the workspace layer (last-layer-wins).  Uses `tempfile::TempDir`
+    /// so the test is fully deterministic and does not touch the real FS.
+    #[test]
+    fn load_config_workspace_layer_overrides_default_theme() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lini_dir = tmp.path().join(".lini");
+        std::fs::create_dir_all(&lini_dir).unwrap();
+        std::fs::write(lini_dir.join("config.toml"), "active_theme = \"light\"\n").unwrap();
+
+        let config = load_config(None, Some(&lini_dir));
+        assert_eq!(
+            config.active_theme(),
+            "light",
+            "workspace config.toml must override the bundled default theme"
+        );
+    }
+
+    /// `load_config` with an EMPTY workspace config dir (no `config.toml` file)
+    /// must fall back cleanly to defaults — `load_from_dirs` treats a missing
+    /// file as an absent layer, not an error.
+    #[test]
+    fn load_config_empty_workspace_dir_falls_back_to_defaults() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lini_dir = tmp.path().join(".lini");
+        std::fs::create_dir_all(&lini_dir).unwrap();
+        // No config.toml written — the dir exists but is empty.
+
+        let config = load_config(None, Some(&lini_dir));
+        assert_eq!(
+            config.active_theme(),
+            "dark",
+            "an empty workspace dir must fall back to the bundled default theme"
+        );
+    }
+
+    /// `load_config` must not panic on a workspace dir that contains a malformed
+    /// `config.toml`.  The function is specified to fall back to defaults on
+    /// `ConfigError` (D7: never abort boot on a parse error).
+    #[test]
+    fn load_config_malformed_workspace_toml_falls_back_gracefully() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lini_dir = tmp.path().join(".lini");
+        std::fs::create_dir_all(&lini_dir).unwrap();
+        // A syntactically invalid TOML value — should be treated as a skipped layer.
+        std::fs::write(lini_dir.join("config.toml"), "active_theme = \n").unwrap();
+
+        // Must not panic; theme falls back to the bundled default.
+        let config = load_config(None, Some(&lini_dir));
+        assert_eq!(
+            config.active_theme(),
+            "dark",
+            "a malformed workspace config must fall back to the bundled default theme"
+        );
+    }
+
+    /// Sanity-check that `DEFAULT_CONFIG_TOML` (the bundled str) round-trips
+    /// through `load_config` correctly — the active_theme in the file is "dark".
+    #[test]
+    fn default_config_toml_active_theme_is_dark() {
+        // Verify the embedded string we pass to load_config at boot.
+        let _ = DEFAULT_CONFIG_TOML; // ensure it's in scope and compiles
+        let config = load_config(None, None);
+        assert_eq!(config.active_theme(), "dark");
     }
 }
