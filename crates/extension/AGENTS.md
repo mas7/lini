@@ -1,0 +1,156 @@
+# `lini-extension` — Charter (AGENTS.md)
+
+## Purpose
+
+`lini-extension` is the **headless extension host core** (L3, GPU-free). It owns the extension model
+end-to-end *except* rendering and the live editor state:
+
+- the `manifest.json` schema + **friendly, non-fatal validation** (per-field degrade, mirroring
+  `lini-config`: a malformed field warns and drops, the rest still parse — it never panics);
+- the **precedence-tiered contribution registry** (commands, keybindings, themes, languages,
+  settings, status-bar items), deduplicated and ordered by precedence tier;
+- **activation-event matching** + lazy-instantiation hooks (`onLanguage:*`, `onCommand:*`, …);
+- the **default-deny capability/limits model** — an empty grant set permits nothing; resource
+  ceilings (epoch deadline, guest memory cap) are enforced by the wasmtime sandbox;
+- the **frozen `lini:ext@0.1.0` WIT world** (`wit/lini.wit`, frozen + compat-tested; additive-only
+  evolution), and the wasmtime component-model host glue that drives capability-gated,
+  epoch-interrupted, memory-capped guest calls;
+- the narrow read-only host **service traits** (`HostEditor`, `HostWorkspace`, `HostStatusBar`,
+  `HostNotify`) that `lini-workbench` implements over the live editor.
+
+It does **NOT** render anything, does **NOT** touch GPUI, and does **NOT** own the live `Document`/
+`Workspace` — it reaches them only through the service traits, which `workbench` implements. There is
+no upward or sideways edge: this crate links only the lower layers `lini-core`, `lini-config`,
+`lini-commands` plus external crates.
+
+## Public API contract
+
+The stable public surface lands incrementally across the Phase 6 workstreams (H2–H7 / S2–S8 / X);
+this charter enumerates the **planned** re-exports so the contract is reviewed up front. Everything
+not listed stays private.
+
+- **Crate guard:** `CRATE_NAME: &str` — the package name (`"lini-extension"`), used by the
+  governance smoke test and diagnostics. **(SHIPPED in this task.)**
+- **Errors / warnings** (`error`): `ManifestError`, `ManifestWarning`, `RegistryError`, `HostError`,
+  `CapabilityDenied`. Typed `thiserror` enums/struct; a malformed manifest, a denied capability, or a
+  guest trap is a *value*, never an abort. **(Stub shipped this task; variants grow with H2/H4/H6.)**
+- **Manifest** (`manifest`): `Manifest`, `Contributions`, and the per-contribution descriptors;
+  `Manifest::parse(&str) -> Result<(Manifest, Vec<ManifestWarning>), ManifestError>`.
+- **Registry** (`registry`): `Registry`, `PrecedenceTier`.
+- **Activation** (`activation`): `ActivationEvent`, `ActivationSet`.
+- **Capability** (`capability`): `Capability`, `GrantSet` (default-deny), `GrantWarning`.
+- **Limits** (`limits`): `Limits`, `MAX_ACTIVATION_DEADLINE`, `MAX_GUEST_MEMORY_BYTES`.
+- **Host seam** (`host`): the service traits `HostEditor`, `HostWorkspace`, `HostStatusBar`,
+  `HostNotify` (defined here, implemented in `workbench`), and the wasmtime host driver.
+
+Each module currently ships a documented placeholder so the crate compiles; its owning workstream
+task replaces the placeholder with the real surface and updates this section in the same change
+(docs-follow-code).
+
+## Allowed dependencies
+
+Internal (workspace) crates — strictly lower-layer per the Constitution's L3 layering line
+(`extension -> core, config, commands`):
+
+- `lini-core` (L0) — shared primitives and error helpers.
+- `lini-config` (L1) — the config/warning conventions the manifest validation mirrors; the
+  `extension -> config` edge is reserved in the Constitution's L3 line.
+- `lini-commands` (L2) — command/keybinding metadata the contribution registry feeds into.
+
+External crates:
+
+- `serde` (with `derive`) — typed deserialization of the `manifest.json` schema.
+- `serde_json` — JSON parsing for `manifest.json`.
+- `thiserror` — structured error enums (the library error convention).
+- `wasmtime` + `wit-bindgen` — the component-model host runtime + guest-binding generator. **Pinned
+  EXACT as ONE locked unit** in `[workspace.dependencies]` (`wasmtime = "=46.0.0"`,
+  `wit-bindgen = "=0.58.0"`): they share the WIT/component-model ABI, so neither floats independently
+  via `cargo update`. Declared now, exercised from the host runtime task (S5) onward.
+
+Dev-only:
+
+- `proptest` — oracle proptests for manifest parse/validate, registry dedup/precedence, the
+  capability grant logic, and activation matching.
+
+**Explicitly excluded (no upward or sideways edge):** `gpui` (any version), `lini-editor`,
+`lini-workbench`, `lini-fs`, `lini-text`, `lini-syntax`, `lini-search`. This crate must remain pure
+and headless; the only path to the live editor is the host service traits, implemented in
+`workbench`.
+
+## Invariants
+
+1. **Never panics on malformed input.** A malformed `manifest.json` degrades to defaults plus a
+   `ManifestWarning` (mirroring `lini_config::ConfigWarning`); only un-parseable JSON is a fatal
+   `ManifestError`. No `unwrap()`/`expect()` outside `#[cfg(test)]` (the workspace `deny` lint).
+
+2. **Capabilities are default-deny.** An empty `GrantSet` permits *nothing*; every capability-bearing
+   host import is refused unless the manifest explicitly granted it. `editor:read` never implies
+   `editor:write`. A wildcard `fs:read **` grant is surfaced loudly as a `GrantWarning`.
+
+3. **Resource ceilings are enforced.** Guest instances run under an epoch deadline and a memory cap;
+   exceeding either traps the guest (a `HostError`, never a host-process abort). The deadline is a
+   *value* advanced manually in tests (clock-free), keeping the limit logic headless.
+
+4. **The WIT world is frozen + additive-only.** `wit/lini.wit` defines `lini:ext@0.1.0`; a
+   compatibility test pins it so it only ever evolves additively (see the WIT playbook). A bump of
+   the `wasmtime`/`wit-bindgen` unit re-runs the compat + host/limit tests.
+
+5. **Headless and clock-free.** All capability/limit/manifest/registry/activation logic is testable
+   without GPUI, a display server, or a real clock. The thin wasmtime runtime glue is the only part
+   that touches the sandbox, and it is covered by the X integration test.
+
+6. **GPU-free, no upward edge.** This crate never links `gpui` and never depends on `editor`,
+   `workbench`, `fs`, `text`, `syntax`, or `search`. The live editor is reached only through the
+   host service traits, which `workbench` implements.
+
+## Patterns
+
+- **Per-key serde degrade.** Manifest parsing mirrors `Config::from_merged`: one bad field warns and
+  drops, the rest deserialize. The parse returns `(Manifest, Vec<ManifestWarning>)`, never aborting
+  on a recoverable field.
+- **`thiserror` enums per concern.** Each failure domain (manifest, registry, host, capability) has
+  its own typed enum/struct; errors are values, formatted for humans via `#[error(...)]`.
+- **Default-deny grant check.** Every host import asks the `GrantSet` whether its required
+  `Capability` was granted; the default (empty) answer is "no". The check names the missing
+  capability so denials are diagnosable.
+- **Service-trait seam.** The host never owns the editor: it calls `HostEditor`/`HostWorkspace`/
+  `HostStatusBar`/`HostNotify`, defined here and implemented in `workbench` over the live
+  `Document`/`Workspace`. Host calls are `async` so they run off the UI thread.
+
+## Anti-patterns
+
+- **Never call GPUI.** Not even under `#[cfg(test)]`. Rendering, scheduling, and dispatch live in
+  `lini-workbench`.
+- **Never `unwrap()`/`expect()` on guest or manifest input.** A malformed manifest or a guest trap is
+  a typed value, never a panic. (The workspace `deny` lint enforces this outside tests.)
+- **Never expose the view tree.** This crate has no `Document`/`Workspace`/view types; it only knows
+  the host service traits.
+- **Never take an upward or sideways edge.** No `gpui`, no `lini-editor`/`lini-workbench`/`lini-fs`/
+  `lini-text`/`lini-syntax`/`lini-search`.
+- **Never block.** Host calls are async (`async` trait methods); the wasmtime host drives them
+  off the UI thread.
+- **Never float the wasm unit independently.** `wasmtime` and `wit-bindgen` are pinned exact as one
+  locked unit; bumping one without the other (or without re-running the compat/host tests) is
+  forbidden.
+
+## How to extend
+
+- **Add the crate / general conventions:** [`docs/workflows/add-a-crate.md`](../../docs/workflows/add-a-crate.md).
+- **Add an extension contribution point:**
+  [`docs/workflows/add-an-extension-contribution-point.md`](../../docs/workflows/add-an-extension-contribution-point.md).
+- **Evolve the WIT contract (additive-only):**
+  [`docs/workflows/evolve-the-wit-contract.md`](../../docs/workflows/evolve-the-wit-contract.md).
+
+## Tests
+
+- **Headless ≥90% coverage** (the crate is in `PURE_CRATES`): manifest parse/validate, registry
+  dedup/precedence, capability grant logic, and activation matching are each oracle-tested with
+  independent oracles and proptests, all without GPUI or a display server.
+- **The wasmtime integration test** (`tests/host_integration.rs`, workstream X) covers the thin
+  runtime glue (instantiate → capability-gated host calls → epoch/memory limits), since the sandbox
+  itself is not unit-coverable headlessly.
+- **The WIT compatibility test** (workstream S6) pins `wit/lini.wit` v0 so the world evolves only
+  additively.
+- **The governance smoke test** (`tests/charter_layering.rs`, this task) asserts the crate links as
+  an external dependency and exposes `CRATE_NAME`.
+- All tests are deterministic (no unseeded clock/random) and run under `cargo xtask check`.

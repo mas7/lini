@@ -1,0 +1,24 @@
+[package]
+name = "lini-extension"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lini-core = { path = "../core" }
+lini-config = { path = "../config" }
+lini-commands = { path = "../commands" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# The wasmtime component-model host + wit-bindgen guest generator, pinned as ONE locked unit in
+# `[workspace.dependencies]` (they share the WIT/component-model ABI). Declared now but unused until
+# the host runtime lands (workstream S5+) — cargo does not warn on a declared-but-unused manifest dep.
+wasmtime = { workspace = true }
+wit-bindgen = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
