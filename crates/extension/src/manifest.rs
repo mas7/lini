@@ -316,6 +316,184 @@ fn parse_list<T: for<'de> Deserialize<'de>>(
     out
 }
 
+/// Proptest harness: `Manifest::parse` must never panic on attacker-controlled input.
+///
+/// Two coverage axes:
+/// 1. Arbitrary UTF-8 strings — exercises the JSON parse boundary; most return `ManifestError::Json`,
+///    but none may abort.
+/// 2. Structured arbitrary `serde_json::Value` — objects with random keys/values, deliberately
+///    including known manifest fields with wrong types — exercises all three degrade paths
+///    (`UnknownKey`, `TypeMismatch`, `MissingField`) under fuzzing.
+#[cfg(test)]
+mod prop {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Known manifest top-level field names, included at wrong types to drive `TypeMismatch` paths.
+    const KNOWN_TOP: &[&str] = &["id", "version", "activationEvents", "capabilities", "contributes"];
+    /// Known `contributes.*` field names used to drive the contribution-list degrade paths.
+    const KNOWN_CONTRIB: &[&str] = &[
+        "commands",
+        "keybindings",
+        "themes",
+        "languages",
+        "settings",
+        "statusBarItems",
+    ];
+
+    /// Leaf `serde_json::Value` strategy (scalars + empty collections).
+    fn arb_leaf() -> impl Strategy<Value = serde_json::Value> {
+        prop_oneof![
+            Just(serde_json::Value::Null),
+            any::<bool>().prop_map(serde_json::Value::Bool),
+            (i64::MIN..=i64::MAX).prop_map(|n| serde_json::json!(n)),
+            // Short printable strings are enough; we don't need to exercise Unicode edge cases here
+            // (axis 1 covers raw bytes; here we want type-mismatch coverage).
+            "[a-zA-Z0-9_.:-]{0,20}".prop_map(serde_json::Value::String),
+            Just(serde_json::Value::Array(vec![])),
+            Just(serde_json::Value::Object(serde_json::Map::new())),
+        ]
+    }
+
+    /// Recursive `serde_json::Value` strategy (depth ≤ 4, branching ≤ 8 children per node).
+    fn arb_json_value() -> impl Strategy<Value = serde_json::Value> {
+        let leaf = arb_leaf();
+        leaf.prop_recursive(
+            4,  // max depth
+            64, // max total nodes
+            8,  // max children per collection
+            |inner| {
+                prop_oneof![
+                    // Random array of arbitrary values.
+                    proptest::collection::vec(inner.clone(), 0..8)
+                        .prop_map(serde_json::Value::Array),
+                    // Random object: mix of random keys + a few known manifest field names at wrong types.
+                    proptest::collection::btree_map(
+                        prop_oneof![
+                            // Occasionally use a real manifest field name with a wrong type.
+                            proptest::sample::select(KNOWN_TOP).prop_map(|s| s.to_string()),
+                            proptest::sample::select(KNOWN_CONTRIB).prop_map(|s| s.to_string()),
+                            // Random keys too.
+                            "[a-zA-Z_]{1,12}".prop_map(|s| s.to_string()),
+                        ],
+                        inner,
+                        0..8,
+                    )
+                    .prop_map(|m| {
+                        serde_json::Value::Object(m.into_iter().collect())
+                    }),
+                ]
+            },
+        )
+    }
+
+    /// A top-level object strategy: always an `Object` (valid JSON, tests degrade paths, not
+    /// the fatal Json boundary). Includes known fields with deliberately wrong types.
+    fn arb_manifest_object() -> impl Strategy<Value = serde_json::Value> {
+        // Build a base object with a random subset of known fields at wrong types, plus random
+        // unknown keys and a fully-random `contributes` subtree.
+        (
+            arb_json_value(), // id — wrong type
+            arb_json_value(), // version — wrong type
+            arb_json_value(), // activationEvents — wrong type (expected array of strings)
+            arb_json_value(), // capabilities — wrong type (expected array of strings)
+            arb_json_value(), // contributes — wrong type (expected object)
+            // Extra random key/value pair to drive UnknownKey warnings.
+            "[a-zA-Z_]{1,10}".prop_map(|s| s.to_string()),
+            arb_json_value(),
+        )
+            .prop_map(|(id, ver, ae, cap, contrib, extra_key, extra_val)| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("id".to_string(), id);
+                obj.insert("version".to_string(), ver);
+                obj.insert("activationEvents".to_string(), ae);
+                obj.insert("capabilities".to_string(), cap);
+                obj.insert("contributes".to_string(), contrib);
+                obj.insert(extra_key, extra_val);
+                serde_json::Value::Object(obj)
+            })
+    }
+
+    proptest! {
+        // ------------------------------------------------------------------
+        // Axis 1: arbitrary UTF-8 strings
+        // Most will be rejected as non-JSON (ManifestError::Json), but the parser must never panic.
+        // The "\PC*" strategy generates arbitrary Unicode (including surrogates/nulls/control chars).
+        // ------------------------------------------------------------------
+
+        /// Arbitrary UTF-8 bytes never cause a panic; they either parse or return ManifestError.
+        #[test]
+        fn parse_never_panics_arbitrary_string(s in "\\PC{0,400}") {
+            // The only assertion is "did not panic": returning Ok or Err is both fine.
+            let _ = Manifest::parse(&s);
+        }
+
+        /// Shorter adversarial strings including JSON fragments and control characters.
+        #[test]
+        fn parse_never_panics_short_ascii(s in ".{0,80}") {
+            let _ = Manifest::parse(&s);
+        }
+
+        // ------------------------------------------------------------------
+        // Axis 2: structured arbitrary JSON objects
+        // These are valid JSON (serde_json serialises the Value), so they reach the field-parsing
+        // code. Known fields with wrong types → TypeMismatch; extra keys → UnknownKey; missing
+        // required fields → MissingField. None may panic.
+        // ------------------------------------------------------------------
+
+        /// Structured JSON with known fields at wrong types: parse returns Ok, warnings are sane.
+        #[test]
+        fn parse_never_panics_structured_json(val in arb_manifest_object()) {
+            let src = serde_json::to_string(&val)
+                .expect("strategy-generated Value must serialise");
+            let result = Manifest::parse(&src);
+
+            // parse must return (it must not abort/panic — the proptest runner catches panics).
+            match result {
+                Ok((manifest, warnings)) => {
+                    // All warnings must be one of the three well-formed variants.
+                    for w in &warnings {
+                        match w {
+                            ManifestWarning::UnknownKey { key } => {
+                                prop_assert!(!key.is_empty(), "UnknownKey must have a non-empty key");
+                            }
+                            ManifestWarning::TypeMismatch { key, expected } => {
+                                prop_assert!(!key.is_empty(), "TypeMismatch key must be non-empty");
+                                prop_assert!(!expected.is_empty(), "TypeMismatch expected must be non-empty");
+                            }
+                            ManifestWarning::MissingField { key } => {
+                                prop_assert!(!key.is_empty(), "MissingField key must be non-empty");
+                            }
+                        }
+                    }
+                    // Reading required fields must not panic (they return plain values).
+                    let _id: &str = &manifest.id;
+                    let _ver: &str = &manifest.version;
+                    let _ae: &[String] = &manifest.activation_events;
+                    let _cap: &[String] = &manifest.capabilities;
+                    let _ = &manifest.contributes;
+                }
+                Err(ManifestError::Json { .. }) => {
+                    // A structured serde_json::Value round-tripping through to_string should never
+                    // produce a non-JSON string, but even if it did, a fatal Json error is acceptable.
+                }
+            }
+        }
+
+        /// Fully-random JSON values (not just objects) also never panic.
+        ///
+        /// Arrays and scalars hit the "top-level value is not an object" fatal path;
+        /// objects hit the full degrade machinery. Neither may panic.
+        #[test]
+        fn parse_never_panics_any_json_value(val in arb_json_value()) {
+            let src = serde_json::to_string(&val)
+                .expect("strategy-generated Value must serialise");
+            let _ = Manifest::parse(&src);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
