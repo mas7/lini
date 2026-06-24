@@ -267,9 +267,10 @@ impl<'a> Parser<'a> {
         self.enter()?;
         self.skip_ws();
         if self.pos < self.src.len() && self.src.as_bytes()[self.pos] == b'!' {
-            self.pos += 1;
-            // Make sure we don't accidentally consume `!=` (not in grammar but guard
-            // against future extension confusion).
+            // `!=` is not in the grammar; if the caller writes `!=`, the parser sees `!` (negation)
+            // followed by `=` (an identifier character), which errors as an unexpected token —
+            // the correct rejection behaviour, no guard needed.
+            self.pos += 1; // consume '!'
             let inner = self.parse_unary()?;
             self.leave();
             return Ok(WhenClause::Not(Box::new(inner)));
@@ -471,8 +472,11 @@ mod tests {
     #[test]
     fn parens_override_precedence() {
         let ctx = ctx_with(&[("a", false), ("b", true), ("c", true)]);
-        // Without parens: a || b && c = a || (b && c) = false || true = true
-        // With parens: (a || b) && c = true && true = true (same here, different test)
+        // a=false, b=true, c=true.
+        // (a || b) && c = (false || true) && true = true.
+        // This exercises the parenthesised sub-expression path; the precedence
+        // difference vs. bare `a || b && c` is demonstrated by `or_before_and_precedence`
+        // using values where the two groupings produce different results.
         assert!(eval("(a || b) && c", &ctx));
     }
 
