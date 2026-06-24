@@ -31,6 +31,14 @@ impl ThemeSet {
         Self { themes }
     }
 
+    /// Test-only: the pre-registry bundled set (`dark` + `light`), for cross-crate no-drift
+    /// oracles. Gated behind the `testing` feature so it is reachable from another crate's tests
+    /// (e.g. `lini-extension`) without making the internal `bundled()` constructor `pub`.
+    #[cfg(feature = "testing")]
+    pub fn bundled_for_test() -> Self {
+        Self::bundled()
+    }
+
     /// Construct an EMPTY [`ThemeSet`] — no bundled themes. Used when the themes are supplied
     /// entirely by the contribution registry (the `lini-extension` bridge populates them via
     /// [`insert`](Self::insert)), so the bundled themes are not loaded twice. `bundled()` remains

@@ -1009,6 +1009,13 @@ impl Workbench {
     pub fn command_palette(&self) -> &Entity<CommandPalette> {
         &self.command_palette
     }
+
+    /// Access the injected `CommandRegistry` (the contribution-backed built-in set) for test
+    /// inspection — e.g. the no-drift gate asserting the palette lists the expected built-ins.
+    #[cfg(test)]
+    pub fn command_registry(&self) -> &CommandRegistry {
+        &self.command_registry
+    }
 }
 
 impl Focusable for Workbench {

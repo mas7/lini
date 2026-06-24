@@ -27,6 +27,10 @@ wasmtime-wasi = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# The `testing` feature exposes `ThemeSet::bundled_for_test` for the no-drift oracle. As a
+# dev-dependency the feature is enabled ONLY for this crate's test build (feature unification keeps
+# it OFF for the normal `cargo build -p lini-extension`), so the accessor stays test-only-reachable.
+lini-config = { path = "../config", features = ["testing"] }
 # Drives the async wasmtime host (`instantiate_async`/`call_*_async`) from a plain `#[test]` in
 # `tests/host_integration.rs` — no GPUI, no tokio (the crate is L3/GPU-free).
 pollster = { workspace = true }

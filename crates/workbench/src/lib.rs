@@ -34,6 +34,13 @@ mod integration_phase5;
 #[cfg(test)]
 mod integration_phase5_1;
 
+/// Phase-6 extension-host definition-of-done gate (design §4.6): the built-ins-as-contributions
+/// no-drift acceptance proof, exercised end-to-end through the assembled [`Workbench`]
+/// (registry-injected). In-crate (not `tests/`) for the same reason as [`integration`] — so it runs
+/// in the NORMAL `cargo xtask check`.
+#[cfg(test)]
+mod integration_phase6;
+
 pub use async_query::{DebounceToken, QueryEpoch};
 pub use buffer_store::{BufferStore, WorkbenchError};
 pub use commands_setup::{build_dispatch_table, build_registry, DispatchTable, PaletteAction};

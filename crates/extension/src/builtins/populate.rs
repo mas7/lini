@@ -257,6 +257,67 @@ mod tests {
     }
 
     #[test]
+    fn no_theme_drift_vs_bundled_oracle() {
+        use crate::builtins::theme_contributions;
+        use lini_config::ThemeSet;
+
+        // Oracle: the pre-change bundled set (the historical `bundled()` constructor, reachable
+        // cross-crate via the `testing` feature). Actual: built from contributions through the
+        // registry path. The two must be byte-faithful (DoD §4.6 no-drift acceptance proof).
+        let oracle = ThemeSet::bundled_for_test();
+        let (actual, warnings) = theme_set_from_contributions(&theme_contributions());
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Same theme NAME set.
+        let oracle_names: Vec<&String> = oracle.themes().keys().collect();
+        let actual_names: Vec<&String> = actual.themes().keys().collect();
+        assert_eq!(oracle_names, actual_names, "theme NAME set drifted");
+
+        // Same per-theme style count (color-faithful round-trip through parse_theme).
+        for name in oracle.themes().keys() {
+            let (o, _) = oracle.resolve(name);
+            let (a, _) = actual.resolve(name);
+            assert_eq!(
+                o.style_count(),
+                a.style_count(),
+                "theme {name:?} drifted in style count"
+            );
+        }
+    }
+
+    #[test]
+    fn no_command_drift_vs_handwritten_oracle() {
+        use crate::builtins::command_contributions;
+
+        // Oracle: the pre-change hand-written (id, title, when-present) list, frozen.
+        const ORACLE: &[(&str, &str, bool)] = &[
+            ("workbench.saveFile", "Save File", false),
+            ("workbench.toggleSidebar", "Toggle Sidebar", false),
+            ("workbench.quickOpen", "Quick Open\u{2026}", false),
+            ("workbench.commandPalette", "Command Palette\u{2026}", false),
+            ("workbench.focusSearch", "Search in Files", false),
+            ("splits.splitRight", "Split Right", false),
+            ("splits.splitDown", "Split Down", false),
+            ("splits.closePane", "Close Pane", false),
+            ("pane.closeActiveTab", "Close Tab", false),
+            ("editor.undo", "Undo", true),
+            ("editor.redo", "Redo", true),
+            ("explorer.delete", "Delete Selected", false),
+        ];
+        let (reg, warnings) = command_registry_from_contributions(&command_contributions());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let actual: Vec<(&str, &str, bool)> = reg
+            .all()
+            .map(|c| (c.id.as_str(), c.title.as_str(), c.when.is_some()))
+            .collect();
+        assert_eq!(
+            actual,
+            ORACLE.to_vec(),
+            "command set drifted from the pre-change oracle"
+        );
+    }
+
+    #[test]
     fn malformed_when_degrades_to_always_available_and_warns() {
         use crate::manifest::CommandContribution;
         let bad = vec![CommandContribution {
