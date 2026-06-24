@@ -28,6 +28,7 @@ use gpui::{
 };
 use lini_fs::{FileKind, FsError, NodeId, VisibleRow, WatchEvent, Workspace};
 
+use crate::async_query::QueryEpoch;
 use crate::explorer::mutations::{validate_name, NameError};
 use crate::explorer::ExplorerElement;
 
@@ -139,6 +140,11 @@ pub struct ExplorerView {
     rows_cache: Rc<Vec<VisibleRow>>,
     /// Keyboard focus handle (minted once in `new`; tracked in `render`).
     focus: FocusHandle,
+    /// Monotonic epoch for off-thread directory reads (B5): each `expand_dir_async` dispatch
+    /// advances it; the child install applies only when still current, so a superseded expand
+    /// (a newer expand/collapse advanced the epoch) is dropped — exactly mirroring quick_open /
+    /// the search panel's `install_if_current` guard.
+    expand_epoch: QueryEpoch,
 }
 
 impl gpui::EventEmitter<ExplorerEvent> for ExplorerView {}
@@ -174,6 +180,7 @@ impl ExplorerView {
             content_top: Rc::new(Cell::new(0.0)),
             rows_cache: Rc::new(rows),
             focus: cx.focus_handle(),
+            expand_epoch: QueryEpoch::new(),
         };
         // Apply no-filter initial cache (already built above, but go through rebuild to
         // ensure filter logic is consistent from the start).
@@ -243,6 +250,17 @@ impl ExplorerView {
     /// Read access to the underlying [`Workspace`].
     pub fn workspace(&self) -> &Workspace {
         &self.workspace
+    }
+
+    /// Advance the expand epoch and return the new value (test-only seam).
+    ///
+    /// The `expand_epoch` field is private; the superseded-expand-drop test advances it
+    /// between an off-thread expand dispatch and the executor park to prove the
+    /// `install_if_current` guard is CONSULTED — a stale (superseded) read must NOT
+    /// install its children, mirroring quick_open's `quick_open_drops_superseded_candidate_build`.
+    #[cfg(test)]
+    fn advance_expand_epoch(&self) -> u64 {
+        self.expand_epoch.advance()
     }
 
     // ── Containing-directory resolution ───────────────────────────────────────
@@ -531,10 +549,58 @@ impl ExplorerView {
         }
     }
 
+    /// Expand directory `id` OFF the UI thread (B5).
+    ///
+    /// The blocking `read_dir` is dispatched to `cx.background_executor()` (a slow/large/networked
+    /// directory must never block a frame) and **returns the entries**. When the read completes the
+    /// entries are brought back to the UI thread, and — only if this dispatch is still the current
+    /// epoch — they are installed via the pure, in-memory [`Workspace::expand_with_entries`] (NO
+    /// `read_dir`/`std::fs` runs on the UI thread; only the cheap tree mutation does) and the row
+    /// cache is rebuilt. A superseded expand (a newer expand/collapse advanced the epoch since the
+    /// spawn — e.g. the subtree was collapsed or another node expanded) is DROPPED via
+    /// `install_if_current`, so a stale read can never clobber newer state.
+    fn expand_dir_async(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        let epoch = self.expand_epoch.advance();
+        let Some(dir_path) = self.workspace.get(id).map(|n| n.path.clone()) else {
+            return;
+        };
+        let provider = self.workspace.provider();
+        cx.spawn(async move |this, cx| {
+            // Off-thread: the ONLY `read_dir` in the expand path; its entries come back to us.
+            let read = cx
+                .background_executor()
+                .spawn(async move { provider.read_dir(&dir_path) })
+                .await;
+            this.update(cx, |view, cx| {
+                // Epoch guard (D3): a superseded expand must never install over newer state.
+                if !view.expand_epoch.install_if_current(epoch) {
+                    return;
+                }
+                match read {
+                    Ok(entries) => {
+                        // Install the pre-read entries on the UI thread — pure tree mutation, no
+                        // disk read (the read already ran off-thread above).
+                        if let Err(e) = view.workspace.expand_with_entries(id, entries) {
+                            lini_editor::diag::error("explorer expand", &e);
+                            return;
+                        }
+                        view.rebuild_rows();
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        lini_editor::diag::error("explorer read_dir", &e);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Right-arrow: no-op when filter is active (tree mutations require the full tree).
     ///
     /// Otherwise:
-    /// - collapsed dir → expand → rebuild
+    /// - collapsed dir → expand (off-thread, B5) → rebuild
     /// - already-expanded dir → move to first child
     /// - file → no-op
     fn do_expand_row(&mut self, cx: &mut Context<Self>) {
@@ -548,13 +614,8 @@ impl ExplorerView {
         };
         match self.workspace.expand_target(sel) {
             Some(t) if t == sel => {
-                // Collapsed dir: expand it.
-                if let Err(e) = self.workspace.expand(sel) {
-                    lini_editor::diag::error("explorer expand", &e);
-                    return;
-                }
-                self.rebuild_rows();
-                cx.notify();
+                // Collapsed dir: expand it OFF-THREAD (B5).
+                self.expand_dir_async(sel, cx);
             }
             Some(child) => {
                 // Already expanded: move to first child.
@@ -615,12 +676,15 @@ impl ExplorerView {
 
         match kind {
             FileKind::Dir => {
-                if let Err(e) = self.workspace.toggle(sel) {
-                    lini_editor::diag::error("explorer toggle", &e);
-                    return;
+                if self.workspace.is_expanded(sel) {
+                    // Collapse needs no read — keep it synchronous.
+                    self.workspace.collapse(sel);
+                    self.rebuild_rows();
+                    cx.notify();
+                } else {
+                    // Expand reads the directory — do it OFF-THREAD (B5).
+                    self.expand_dir_async(sel, cx);
                 }
-                self.rebuild_rows();
-                cx.notify();
             }
             FileKind::File => {
                 cx.emit(ExplorerEvent::OpenPath(path));
@@ -691,12 +755,16 @@ impl ExplorerView {
 
         match self.workspace.get(id).map(|n| n.kind) {
             // A directory toggles on the FIRST press only; gating to click_count == 1 stops a
-            // double-click from toggling twice (expand-then-collapse flicker, m10).
+            // double-click from toggling twice (expand-then-collapse flicker, m10). Collapse needs
+            // no disk read (synchronous); expand reads the directory OFF-THREAD (B5) — no
+            // `read_dir` on the UI thread, mirroring `do_open_selected`.
             Some(FileKind::Dir) if ev.click_count == 1 => {
-                if let Err(e) = self.workspace.toggle(id) {
-                    lini_editor::diag::error("explorer toggle", &e);
+                if self.workspace.is_expanded(id) {
+                    self.workspace.collapse(id);
+                    self.rebuild_rows();
+                } else {
+                    self.expand_dir_async(id, cx);
                 }
-                self.rebuild_rows();
             }
             // A file opens only on a double-click; a single click just selects.
             Some(FileKind::File) if ev.click_count >= 2 => {
@@ -939,8 +1007,9 @@ mod tests {
 
         let rows_before = view.read_with(cx, |v, _| v.rows().len());
 
-        // Expand: sub's children should appear.
+        // Expand: sub's children should appear (async off-thread read — B5; drain on park).
         view.update(cx, |v, cx| v.do_expand_row(cx));
+        cx.run_until_parked();
 
         let rows_after_expand = view.read_with(cx, |v, _| v.rows().len());
         assert!(
@@ -961,6 +1030,130 @@ mod tests {
             rows_after_collapse, rows_before,
             "collapse must restore original row count"
         );
+    }
+
+    /// B5: expanding `sub` schedules the directory read off-thread; the children are NOT installed
+    /// synchronously on the UI thread (the row count is unchanged immediately after the dispatch),
+    /// and only after the executor parks do the children materialize.
+    #[gpui::test]
+    async fn expand_installs_children_off_thread(cx: &mut gpui::TestAppContext) {
+        let ws = make_workspace();
+        let (view, vcx) = cx.add_window_view(|_w, cx| ExplorerView::new(ws, cx));
+        let sub_id = view.read_with(vcx, |v, _| {
+            v.rows()
+                .iter()
+                .find(|r| r.name == "sub")
+                .map(|r| r.id)
+                .unwrap()
+        });
+        view.update(vcx, |v, _cx| v.selected = Some(sub_id));
+        let before = view.read_with(vcx, |v, _| v.rows().len());
+        view.update(vcx, |v, cx| v.do_expand_row(cx));
+        // The expand must be DEFERRED to the background executor: nothing installs on the UI thread.
+        let mid = view.read_with(vcx, |v, _| v.rows().len());
+        assert_eq!(
+            mid, before,
+            "expand must NOT install children synchronously on the UI thread (B5)"
+        );
+        vcx.run_until_parked();
+        let after = view.read_with(vcx, |v, _| v.rows().len());
+        assert!(
+            after > before,
+            "children must install after the off-thread expand parks"
+        );
+        assert!(view.read_with(vcx, |v, _| v.workspace().is_expanded(sub_id)));
+    }
+
+    /// B5 epoch guard: an expand whose epoch is SUPERSEDED before its off-thread read parks must
+    /// be DROPPED — its children never install — mirroring quick_open's
+    /// `quick_open_drops_superseded_candidate_build`. We dispatch the off-thread expand of `sub`
+    /// (advancing to epoch N), then advance the epoch again (simulating a newer expand/collapse/
+    /// refresh that superseded it) BEFORE parking. When the stale epoch-N read completes on the UI
+    /// thread, `install_if_current` returns false and `sub` is left un-expanded with no rows added.
+    #[gpui::test]
+    async fn superseded_expand_drops_its_children(cx: &mut gpui::TestAppContext) {
+        let ws = make_workspace();
+        let (view, vcx) = cx.add_window_view(|_w, cx| ExplorerView::new(ws, cx));
+        let sub_id = view.read_with(vcx, |v, _| {
+            v.rows()
+                .iter()
+                .find(|r| r.name == "sub")
+                .map(|r| r.id)
+                .unwrap()
+        });
+        view.update(vcx, |v, _cx| v.selected = Some(sub_id));
+        let before = view.read_with(vcx, |v, _| v.rows().len());
+
+        // Dispatch the off-thread expand (advances the epoch to N), then supersede it by advancing
+        // the epoch AGAIN before the executor parks — as a newer expand/collapse/refresh would.
+        view.update(vcx, |v, cx| v.do_expand_row(cx));
+        view.update(vcx, |v, _cx| {
+            v.advance_expand_epoch();
+        });
+
+        vcx.run_until_parked();
+
+        // The stale (epoch-N) read completed but was superseded: no children installed, `sub`
+        // is NOT in the expanded set.
+        let after = view.read_with(vcx, |v, _| v.rows().len());
+        assert_eq!(
+            after, before,
+            "a superseded expand must NOT install its children (epoch guard)"
+        );
+        assert!(
+            !view.read_with(vcx, |v, _| v.workspace().is_expanded(sub_id)),
+            "a superseded expand must NOT mark the dir expanded"
+        );
+    }
+
+    /// B5: a single CLICK on a collapsed directory expands it OFF the UI thread too — nothing
+    /// installs synchronously on the click; the children appear only after the executor parks.
+    /// This proves the click gesture (not just keyboard/Enter) never runs `read_dir` on the UI
+    /// thread.
+    #[gpui::test]
+    async fn click_expand_installs_children_off_thread(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, Modifiers, MouseButton, MouseDownEvent};
+
+        let ws = make_workspace();
+        let (view, vcx) = cx.add_window_view(|_w, cx| ExplorerView::new(ws, cx));
+
+        // `sub` is row 0 (dirs-first sort). Click its row with a single press.
+        let sub_id = view.read_with(vcx, |v, _| {
+            v.rows()
+                .iter()
+                .find(|r| r.name == "sub")
+                .map(|r| r.id)
+                .unwrap()
+        });
+        assert_eq!(
+            view.read_with(vcx, |v, _| v.rows().first().map(|r| r.id)),
+            Some(sub_id)
+        );
+
+        let before = view.read_with(vcx, |v, _| v.rows().len());
+        let ev = MouseDownEvent {
+            position: point(px(8.0), px(4.0)), // row 0
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        view.update_in(vcx, |v, window, cx| v.on_mouse_down(&ev, window, cx));
+
+        // Nothing must install on the UI thread at click time (read is deferred).
+        let mid = view.read_with(vcx, |v, _| v.rows().len());
+        assert_eq!(
+            mid, before,
+            "a click-expand must NOT install children synchronously on the UI thread (B5)"
+        );
+
+        vcx.run_until_parked();
+        let after = view.read_with(vcx, |v, _| v.rows().len());
+        assert!(
+            after > before,
+            "children must install after the off-thread click-expand parks"
+        );
+        assert!(view.read_with(vcx, |v, _| v.workspace().is_expanded(sub_id)));
     }
 
     /// `set_filter("a")` narrows to rows whose names contain "a"; clearing restores the full set.
@@ -1081,9 +1274,10 @@ mod tests {
 
         let rows_before = view.read_with(cx, |v, _| v.rows().len());
 
-        // First open: expand.
+        // First open: expand (async off-thread read — B5; drain on park).
         view.update(cx, |v, _cx| v.selected = Some(sub_id));
         view.update(cx, |v, cx| v.do_open_selected(cx));
+        cx.run_until_parked();
 
         let rows_expanded = view.read_with(cx, |v, _| v.rows().len());
         assert!(
@@ -1140,6 +1334,7 @@ mod tests {
         });
         view.update(cx, |v, _cx| v.selected = Some(src_id));
         view.update(cx, |v, cx| v.do_expand_row(cx));
+        cx.run_until_parked(); // async off-thread expand (B5) installs children on park
 
         let rows_before = view.read_with(cx, |v, _| v.rows().len());
 
@@ -1530,6 +1725,7 @@ mod tests {
         });
         view.update(cx, |v, _cx| v.selected = Some(src_id));
         view.update(cx, |v, cx| v.do_expand_row(cx));
+        cx.run_until_parked(); // async off-thread expand (B5) installs children on park
         view.update(cx, |v, cx| v.create_file("nested.rs", cx).unwrap());
 
         // Collapse src so nested.rs becomes hidden.

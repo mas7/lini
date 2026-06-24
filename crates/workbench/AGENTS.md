@@ -138,7 +138,12 @@ Permitted-but-not-yet-added (arrives in later phases):
   `rows_realized()` is a hard CI assertion, analogous to `lines_shaped()`.
 - **Off-thread IO:** all disk reads, directory walks, and saves run on `cx.background_executor()`.
   The UI thread applies only the result (diff to tree, `mark_saved` call). Never `std::fs::*`
-  on the UI thread.
+  on the UI thread. The interactive explorer expand (`ExpandRow` / `Enter` / single click on a
+  directory) reads the directory off-thread and installs the pre-read entries via
+  `Workspace::expand_with_entries` under an epoch guard — the tree-populating `read_dir` runs on
+  the background executor, not the UI thread. (The synchronous `Workspace::expand` remains for the
+  non-interactive, non-frame-blocking callers: the open-time root expand, the `reveal` ancestor
+  walk, and the watcher self-heal re-expand.)
 - **Watcher diff on UI thread:** `notify` events cross to the UI thread, are debounced, and the
   pure `diff(tree, events) -> (tree, row_delta)` from `lini-fs` is applied on the UI thread.
   Explorer-initiated mutations are reconciled against resulting watch events by stable `NodeId`
@@ -168,16 +173,31 @@ Permitted-but-not-yet-added (arrives in later phases):
 **Off-thread directory read with supersession (D6):**
 
 ```rust
-let epoch = self.next_epoch();
+let epoch = self.expand_epoch.advance();
+let provider = self.workspace.provider();
 cx.spawn(async move |this, cx| {
-    let result = cx.background_executor().spawn(async move {
-        provider.read_dir(&path)
-    }).await;
-    this.update(&mut cx, |view, cx| view.install_if_current(result, epoch, cx))
+    // The ONLY read_dir in the expand path — it runs on the background executor and
+    // RETURNS the entries (never std::fs on the UI thread).
+    let read = cx.background_executor()
+        .spawn(async move { provider.read_dir(&dir_path) })
+        .await;
+    this.update(cx, |view, cx| {
+        if !view.expand_epoch.install_if_current(epoch) { return; }
+        if let Ok(entries) = read {
+            // Pure, in-memory tree mutation on the UI thread — NO disk read here.
+            let _ = view.workspace.expand_with_entries(id, entries);
+            view.rebuild_rows();
+            cx.notify();
+        }
+    })
 })
 ```
 
-Mirror `editor::EditorSyntax` for the spawn/supersede/notify cycle.
+`Workspace::expand` (the synchronous read+mutate) is kept for non-interactive callers
+(open-time root expand, `reveal` ancestor walk, watcher self-heal). The interactive
+expand path (`ExpandRow` / `Enter` / single click on a directory) reads off-thread and
+installs the pre-read entries via `Workspace::expand_with_entries`, so NO `read_dir`
+runs on the UI thread. Mirror `editor::EditorSyntax` for the spawn/supersede/notify cycle.
 
 **BufferStore dedup:**
 

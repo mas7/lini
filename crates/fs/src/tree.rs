@@ -284,6 +284,17 @@ impl Workspace {
         }
     }
 
+    /// A cheap clone of the underlying [`FileSystemProvider`] handle.
+    ///
+    /// The provider is `Send + Sync`, so the returned `Arc` can be moved into a
+    /// background task to perform a blocking `read_dir` off the UI thread (B5). The
+    /// caller then installs the pre-read entries on the UI thread via
+    /// [`expand_with_entries`](Self::expand_with_entries) — so NO `read_dir` runs on
+    /// the UI thread, only the cheap, in-memory tree mutation.
+    pub fn provider(&self) -> Arc<dyn FileSystemProvider> {
+        Arc::clone(&self.provider)
+    }
+
     /// The [`NodeId`] of the root directory.
     pub fn root_id(&self) -> NodeId {
         self.root
@@ -355,6 +366,13 @@ impl Workspace {
     ///
     /// Returns `Ok(())` on success, or an [`FsError`] if the provider fails.
     /// Returns `Ok(())` silently when `id` is a file (files are not expanded).
+    ///
+    /// # Off-thread expand
+    ///
+    /// This is the **synchronous** path: the `read_dir` runs inline. A caller that
+    /// must keep the disk read off a UI thread reads the directory itself (off-thread)
+    /// and installs the children via [`expand_with_entries`](Self::expand_with_entries),
+    /// which is exactly `expand`'s tree-mutation half with the read already done.
     pub fn expand(&mut self, id: NodeId) -> Result<(), FsError> {
         // Guard: files can't be expanded.
         let is_file = self
@@ -365,13 +383,66 @@ impl Workspace {
             return Ok(());
         }
 
-        // Load children if not already cached.
+        // Load children if not already cached (the read happens here, inline).
         if !self
             .get(id)
             .map(|n| n.children.is_loaded())
             .unwrap_or(false)
         {
-            self.load_children(id)?;
+            let path = self
+                .get(id)
+                .map(|n| n.path.clone())
+                .ok_or_else(|| FsError::NotFound(PathBuf::new()))?;
+            let entries = self.provider.read_dir(&path)?;
+            self.install_children(id, path, entries);
+        }
+
+        self.expanded.insert(id);
+        Ok(())
+    }
+
+    /// Expand directory `id` from **pre-read** entries (off-thread-read variant of [`expand`]).
+    ///
+    /// This is the tree-mutation half of [`expand`](Self::expand) with the `read_dir`
+    /// already performed by the caller (so a slow/networked directory read can run on a
+    /// background executor, never on the UI thread — spec D6). It filters `entries` via the
+    /// ignore matcher, sorts dirs-first case-insensitively, allocates child nodes, marks the
+    /// directory `Loaded`, and adds `id` to `expanded`. On a node whose children are *already*
+    /// loaded it does NOT re-install (matching `expand`'s lazy-load short-circuit), so a
+    /// duplicate install is a no-op. A file node is silently ignored (files are not expanded).
+    ///
+    /// # Equivalence
+    ///
+    /// `expand_with_entries(id, provider.read_dir(path)?)` produces exactly the same tree,
+    /// `flatten`, and `expanded` state as `expand(id)` — the only difference is *where* the
+    /// read ran. There is ONE mutation path: both `expand` and `expand_with_entries` funnel
+    /// through the private `install_children`.
+    pub fn expand_with_entries(
+        &mut self,
+        id: NodeId,
+        entries: Vec<crate::DirEntry>,
+    ) -> Result<(), FsError> {
+        // Guard: files can't be expanded.
+        let is_file = self
+            .get(id)
+            .map(|n| n.kind == FileKind::File)
+            .unwrap_or(false);
+        if is_file {
+            return Ok(());
+        }
+
+        // Install only if not already cached — mirrors `expand`'s lazy-load short-circuit so a
+        // duplicate (e.g. superseded-then-retried) install never re-allocates child nodes.
+        if !self
+            .get(id)
+            .map(|n| n.children.is_loaded())
+            .unwrap_or(false)
+        {
+            let path = self
+                .get(id)
+                .map(|n| n.path.clone())
+                .ok_or_else(|| FsError::NotFound(PathBuf::new()))?;
+            self.install_children(id, path, entries);
         }
 
         self.expanded.insert(id);
@@ -396,15 +467,15 @@ impl Workspace {
         }
     }
 
-    /// Load children from the provider for directory `id` (internal).
-    fn load_children(&mut self, id: NodeId) -> Result<(), FsError> {
-        let path = self
-            .get(id)
-            .map(|n| n.path.clone())
-            .ok_or_else(|| FsError::NotFound(PathBuf::new()))?;
-
-        let entries = self.provider.read_dir(&path)?;
-
+    /// Install pre-read `entries` as the children of directory `id` (internal).
+    ///
+    /// This is the **single tree-mutation path** shared by both the synchronous
+    /// [`expand`](Self::expand) (which reads inline) and the off-thread
+    /// [`expand_with_entries`](Self::expand_with_entries) (which takes a read done on a
+    /// background executor). It filters ignored entries, sorts dirs-first then
+    /// case-insensitively, allocates child nodes (keeping `path_index` in sync), and marks
+    /// the directory `Loaded`. `path` is `id`'s path, passed in to avoid re-borrowing.
+    fn install_children(&mut self, id: NodeId, path: PathBuf, entries: Vec<crate::DirEntry>) {
         // Filter ignored entries, then sort dirs-first, then case-insensitive name.
         let mut accepted: Vec<_> = entries
             .into_iter()
@@ -455,8 +526,6 @@ impl Workspace {
         if let Some(node) = self.get_mut(id) {
             node.children = Children::Loaded(child_ids);
         }
-
-        Ok(())
     }
 
     // ── Rename ────────────────────────────────────────────────────────────────
@@ -1291,6 +1360,131 @@ mod tests {
             count_after_first, count_after_second,
             "second expand must not re-read provider"
         );
+    }
+
+    // ── expand_with_entries equivalence (B5: off-thread read install) ─────────
+
+    /// `expand_with_entries(id, read_dir(path))` must produce the SAME tree, `flatten`,
+    /// and `expanded` state as the synchronous `expand(id)` — only *where* the read ran
+    /// differs. This is the load-bearing equivalence the off-thread explorer install relies on.
+    #[test]
+    fn expand_with_entries_equals_sync_expand() {
+        // Two independent workspaces over the same fixture.
+        let mut sync_ws = simple_workspace();
+        let mut split_ws = simple_workspace();
+
+        // Reference: the synchronous expand reads inline.
+        sync_ws.expand(sync_ws.root_id()).unwrap();
+
+        // Under test: read the directory ourselves (this is the off-thread read in production),
+        // then install the children via expand_with_entries.
+        let root_path = split_ws.get(split_ws.root_id()).unwrap().path.clone();
+        let entries = split_ws.provider().read_dir(&root_path).unwrap();
+        split_ws
+            .expand_with_entries(split_ws.root_id(), entries)
+            .unwrap();
+
+        // flatten output is identical.
+        assert_eq!(
+            sync_ws.flatten(),
+            split_ws.flatten(),
+            "expand_with_entries must yield the same flatten as sync expand"
+        );
+        // The directory is marked expanded in both.
+        assert!(split_ws.is_expanded(split_ws.root_id()));
+        // The same child names, in the same dirs-first / case-insensitive order.
+        let sync_names: Vec<_> = sync_ws.flatten().into_iter().map(|r| r.name).collect();
+        let split_names: Vec<_> = split_ws.flatten().into_iter().map(|r| r.name).collect();
+        assert_eq!(sync_names, split_names);
+
+        // Equivalence holds recursively: expanding a subdir the same way matches too.
+        let sync_src = sync_ws.node_at_path(Path::new("/root/src")).unwrap();
+        let split_src = split_ws.node_at_path(Path::new("/root/src")).unwrap();
+        sync_ws.expand(sync_src).unwrap();
+        let src_path = split_ws.get(split_src).unwrap().path.clone();
+        let src_entries = split_ws.provider().read_dir(&src_path).unwrap();
+        split_ws
+            .expand_with_entries(split_src, src_entries)
+            .unwrap();
+        assert_eq!(sync_ws.flatten(), split_ws.flatten());
+    }
+
+    /// `expand_with_entries` honors the ignore matcher exactly as `expand` does — a pre-read
+    /// entry that the matcher hides must NOT become a row.
+    #[test]
+    fn expand_with_entries_respects_ignore_matcher() {
+        struct LogIgnore;
+        impl IgnoreMatcher for LogIgnore {
+            fn is_ignored(&self, path: &Path, _is_dir: bool) -> bool {
+                path.extension().map(|e| e == "log").unwrap_or(false)
+            }
+        }
+
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/root")).unwrap();
+        fs.write(Path::new("/root/app.log"), b"log").unwrap();
+        fs.write(Path::new("/root/main.rs"), b"fn main(){}")
+            .unwrap();
+
+        let mut ws = Workspace::open(
+            PathBuf::from("/root"),
+            Arc::new(fs.clone()),
+            Box::new(LogIgnore),
+        );
+        // Read the directory ourselves (the raw read includes app.log) and install via the
+        // off-thread path. The matcher must still strip app.log inside install_children.
+        let entries = fs.read_dir(Path::new("/root")).unwrap();
+        ws.expand_with_entries(ws.root_id(), entries).unwrap();
+
+        let rows = ws.flatten();
+        assert_eq!(rows.len(), 1, "only main.rs should be visible");
+        assert_eq!(rows[0].name, "main.rs");
+    }
+
+    /// A second `expand_with_entries` on an already-loaded node does NOT re-allocate children —
+    /// it mirrors `expand`'s lazy-load short-circuit (so a superseded-then-retried install is safe).
+    #[test]
+    fn expand_with_entries_second_install_is_noop() {
+        let mut ws = simple_workspace();
+        let root = ws.root_id();
+        let path = ws.get(root).unwrap().path.clone();
+
+        let entries = ws.provider().read_dir(&path).unwrap();
+        ws.expand_with_entries(root, entries).unwrap();
+        let first = ws.flatten();
+        let child_count = match &ws.get(root).unwrap().children {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!("expected loaded"),
+        };
+
+        // Collapse and install AGAIN with a fresh read — must be a structural no-op (cached).
+        ws.collapse(root);
+        let entries2 = ws.provider().read_dir(&path).unwrap();
+        ws.expand_with_entries(root, entries2).unwrap();
+
+        let second_count = match &ws.get(root).unwrap().children {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!("expected loaded"),
+        };
+        assert_eq!(
+            child_count, second_count,
+            "second install must not re-allocate children"
+        );
+        assert_eq!(first, ws.flatten(), "flatten unchanged after re-install");
+    }
+
+    /// `expand_with_entries` on a file node is a silent no-op (files are not expandable),
+    /// matching `expand`'s file guard.
+    #[test]
+    fn expand_with_entries_on_file_is_noop() {
+        let mut ws = simple_workspace();
+        ws.expand(ws.root_id()).unwrap();
+        let cargo_id = ws.node_at_path(Path::new("/root/Cargo.toml")).unwrap();
+        assert_eq!(ws.get(cargo_id).unwrap().kind, FileKind::File);
+
+        // Installing entries onto a file must not expand it or add children.
+        ws.expand_with_entries(cargo_id, vec![]).unwrap();
+        assert!(!ws.is_expanded(cargo_id));
     }
 
     // ── NodeId stability across rename ────────────────────────────────────────
@@ -2622,6 +2816,40 @@ mod proptests {
             let _ = ws2.expand(ws2.root_id());
 
             assert_eq!(ws1.flatten(), ws2.flatten());
+        }
+
+        // ── expand_with_entries ≡ expand over arbitrary trees ─────────────────
+        //
+        // B5 equivalence: `expand_with_entries(id, read_dir(path))` must equal `expand(id)` for
+        // any tree. The off-thread explorer install reads the directory on a background executor
+        // and feeds the entries to `expand_with_entries`; this must be observationally identical
+        // to the inline `expand` for the same directory.
+
+        #[test]
+        fn expand_with_entries_equivalent_to_expand(
+            names in prop::collection::vec("[a-z][a-z0-9]{0,5}", 0..10usize),
+        ) {
+            let fs = build_fs("/r", &names);
+            let mut sync_ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs.clone()), Box::new(NoIgnore));
+            let mut split_ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs.clone()), Box::new(NoIgnore));
+
+            // Reference path: inline read.
+            sync_ws.expand(sync_ws.root_id()).unwrap();
+
+            // Off-thread path: caller reads, then installs.
+            let root_path = split_ws.get(split_ws.root_id()).unwrap().path.clone();
+            let entries = split_ws.provider().read_dir(&root_path).unwrap();
+            split_ws.expand_with_entries(split_ws.root_id(), entries).unwrap();
+
+            assert_eq!(
+                sync_ws.flatten(),
+                split_ws.flatten(),
+                "expand_with_entries(read_dir) must equal expand for any tree"
+            );
+            assert_eq!(
+                sync_ws.is_expanded(sync_ws.root_id()),
+                split_ws.is_expanded(split_ws.root_id()),
+            );
         }
 
         // ── flatten sort: dirs-first, then case-insensitive ───────────────────
