@@ -17,6 +17,10 @@ newtypes `ByteOffset`, `CharOffset`, `Utf16Offset`. All are `Copy` value types. 
 `DurationNanos(u64)` and `LatencyHistogram` (`new`, `record`, `percentile`, `merge`, `count`) —
 log-bucketed, clock-free.
 
+`ColdStart` — the main→first-paint latency recorder (R3, informational). Pure: the caller
+injects the measured `DurationNanos`; records one cold-start sample into a `LatencyHistogram`.
+No CI gate in Phase 5.1 (Phase 6 owns the hard gate).
+
 `StyleId(u32)` (+ `StyleId::DEFAULT` = 0 = unstyled) — a theme-agnostic style handle; `syntax`
 produces them (grammar capture → `StyleId`), `config` resolves them to concrete styles (spec D6).
 No new dependency (still L0).

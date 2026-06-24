@@ -15,6 +15,7 @@ path = "src/main.rs"
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
 anyhow = { workspace = true }
+lini-core = { path = "../core" }
 lini-config = { path = "../config" }
 lini-fs = { path = "../fs" }
 lini-workbench = { path = "../workbench" }

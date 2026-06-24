@@ -17,6 +17,8 @@ private helpers).
 
 ## Allowed dependencies
 
+- `lini-core` (L0 — `ColdStart`, `DurationNanos`; the binary injects the measured cold-start
+  duration into the pure `ColdStart` recorder at the binary edge — R3, informational only)
 - `lini-config` (L1 — `Config`, `DEFAULT_CONFIG_TOML`, `watch_existing`, `ConfigWatcher`; the
   binary loads the layered config at boot and starts the hot-reload watcher)
 - `lini-fs` (L1 — `LocalFs`, `FileSystemProvider`; the binary constructs the shared provider and

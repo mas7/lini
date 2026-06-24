@@ -24,7 +24,7 @@
 //! 6. `start_file_watcher` and `start_config_watcher` are each started ONCE, immediately after
 //!    `Workbench::new`.  Neither is called in tests (`run_until_parked` would hang).
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use gpui::{prelude::*, px, size, App, Bounds, WindowBounds, WindowOptions};
 use gpui_platform::application;
@@ -122,6 +122,10 @@ fn load_config(user_dir: Option<&PathBuf>, workspace_dir: Option<&PathBuf>) -> C
 }
 
 fn main() {
+    // R3 cold-start: capture the process-start time as early as possible in `main`.
+    // The elapsed duration is handed to `lini_core::ColdStart` (pure; no clock inside `core`).
+    let process_start = Instant::now();
+
     let arg = std::env::args().nth(1);
     let (root, initial_file) = resolve_target(arg);
 
@@ -235,6 +239,25 @@ fn main() {
         if let Err(e) = opened {
             eprintln!("lini: failed to open window: {e:#}");
             return;
+        }
+
+        // R3 cold-start instrumentation (informational; NO gate — Phase 6 owns the hard gate).
+        // Record the main→first-window-open span. `lini_core::ColdStart` stays pure; we inject
+        // the measured duration here at the binary edge (the only place a clock may live).
+        {
+            let elapsed = process_start.elapsed();
+            let mut cold_start = lini_core::ColdStart::new();
+            cold_start.record_first_paint(lini_core::DurationNanos(
+                u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+            ));
+            if let Some(span) = cold_start.first_paint() {
+                // Informational diagnostic only; no CI gate.
+                // Replace with `editor::diag::info` when WS-E E1 lands.
+                eprintln!(
+                    "lini: cold-start (main→first-window, informational): {} ms",
+                    span.0 / 1_000_000
+                );
+            }
         }
 
         cx.activate(true);
