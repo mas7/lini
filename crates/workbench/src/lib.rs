@@ -1,15 +1,18 @@
 //! `lini-workbench` — see AGENTS.md for this crate's charter.
 
+pub mod a11y;
 pub mod async_query;
 pub mod buffer_store;
 pub mod commands_setup;
 pub mod explorer;
+pub mod find;
 pub mod keymap;
 pub mod overlay;
 pub mod pane;
 pub mod panel;
 pub mod search;
 pub mod split;
+pub mod status_bar;
 pub(crate) mod virtualization;
 pub mod workbench;
 
@@ -34,6 +37,14 @@ mod integration_phase5;
 #[cfg(test)]
 mod integration_phase5_1;
 
+/// Phase-6 extension-host definition-of-done gate (design §4.6): the built-ins-as-contributions
+/// no-drift acceptance proof, exercised end-to-end through the assembled [`Workbench`]
+/// (registry-injected). In-crate (not `tests/`) for the same reason as [`integration`] — so it runs
+/// in the NORMAL `cargo xtask check`.
+#[cfg(test)]
+mod integration_phase6;
+
+pub use a11y::ChromeSurface;
 pub use async_query::{DebounceToken, QueryEpoch};
 pub use buffer_store::{BufferStore, WorkbenchError};
 pub use commands_setup::{build_dispatch_table, build_registry, DispatchTable, PaletteAction};
@@ -43,6 +54,7 @@ pub use explorer::{
     ExplorerOpError, ExplorerView, NameError, Viewport, VisibleRows, FONT_SIZE_PX,
     INDENT_PER_DEPTH_PX, MAX_NAME_LEN, ROW_HEIGHT_PX,
 };
+pub use find::{FindError, FindEvent, FindState, FindView};
 pub use keymap::{default_keymap, default_keymap_with_user};
 pub use overlay::palette::CommandPalette;
 pub use overlay::quick_open::{
@@ -55,6 +67,9 @@ pub use search::{
     SearchResultsElement,
 };
 pub use split::{splits_keymap, Axis, PaneId, SplitView};
+pub use status_bar::{
+    StatusBarElement, StatusBarView, StatusItem, StatusModel, STATUS_BAR_HEIGHT_PX,
+};
 pub use workbench::Workbench;
 
 #[cfg(any(test, feature = "perf-probe"))]

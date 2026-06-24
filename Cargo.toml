@@ -46,6 +46,24 @@ nucleo        = "0.5"
 # Trash (lini-fs T6): move-to-trash is the spec-D11 preferred remove strategy.
 # Pinned at 5 — the first edition with stable cross-platform freedesktop support.
 trash = "5"
+# Phase 6 (lini-extension manifest parsing). serde_json backs the JSON `manifest.json` schema;
+# `serde` (above) already provides the derive. Pinned so the typed deserialize is explicit.
+serde_json = "1.0"
+# Phase 6 (lini-extension host integration). A tiny no-std-friendly block_on so the wasmtime async
+# host (`instantiate_async`/`call_*_async`) is driven from a plain `#[test]` without GPUI/tokio.
+pollster = "0.4"
+# Phase 6 (lini-extension). The wasmtime component-model host + wit-bindgen guest generator are
+# pinned EXACT as ONE locked unit (like the `notify`/tree-sitter units): they share the WIT/
+# component-model ABI. NEVER float either independently via `cargo update` — a drift would silently
+# change the generated host/guest bindings. Re-validate the WIT compat test + host/limit tests after
+# any bump. Verified latest stable on 2026-06-23: wasmtime 46.0.0, wit-bindgen 0.58.0.
+# `component-model` is default-on in wasmtime; `async` enables off-UI-thread host calls (spec §3.4).
+wasmtime    = { version = "=46.0.0", default-features = true, features = ["component-model", "async", "cranelift"] }
+wit-bindgen = "=0.58.0"   # guest-side generate! for extensions/word-count (workstream X)
+# WASI preview-2 host, part of the same locked unit (the `wasm32-wasip2` guest imports `wasi:cli`/
+# `wasi:io` via the Rust std runtime, so the host linker must wire WASI to instantiate it). Pinned
+# EXACT to the wasmtime version; `p2`-only with default-features off (no p1/p3) to stay lean.
+wasmtime-wasi = { version = "=46.0.0", default-features = false, features = ["p2"] }
 
 # GPUI (Zed's GPU UI framework) — pinned at ONE git rev for gpui + gpui_platform, >= the 120fps
 # frame-pacing work (zed.dev/blog/120fps: CADisplayLink + triple-buffering). crates.io 0.2.2 is

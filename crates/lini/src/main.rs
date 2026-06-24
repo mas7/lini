@@ -30,6 +30,9 @@ use std::{path::PathBuf, sync::Arc, time::Instant};
 use gpui::{prelude::*, px, size, App, Bounds, WindowBounds, WindowOptions};
 use gpui_platform::application;
 use lini_config::{watch_existing, Config, DEFAULT_CONFIG_TOML};
+use lini_extension::builtins::{
+    builtin_registry, command_registry_from_contributions, theme_set_from_contributions,
+};
 use lini_fs::{FileSystemProvider, LocalFs};
 use lini_workbench::{default_keymap_with_user, Workbench};
 
@@ -144,6 +147,28 @@ fn main() {
     // back to clean defaults — boot is never aborted.
     let config = load_config(user_dir.as_ref(), workspace_dir.as_ref());
 
+    // Build the contribution registry ONCE at boot and derive the live `ThemeSet` +
+    // `CommandRegistry` from it, so the running editor's themes and palette commands flow
+    // *through* the contribution registry rather than being hand-constructed. The registry's
+    // query methods return `Vec<&T>`; the populate fns take slices of owned values, so we
+    // collect+clone (two small Vecs at boot — negligible). Contribution warnings are printed to
+    // stderr and never abort boot (consistent with the config-load policy above).
+    let registry = builtin_registry();
+    let theme_contribs: Vec<_> = registry.themes().into_iter().cloned().collect();
+    let (theme_set, theme_warnings) = theme_set_from_contributions(&theme_contribs);
+    for w in &theme_warnings {
+        eprintln!("lini: contribution warning: {w}");
+    }
+    let cmd_contribs: Vec<_> = registry.commands().into_iter().cloned().collect();
+    let (command_registry, cmd_warnings) = command_registry_from_contributions(&cmd_contribs);
+    for w in &cmd_warnings {
+        eprintln!("lini: contribution warning: {w}");
+    }
+    // Hand the registry-built ThemeSet to the config so `config.themes()` reflects the registry.
+    // Applied here (before the window closure clones `config`) so the FIRST render's
+    // `reconcile_config` uses the registry-built theme set.
+    let config = config.with_theme_set(theme_set);
+
     // Derive the user keymap TOML from the loaded config before entering the GPUI run loop.
     // `Config::user_keymap_toml(config_dir)` resolves `KeymapSelector::Default` → `None` (bundled
     // only), `Inline(table)` → serialized TOML, `Path(p)` → file contents — but a `Path` is
@@ -206,9 +231,19 @@ fn main() {
                 // already-materialized string to `reconcile_config` so the boot apply, like the live
                 // pump, performs no UI-thread fs read.  Keeps the reconcile API uniform (B4).
                 let boot_user_keymap = user_keymap_toml.clone();
+                // The registry-built command registry is moved (not cloned) into the closure —
+                // it is consumed exactly once by `new_with_registry`. The window builder runs once
+                // at boot, so a single move is sufficient.
+                let command_registry = command_registry;
                 move |window, cx| {
                     cx.new(|cx| {
-                        let mut wb = Workbench::new(provider.clone(), root.clone(), window, cx);
+                        let mut wb = Workbench::new_with_registry(
+                            provider.clone(),
+                            root.clone(),
+                            command_registry,
+                            window,
+                            cx,
+                        );
 
                         // Populate the workspace config dir BEFORE the boot apply so that a
                         // `keymap = "keys.toml"` in `<root>/.lini/config.toml` is honoured on

@@ -31,6 +31,8 @@ pub mod keys {
     pub const PALETTE_OPEN: &str = "paletteOpen";
     /// `true` when the project-wide search panel has keyboard focus.
     pub const SEARCH_PANEL_FOCUSED: &str = "searchPanelFocused";
+    /// `true` when the buffer-local find bar (⌘F) has keyboard focus.
+    pub const FIND_FOCUSED: &str = "findFocused";
 }
 
 /// A flat snapshot of `name → bool` context keys, updated by the workbench as

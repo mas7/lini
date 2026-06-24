@@ -10,7 +10,14 @@ use std::process::{Command, ExitCode};
 /// whole clears the 90% line bar (its pure tree/diff model is oracle-proptested). It is GPU-free and
 /// headless like the other pure crates.
 const PURE_CRATES: &[&str] = &[
-    "core", "text", "fs", "config", "syntax", "search", "commands",
+    "core",
+    "text",
+    "fs",
+    "config",
+    "syntax",
+    "search",
+    "commands",
+    "extension",
 ];
 
 /// Run the coverage gate. Returns SUCCESS if all present pure crates meet 90% (or none exist yet).
@@ -44,5 +51,18 @@ pub fn run(root: &std::path::Path) -> ExitCode {
             eprintln!("coverage: cargo-llvm-cov not installed (`cargo install cargo-llvm-cov`)");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_is_a_pure_crate() {
+        assert!(
+            PURE_CRATES.contains(&"extension"),
+            "lini-extension is a headless L3 crate and must be coverage-gated (spec §4.1)"
+        );
     }
 }

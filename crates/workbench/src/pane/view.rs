@@ -24,22 +24,42 @@ use lini_config::default_dark_theme;
 use lini_editor::{Document, EditorView};
 
 use crate::buffer_store::{BufferStore, WorkbenchError};
+use crate::find::{FindEvent, FindView};
 use crate::pane::tab_bar;
 
 // ── Actions ────────────────────────────────────────────────────────────────────
 
-actions!(pane, [NextTab, PrevTab, CloseActiveTab]);
+actions!(
+    pane,
+    [
+        NextTab,
+        PrevTab,
+        CloseActiveTab,
+        OpenFind,
+        FindNext,
+        FindPrev,
+        FindDismiss
+    ]
+);
 
 /// Build the hardcoded Phase-4 keymap for the pane.
 ///
 /// Retained as the Task-17 migration snapshot oracle. Bindings are scoped to the `"Pane"` key
 /// context so they do not interfere with editor or global bindings. Production compiles the
 /// data-driven keymap via [`bind_command`].
+///
+/// The ⌘F find bindings (C8) scope `OpenFind` to the `"Editor"` context (the find bar opens over
+/// the focused editor) and the next/prev/dismiss actions to the `"Find"` context (the find bar's
+/// own key-context); all four bubble up to the pane's `on_action` handlers.
 pub fn pane_keymap() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("ctrl-tab", NextTab, Some("Pane")),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Pane")),
         KeyBinding::new("cmd-w", CloseActiveTab, Some("Pane")),
+        KeyBinding::new("cmd-f", OpenFind, Some("Editor")),
+        KeyBinding::new("enter", FindNext, Some("Find")),
+        KeyBinding::new("shift-enter", FindPrev, Some("Find")),
+        KeyBinding::new("escape", FindDismiss, Some("Find")),
     ]
 }
 
@@ -53,6 +73,10 @@ pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Op
         "pane.nextTab" => KeyBinding::new(keystroke, NextTab, context),
         "pane.prevTab" => KeyBinding::new(keystroke, PrevTab, context),
         "pane.closeActiveTab" => KeyBinding::new(keystroke, CloseActiveTab, context),
+        "pane.openFind" => KeyBinding::new(keystroke, OpenFind, context),
+        "pane.findNext" => KeyBinding::new(keystroke, FindNext, context),
+        "pane.findPrev" => KeyBinding::new(keystroke, FindPrev, context),
+        "pane.findDismiss" => KeyBinding::new(keystroke, FindDismiss, context),
         _ => return None,
     })
 }
@@ -94,6 +118,13 @@ pub struct Pane {
     pub(crate) tabs: Vec<TabItem>,
     /// Index of the currently active tab, or `None` when no tabs are open.
     pub(crate) active: Option<usize>,
+    /// The per-pane ⌘F buffer-local find bar (C5/C6). Hidden until [`Pane::open_find`]; its
+    /// [`FindEvent`]s are subscribed in [`Pane::new`] to paint match highlights onto / reveal /
+    /// clear the active editor through the decoration path.
+    find: Entity<FindView>,
+    /// Live subscription to the find bar's [`FindEvent`] stream; held so it lives as long as the
+    /// pane (dropping it would silence the find→editor wiring).
+    _find_sub: Subscription,
     /// Keyboard focus handle (minted once in [`Pane::new`]).
     focus: FocusHandle,
     /// Test-only counter: how many times a tab's document-observe callback has fired.
@@ -109,10 +140,49 @@ impl Pane {
     /// The pane starts with no tabs open.  `cx.focus_handle()` mints the keyboard
     /// focus handle.
     pub fn new(store: Entity<BufferStore>, cx: &mut Context<Self>) -> Self {
+        let find = cx.new(FindView::new);
+        // Wire the find bar's events to the active editor through the decoration path (C6):
+        //   • `Highlights(ranges)` → paint them on the active editor (`set_find_highlights`);
+        //   • `RevealRange(r)`     → move the active editor's caret to `r.start` via the existing
+        //                            selection-set path (the editor reveals it on its next motion);
+        //   • `Dismissed`          → clear the highlights (cancel-on-keystroke).
+        // The subscribe handler has no `Window`, so focus-on-dismiss is handled where a window is
+        // available; here we only touch document/editor state.
+        let find_sub =
+            cx.subscribe(
+                &find,
+                |pane: &mut Self, _find, event: &FindEvent, cx| match event {
+                    FindEvent::Highlights(ranges) => {
+                        if let Some(editor) = pane.active_editor(cx) {
+                            let ranges = ranges.clone();
+                            editor.update(cx, |ed, cx| ed.set_find_highlights(ranges, cx));
+                        }
+                    }
+                    FindEvent::RevealRange(r) => {
+                        if let Some(doc) = pane
+                            .active
+                            .and_then(|i| pane.tabs.get(i))
+                            .map(|t| t.doc.clone())
+                        {
+                            let head = r.start;
+                            doc.update(cx, |d, _| {
+                                d.set_selection(lini_text::Selection::cursor(head));
+                            });
+                        }
+                    }
+                    FindEvent::Dismissed => {
+                        if let Some(editor) = pane.active_editor(cx) {
+                            editor.update(cx, |ed, cx| ed.set_find_highlights(Vec::new(), cx));
+                        }
+                    }
+                },
+            );
         Self {
             store,
             tabs: Vec::new(),
             active: None,
+            find,
+            _find_sub: find_sub,
             focus: cx.focus_handle(),
             #[cfg(test)]
             observe_fires: std::rc::Rc::new(std::cell::Cell::new(0)),
@@ -253,6 +323,68 @@ impl Pane {
         }
     }
 
+    // ── Find bar (⌘F) ──────────────────────────────────────────────────────────
+
+    /// The active tab's [`EditorView`] entity, or `None` when no tab is open.
+    ///
+    /// Returns `None` (never panics) so the find wiring and command handlers can no-op when the
+    /// pane is empty — the crate denies `unwrap`/`expect` outside tests.
+    pub fn active_editor(&self, _cx: &App) -> Option<Entity<EditorView>> {
+        self.active
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| t.editor.clone())
+    }
+
+    /// Open the buffer-local find bar (⌘F) over the active editor's buffer.
+    ///
+    /// Feeds the active document's text + primary caret offset into the [`FindView`] and opens it
+    /// (re-running any existing query). A no-op when no tab is open.
+    pub fn open_find(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self
+            .active
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| t.doc.clone())
+        else {
+            return;
+        };
+        let (text, cursor) = {
+            let d = doc.read(cx);
+            (d.snapshot().text(), d.selection().primary().head)
+        };
+        self.find.update(cx, |f, cx| {
+            f.set_buffer_text(text, cursor, cx);
+            f.open(cx);
+        });
+        cx.notify();
+    }
+
+    /// Set the find query (literal vs `regex`) and recompute matches (test/command seam).
+    pub fn find_set_query(&mut self, pattern: &str, regex: bool, cx: &mut Context<Self>) {
+        self.find
+            .update(cx, |f, cx| f.set_query(pattern, regex, cx));
+    }
+
+    /// Advance the find bar to the next match and reveal it (Enter / `pane.findNext`).
+    pub fn go_next(&mut self, cx: &mut Context<Self>) {
+        self.find.update(cx, |f, cx| f.go_next(cx));
+    }
+
+    /// Move the find bar to the previous match and reveal it (Shift-Enter / `pane.findPrev`).
+    pub fn go_prev(&mut self, cx: &mut Context<Self>) {
+        self.find.update(cx, |f, cx| f.go_prev(cx));
+    }
+
+    /// Dismiss the find bar (cancel-on-keystroke / Escape); clears the active editor's highlights
+    /// via the subscribed [`FindEvent::Dismissed`].
+    pub fn find_dismiss(&mut self, cx: &mut Context<Self>) {
+        self.find.update(cx, |f, cx| f.dismiss(cx));
+    }
+
+    /// The find-bar entity (render + test accessor).
+    pub fn find(&self) -> &Entity<FindView> {
+        &self.find
+    }
+
     // ── Test accessors ─────────────────────────────────────────────────────────
 
     /// Return the number of open tabs.
@@ -342,6 +474,26 @@ impl Pane {
             self.close(i, cx);
         }
     }
+
+    /// Open the buffer-local find bar (⌘F → [`OpenFind`], dispatched from the `"Editor"` context).
+    fn on_open_find(&mut self, _: &OpenFind, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(window, cx);
+    }
+
+    /// Advance to the next match (Enter → [`FindNext`], dispatched from the `"Find"` context).
+    fn on_find_next(&mut self, _: &FindNext, _window: &mut Window, cx: &mut Context<Self>) {
+        self.go_next(cx);
+    }
+
+    /// Move to the previous match (Shift-Enter → [`FindPrev`], from the `"Find"` context).
+    fn on_find_prev(&mut self, _: &FindPrev, _window: &mut Window, cx: &mut Context<Self>) {
+        self.go_prev(cx);
+    }
+
+    /// Dismiss the find bar (Escape → [`FindDismiss`], from the `"Find"` context).
+    fn on_find_dismiss(&mut self, _: &FindDismiss, _window: &mut Window, cx: &mut Context<Self>) {
+        self.find_dismiss(cx);
+    }
 }
 
 impl Focusable for Pane {
@@ -361,7 +513,19 @@ impl Render for Pane {
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
             .on_action(cx.listener(Self::on_close_active_tab))
+            // ⌘F find actions (C8). `OpenFind` is dispatched from the nested editor's `"Editor"`
+            // context; next/prev/dismiss from the find bar's `"Find"` context — all bubble here.
+            .on_action(cx.listener(Self::on_open_find))
+            .on_action(cx.listener(Self::on_find_next))
+            .on_action(cx.listener(Self::on_find_prev))
+            .on_action(cx.listener(Self::on_find_dismiss))
             .child(tab_bar::render_tab_strip(self, cx))
+            // The buffer-local find bar (⌘F) sits ABOVE the editor when open (decoration path, C6).
+            // Wrapped in the `"Find"` key-context so enter/shift-enter/escape dispatch the find
+            // actions while it is open (matching the `findFocused` keymap guard).
+            .when(self.find.read(cx).is_open(), |col| {
+                col.child(div().key_context("Find").child(self.find.clone()))
+            })
             .child(if let Some(i) = self.active {
                 div()
                     .flex_1()
@@ -400,6 +564,30 @@ mod tests {
     }
 
     // ── Tests ─────────────────────────────────────────────────────────────────
+
+    /// ⌘F dispatches through the pane keymap end-to-end: binding the pane keymap, opening a file,
+    /// focusing the editor, then pressing `cmd-f` opens the buffer-local find bar (the `OpenFind`
+    /// action is scoped to the nested `"Editor"` context and bubbles to the pane's `on_action`).
+    #[gpui::test]
+    async fn cmd_f_keystroke_opens_find_bar(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(crate::pane::pane_keymap()));
+        let fs = Arc::new(InMemoryFs::new());
+        fs.create_dir(Path::new("/p")).unwrap();
+        fs.write(Path::new("/p/a.txt"), b"abc abc").unwrap();
+        let store = make_store_cx(fs, cx);
+        let (pane, vcx) = cx.add_window_view(|_w, c| Pane::new(store, c));
+        pane.update_in(vcx, |p, window, cx| {
+            p.open(Path::new("/p/a.txt"), window, cx).unwrap();
+            p.focus_active_editor(window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-f");
+        vcx.run_until_parked();
+        assert!(
+            pane.read_with(vcx, |p, cx| p.find().read(cx).is_open()),
+            "cmd-f opens the buffer-local find bar end-to-end through the pane keymap"
+        );
+    }
 
     /// Opening a file adds one tab; opening the same path again does NOT add a
     /// duplicate.  Opening a different path adds a second tab.
@@ -565,6 +753,61 @@ mod tests {
         assert!(
             pane.read_with(vcx, |p, cx| p.tab_is_dirty(0, cx)),
             "tab must be dirty after editing the document"
+        );
+    }
+
+    /// ⌘F over the active editor: opening the find bar and typing a query paints the literal match
+    /// ranges onto the active editor through the decoration sink (Task C6); dismissing the bar
+    /// (cancel-on-keystroke) clears those highlights again.
+    #[gpui::test]
+    async fn pane_find_bar_highlights_active_editor(cx: &mut gpui::TestAppContext) {
+        let fs = Arc::new(InMemoryFs::new());
+        fs.create_dir(Path::new("/p")).unwrap();
+        fs.write(Path::new("/p/a.txt"), b"foo foo foo").unwrap();
+        let store = make_store_cx(fs, cx);
+
+        let (pane, vcx) = cx.add_window_view(|_w, c| Pane::new(store, c));
+        pane.update_in(vcx, |p, window, cx| {
+            p.open(Path::new("/p/a.txt"), window, cx).unwrap();
+        });
+        vcx.run_until_parked();
+
+        // ⌘F opens the bar; typing the query highlights matches on the active editor.
+        pane.update_in(vcx, |p, window, cx| p.open_find(window, cx));
+        pane.update(vcx, |p, cx| p.find_set_query("foo", false, cx));
+        vcx.run_until_parked();
+
+        let count = pane.read_with(vcx, |p, cx| p.find().read(cx).match_count());
+        assert_eq!(
+            count, 3,
+            "the find bar finds three literal matches in the active buffer"
+        );
+        let hl = pane.read_with(vcx, |p, cx| {
+            p.active_editor(cx)
+                .expect("a tab is open")
+                .read(cx)
+                .find_highlights()
+                .to_vec()
+        });
+        assert_eq!(
+            hl,
+            vec![0..3, 4..7, 8..11],
+            "match ranges are painted on the active editor"
+        );
+
+        // Cancel-on-keystroke: dismiss clears the editor highlights.
+        pane.update(vcx, |p, cx| p.find_dismiss(cx));
+        vcx.run_until_parked();
+        let hl_after = pane.read_with(vcx, |p, cx| {
+            p.active_editor(cx)
+                .expect("a tab is open")
+                .read(cx)
+                .find_highlights()
+                .to_vec()
+        });
+        assert!(
+            hl_after.is_empty(),
+            "dismiss clears find highlights on the editor"
         );
     }
 

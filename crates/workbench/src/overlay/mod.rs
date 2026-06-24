@@ -410,7 +410,8 @@ impl<K: Clone + 'static> EventEmitter<PickerEvent<K>> for FuzzyOverlay<K> {}
 
 impl<K: Clone + 'static> Render for FuzzyOverlay<K> {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui::ParentElement;
+        use crate::a11y::ChromeSurface;
+        use gpui::{InteractiveElement as _, ParentElement, StatefulInteractiveElement as _};
         // The element is wrapped in a `div` host so the host can embed the picker
         // inside a modal or panel. `OverlayElement` does the actual drawing.
         //
@@ -421,16 +422,24 @@ impl<K: Clone + 'static> Render for FuzzyOverlay<K> {
         let (items, order) = self.display();
         let content_top = Rc::clone(&self.content_top);
         let selected = self.selected;
-        gpui::div().child(OverlayElement::<K>::new(
-            items,
-            order,
-            // Hardcoded 0.0: overlay scroll-following is deferred (Task 16). When Task 16
-            // wires the scroll-event handler, it will call `set_scroll_top_rows` and thread
-            // `self.scroll_top_rows` here instead.
-            0.0,
-            selected,
-            content_top,
-        ))
+        // The container carries the AccessKit `ListBox` role + "Results" label (spec §3.6 roster).
+        // Rows are virtualized inside the custom `OverlayElement`, which itself reports
+        // `a11y_role() = ListBox` (complementary). The container `.id` makes the role/label
+        // builders attach (they live on `StatefulInteractiveElement`).
+        gpui::div()
+            .id("palette-results")
+            .role(ChromeSurface::PaletteListbox.role())
+            .aria_label(ChromeSurface::PaletteListbox.label())
+            .child(OverlayElement::<K>::new(
+                items,
+                order,
+                // Hardcoded 0.0: overlay scroll-following is deferred (Task 16). When Task 16
+                // wires the scroll-event handler, it will call `set_scroll_top_rows` and thread
+                // `self.scroll_top_rows` here instead.
+                0.0,
+                selected,
+                content_top,
+            ))
     }
 }
 

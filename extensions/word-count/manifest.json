@@ -1,0 +1,11 @@
+{
+  "id": "word-count",
+  "version": "0.1.0",
+  "activationEvents": ["onLanguage:markdown"],
+  "capabilities": ["editor:read"],
+  "contributes": {
+    "statusBarItems": [
+      { "id": "word-count.count", "alignment": "right" }
+    ]
+  }
+}

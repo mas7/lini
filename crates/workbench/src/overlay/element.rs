@@ -325,6 +325,12 @@ impl<K: Clone + 'static> Element for OverlayElement<K> {
         None
     }
 
+    /// Reports `a11y_role() = ListBox` so the palette/quick-open results read as an AccessKit
+    /// listbox (spec §3.6, [`crate::a11y::ChromeSurface::PaletteListbox`]).
+    fn a11y_role(&self) -> Option<gpui::Role> {
+        Some(gpui::Role::ListBox)
+    }
+
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -580,5 +586,15 @@ mod tests {
         let empty_order: Rc<[u32]> = Vec::new().into();
         let realized = realized_for(cx, empty_items, empty_order, 0);
         assert_eq!(realized, 0, "an empty list must realize 0 rows");
+    }
+
+    /// The overlay element reports the AccessKit `ListBox` role (spec §3.6 a11y roster). Pins the
+    /// custom-element half of the `ChromeSurface::PaletteListbox` contract.
+    #[test]
+    fn overlay_element_reports_listbox_role() {
+        let items: Rc<[PickerItem<u32>]> = Vec::new().into();
+        let order: Rc<[u32]> = Vec::new().into();
+        let el = OverlayElement::<u32>::new(items, order, 0.0, 0, Rc::new(Cell::new(0.0)));
+        assert_eq!(gpui::Element::a11y_role(&el), Some(gpui::Role::ListBox));
     }
 }

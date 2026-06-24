@@ -91,9 +91,18 @@ a change; the reload + re-validate + install happens caller-side, off-thread.
 
 ### Multi-theme registry
 
-- `ThemeSet` — holds a `BTreeMap<String, Theme>`. `ThemeSet::bundled()` pre-loads `"dark"` and
-  `"light"`. `themes() -> &BTreeMap<String, Theme>` exposes all entries. `resolve(name) -> (&Theme,
+- `ThemeSet` — holds a `BTreeMap<String, Theme>`. `ThemeSet::bundled()` (crate-internal) pre-loads
+  `"dark"` and `"light"`; `ThemeSet::empty()` (`pub`) returns a set with NO themes, for the
+  `lini-extension` contribution bridge that supplies them itself (so the bundled themes are not
+  double-loaded). `insert(name: String, theme: Theme)` (`pub`) inserts/overwrites a theme by name —
+  the same seam the user-`[themes]` loader and the contribution bridge populate through.
+  `themes() -> &BTreeMap<String, Theme>` exposes all entries. `resolve(name) -> (&Theme,
   Option<ConfigWarning>)` returns the named theme or the bundled dark fallback + `MissingTheme`.
+- `parse_theme(&str) -> Result<Theme, ThemeError>` (`pub`, re-exported from the crate root) — the
+  ONE theme-table parser shared by the bundled-theme constructors, the user-`[themes]` loader, and
+  the `lini-extension` contribution bridge (a scope is a `"#rrggbb"` string or a
+  `{ fg, bold, italic, underline }` table). Sharing it keeps the contribution path and the
+  user-`[themes]` path on one parser + one warning shape.
 - `THEME_NAME_DARK` / `THEME_NAME_LIGHT` — named constants for the bundled theme keys.
 - `Config::themes() -> &BTreeMap<String, Theme>` — all themes in the active `ThemeSet`.
 - `Config::theme() -> &Theme` — the resolved active theme (silent fallback to dark at call time;
@@ -130,7 +139,10 @@ a change; the reload + re-validate + install happens caller-side, off-thread.
   cancel-on-drop, typed `ConfigError::Watch` on setup failure (never a panic). The config + `fs`
   watchers cover **disjoint roots**; the workspace `.lini/` overlap is the **explorer's** concern to
   filter out of its tree, NOT this crate's — `ConfigWatcher` just watches the roots it is handed.
-- `ThemeSet` is always non-empty: `bundled()` inserts both `"dark"` and `"light"` unconditionally.
+- A `ThemeSet` built via `bundled()` (the `Config` path) is always non-empty: it inserts both
+  `"dark"` and `"light"` unconditionally. The `pub` `empty()` constructor is the deliberate
+  exception — the `lini-extension` contribution bridge starts empty and `insert`s every contributed
+  theme (`dark`/`light` included) before any `resolve`, restoring the dark-fallback invariant.
   The `[themes]` top-level TOML key is a recognized key (no `UnknownKey` warning) and is processed
   after `from_merged` by `load_user_themes`.
 
@@ -159,6 +171,14 @@ insert it in `ThemeSet::bundled()`. See `docs/workflows/add-a-theme.md` for full
 
 New typed config keys: add a match arm in `Config::from_merged` (with a `TypeMismatch` degrade) and
 a proptest.
+
+**Extension/contribution bridge (Phase 6, built-ins-as-contributions):** `ThemeSet::insert` and
+`ThemeSet::empty` are `pub`, and `parse_theme` is re-exported at the crate root (`pub use`),
+specifically so `lini-extension` can populate a `ThemeSet` from registry THEME contributions without
+double-loading the bundled pair. The `testing` Cargo feature (feature-gated `ThemeSet::bundled_for_test()`)
+exposes the bundled set for cross-crate no-drift oracle tests. The bundled-set path
+(`ThemeSet::bundled()`) remains `pub(crate)` for `lini_config`'s own non-registry callers and MUST
+NOT be made `pub`. Do not widen these further without updating `crates/extension/AGENTS.md`.
 
 ## Tests
 

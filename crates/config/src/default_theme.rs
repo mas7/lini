@@ -32,10 +32,12 @@ pub fn default_light_theme() -> Theme {
 /// Parse a theme from TOML. Each entry is either a `"#rrggbb"` string (fg only) or a table
 /// `{ fg, bold, italic, underline }`. Returns `ThemeError` on malformed TOML or a bad color.
 ///
-/// This is `pub` so that `Config` (and the bundled-theme constructor functions) can share the
-/// same parser without code duplication. It is **not** re-exported from the crate root — callers
-/// outside `lini-config` should use the typed `Config::theme()` accessor.
-pub(crate) fn parse_theme(src: &str) -> Result<Theme, ThemeError> {
+/// This is `pub` (and re-exported from the crate root) so that `Config`, the bundled-theme
+/// constructor functions, AND the `lini-extension` contribution bridge can share the same parser
+/// without code duplication — the contribution path and the user-`[themes]` path run through ONE
+/// parser, yielding one warning shape. Callers wanting the *active* theme should still prefer the
+/// typed `Config::theme()` accessor.
+pub fn parse_theme(src: &str) -> Result<Theme, ThemeError> {
     let table: toml::Table = src
         .parse()
         .map_err(|e: toml::de::Error| ThemeError::Toml(e.to_string()))?;

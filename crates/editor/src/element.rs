@@ -136,6 +136,15 @@ const SELECTION_COLOR: Hsla = Hsla {
     l: 0.4,
     a: 0.35,
 };
+/// Buffer-local find-highlight color (spec §3.5 decoration path): a distinct translucent amber so
+/// find matches read differently from the blue selection highlight. Painted behind the glyphs by the
+/// same per-visible-row quad path as `SELECTION_COLOR`.
+const FIND_HIGHLIGHT_COLOR: Hsla = Hsla {
+    h: 0.13,
+    s: 0.9,
+    l: 0.5,
+    a: 0.35,
+};
 
 /// Where the primary caret sits this frame: its index into `shaped` (relative to `visible.start`)
 /// and its byte column within that row. `None` when the caret is outside the visible window.
@@ -159,6 +168,10 @@ pub struct EditorPrepaint {
     /// Per-visible-row selection highlight spans, indexed by `row - visible.start`. Each inner
     /// `Vec` holds the buffer-byte sub-ranges (one per intersecting SelectionRange) on that row.
     sel_spans: Vec<Vec<std::ops::Range<usize>>>,
+    /// Per-visible-row find-highlight spans, indexed by `row - visible.start` (parallel to
+    /// `sel_spans`). Each inner `Vec` holds the buffer-byte sub-ranges of every find match that
+    /// intersects that row — gathered over ONLY the visible rows (O(visible), like the selection).
+    find_spans: Vec<Vec<std::ops::Range<usize>>>,
     /// Buffer byte offset of the first byte on each visible row (parallel to `shaped`/`sel_spans`).
     /// Used by `paint` to convert buffer-byte span endpoints to row-relative byte columns for
     /// `x_for_index`.
@@ -189,6 +202,10 @@ pub struct EditorElement {
     /// `prepaint` calls back into the view to extend the cache to the now-known viewport. `None` in
     /// headless element tests (no view).
     view: Option<gpui::WeakEntity<crate::EditorView>>,
+    /// Buffer-local find-bar match ranges (byte offsets) to paint behind the glyphs through the same
+    /// per-visible-row quad path as the selection highlight (spec §3.5 decoration path). Empty when
+    /// the find bar is closed / has no matches. Cloned from the view each frame.
+    find_highlights: Vec<std::ops::Range<usize>>,
 }
 
 /// A mouse interaction the editor element reports to the view, carrying the document byte offset
@@ -256,6 +273,8 @@ impl EditorElement {
     /// `theme` is used to resolve token style IDs to colors each frame.
     /// `on_mouse` (optional) reports clicks/drags so the view can move the caret / extend selection.
     /// `view` (optional) is the view to re-highlight when the viewport grows (m8).
+    /// `find_highlights` are the buffer-local find-bar match ranges to paint behind the glyphs.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         document: Entity<Document>,
         scroll_top_lines: f32,
@@ -264,6 +283,7 @@ impl EditorElement {
         theme: std::rc::Rc<lini_config::Theme>,
         on_mouse: Option<EditorMouseHandler>,
         view: Option<gpui::WeakEntity<crate::EditorView>>,
+        find_highlights: Vec<std::ops::Range<usize>>,
     ) -> Self {
         Self {
             document,
@@ -273,6 +293,7 @@ impl EditorElement {
             theme,
             on_mouse,
             view,
+            find_highlights,
         }
     }
 
@@ -301,6 +322,12 @@ impl Element for EditorElement {
     /// No inspector source location: the element is constructed by the view, not a `div!` macro site.
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
         None
+    }
+
+    /// Reports `a11y_role() = TextInput` so the editor text area reads as an AccessKit text input
+    /// (spec §3.6; the `EditorTextArea` chrome-surface contract in `lini-workbench`'s a11y roster).
+    fn a11y_role(&self) -> Option<gpui::Role> {
+        Some(gpui::Role::TextInput)
     }
 
     fn request_layout(
@@ -427,12 +454,27 @@ impl Element for EditorElement {
             sel_spans.push(projection::selection_spans_for_row(&snap, sel, row));
         }
 
+        // Gather per-visible-row find-highlight spans (spec §3.5 decoration path). Mirrors the
+        // selection-span gathering above: ONLY the rows in the viewport are processed (O(visible)),
+        // each row clipping the find-match ranges to its `[line_start, line_end)` byte span via the
+        // same `projection::ranges_spans_for_row` helper the selection uses. Empty when the find bar
+        // is closed (`find_highlights` is empty), so this costs nothing in the common case.
+        let mut find_spans = Vec::with_capacity(visible.end.saturating_sub(visible.start));
+        for row in visible.start..visible.end {
+            find_spans.push(projection::ranges_spans_for_row(
+                &snap,
+                &self.find_highlights,
+                row,
+            ));
+        }
+
         EditorPrepaint {
             shaped,
             viewport,
             visible,
             caret,
             sel_spans,
+            find_spans,
             row_line_starts,
         }
     }
@@ -471,6 +513,30 @@ impl Element for EditorElement {
                     size: gpui::size(Pixels::from((x1 - x0).max(0.0)), line_height),
                 };
                 window.paint_quad(gpui::fill(q, SELECTION_COLOR));
+            }
+        }
+        // Draw buffer-local find-highlight quads, also BEFORE the text (decoration path, spec §3.5).
+        // Identical mapping to the selection loop above — per-visible-row spans → row-relative byte
+        // columns → pixel x via the shaped line — filled with the distinct `FIND_HIGHLIGHT_COLOR`.
+        for (i, spans) in prepaint.find_spans.iter().enumerate() {
+            let row = prepaint.visible.start + i;
+            let y = projection::row_top(&prepaint.viewport, row);
+            let line = match prepaint.shaped.get(i) {
+                Some(l) => l,
+                None => continue,
+            };
+            let line_start = prepaint.row_line_starts[i];
+            for span in spans {
+                let a = span.start.saturating_sub(line_start);
+                let b = span.end.saturating_sub(line_start);
+                let x0 = f32::from(line.x_for_index(a));
+                let x1 = f32::from(line.x_for_index(b));
+                let origin = bounds.origin + gpui::point(Pixels::from(x0), Pixels::from(y));
+                let q = gpui::Bounds {
+                    origin,
+                    size: gpui::size(Pixels::from((x1 - x0).max(0.0)), line_height),
+                };
+                window.paint_quad(gpui::fill(q, FIND_HIGHLIGHT_COLOR));
             }
         }
         for (i, line) in prepaint.shaped.iter().enumerate() {
@@ -789,6 +855,7 @@ mod tests {
                 std::rc::Rc::new(lini_config::default_dark_theme()),
                 None,
                 None,
+                Vec::new(),
             )
         });
         lines_shaped()
@@ -801,6 +868,28 @@ mod tests {
         assert!(
             shaped >= 1,
             "a non-empty doc should shape at least one line"
+        );
+    }
+
+    /// The editor element reports the AccessKit `TextInput` role (spec §3.6 a11y roster). Pins the
+    /// custom-element half of the `EditorTextArea` chrome-surface contract.
+    #[gpui::test]
+    fn editor_element_reports_text_input_a11y_role(cx: &mut TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("hi\n"));
+        let el = EditorElement::new(
+            doc,
+            0.0,
+            std::rc::Rc::new(std::cell::Cell::new(1.0)),
+            None,
+            std::rc::Rc::new(lini_config::default_dark_theme()),
+            None,
+            None,
+            Vec::new(),
+        );
+        assert_eq!(
+            gpui::Element::a11y_role(&el),
+            Some(gpui::Role::TextInput),
+            "editor element must report the TextInput a11y role"
         );
     }
 
@@ -842,6 +931,7 @@ mod tests {
                 std::rc::Rc::new(lini_config::default_dark_theme()),
                 None,
                 None,
+                Vec::new(),
             )
         });
         bytes_shaped()
@@ -891,6 +981,7 @@ mod tests {
                 std::rc::Rc::new(lini_config::default_dark_theme()),
                 None,
                 None,
+                Vec::new(),
             )
         });
         assert!(

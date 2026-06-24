@@ -75,6 +75,7 @@ fn when_to_context(when: &WhenClause) -> Result<Option<&'static str>, ()> {
             "explorerFocused" => Ok(Some("Explorer")),
             "paneFocused" => Ok(Some("Pane")),
             "splitsFocused" => Ok(Some("Splits")),
+            "findFocused" => Ok(Some("Find")),
             _ => Err(()),
         },
         _ => Err(()),
@@ -271,7 +272,8 @@ mod tests {
     /// retired hardcoded keymaps — every `(keystroke, key-context, action)` preserved with
     /// NOTHING dropped — PLUS exactly the two NEW overlay bindings:
     ///   `cmd-k` → workbench.commandPalette, `cmd-shift-f` → workbench.focusSearch.
-    /// (`cmd-p` → quickOpen already existed via Task 16.) Total count: 39.
+    /// (`cmd-p` → quickOpen already existed via Task 16.) Phase 6 (C8) then appended the four
+    /// ⌘F find bindings to `pane_keymap()`, so the oracle now totals 43.
     #[test]
     fn default_keymap_composition() {
         let data_driven = default_keymap();
@@ -295,8 +297,8 @@ mod tests {
         expected.push(KeyBinding::new("cmd-shift-f", actions::FocusSearch, None));
         let expected_set = binding_set(&expected);
 
-        // Total binding count is exactly 39 (37 retired + 2 new overlays).
-        const EXPECTED_BINDING_COUNT: usize = 39;
+        // Total binding count is exactly 43 (37 retired + 2 overlays + 4 ⌘F find bindings).
+        const EXPECTED_BINDING_COUNT: usize = 43;
         assert_eq!(
             expected_set.len(),
             EXPECTED_BINDING_COUNT,
@@ -364,7 +366,7 @@ mod tests {
     }
 
     /// Every binding in the bundled keymap is REGISTERED: `default_keymap()` compiles
-    /// the full bundled set with no command silently skipped. The bundled TOML has 39
+    /// the full bundled set with no command silently skipped. The bundled TOML has 43
     /// bindings; if any id were missing from the registration table the produced count
     /// would fall short — this guards the registration table's coverage directly.
     #[test]

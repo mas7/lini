@@ -1,0 +1,30 @@
+// lini:ext v0 — FROZEN this phase (spec §3.3). Evolution is ADDITIVE ONLY and bumps the version;
+// tests/wit_compat.rs pins this surface so any drift to the frozen v0 world fails CI.
+package lini:ext@0.1.0;
+
+interface types {
+  record range { start: u32, end: u32 }        // byte offsets in the active buffer
+  record edit  { range: range, text: string }  // applied as ONE transaction
+  enum level { debug, info, warn, error }
+  variant io-error { not-found, denied, other(string) }
+}
+
+world extension {
+  use types.{ range, edit, level, io-error };
+
+  // ---- host imports = capabilities the guest may call (default-deny per manifest) ----
+  import log: func(lvl: level, msg: string);
+  import exec-command: func(id: string);                              // cap: commands
+  import read-text: func() -> string;                                // cap: editor:read
+  import read-selection: func() -> range;                            // cap: editor:read
+  import apply-edit: func(edits: list<edit>) -> result<_, string>;   // cap: editor:write (mediated txn)
+  import add-decoration: func(r: range, kind: string);               // cap: editor:write (mediated)
+  import read-file: func(path: string) -> result<list<u8>, io-error>;// cap: fs:read <glob>
+  import set-status-item: func(id: string, text: string);            // contributed status-bar item
+  import notify: func(lvl: level, msg: string);
+
+  // ---- guest exports ----
+  export activate: func();
+  export on-command: func(id: string);
+  export on-change: func();   // active document changed
+}

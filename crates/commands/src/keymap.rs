@@ -528,6 +528,23 @@ mod tests {
     }
 
     #[test]
+    fn default_keymap_binds_cmd_f_to_open_find() {
+        let (keymap, errors) = Keymap::parse_layered(&[DEFAULT_KEYMAP_TOML]);
+        assert!(
+            errors.is_empty(),
+            "bundled keymap parses cleanly: {errors:?}"
+        );
+        let mut ctx = ContextKeys::new();
+        ctx.set(keys::EDITOR_FOCUSED, true);
+        let cmd_f = Keystroke::parse("cmd-f").expect("cmd-f parses");
+        assert_eq!(
+            keymap.resolve(&cmd_f, &ctx).as_ref().map(|c| c.as_str()),
+            Some("pane.openFind"),
+            "cmd-f must resolve to pane.openFind when an editor is focused"
+        );
+    }
+
+    #[test]
     fn bundled_default_keymap_resolves_known_bindings() {
         let (keymap, _) = Keymap::parse_layered(&[DEFAULT_KEYMAP_TOML]);
 

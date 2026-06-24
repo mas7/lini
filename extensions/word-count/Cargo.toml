@@ -1,0 +1,21 @@
+[package]
+name = "word-count"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Detach from the root Cargo workspace: this guest is built standalone for wasm32-wasip2 by the
+# fixture build step, never as a workspace member (it must not see the host's native deps).
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "=0.58.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

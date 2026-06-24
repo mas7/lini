@@ -13,6 +13,7 @@
 
 use gpui::{div, prelude::*, px, Context, Hsla, IntoElement};
 
+use crate::a11y::ChromeSurface;
 use crate::pane::view::Pane;
 
 // ── Named constants ────────────────────────────────────────────────────────────
@@ -150,9 +151,12 @@ pub(crate) fn render_tab_strip(pane: &Pane, cx: &mut Context<Pane>) -> impl Into
                 }))
                 .child("×");
 
-            // Chip: label area + close button, side by side.
+            // Chip: label area + close button, side by side. Carries the AccessKit `Tab` role
+            // (spec §3.6 roster) and `aria_selected` reflecting the active tab.
             div()
                 .id(("tab", i))
+                .role(ChromeSurface::Tab.role())
+                .aria_selected(is_active)
                 .flex()
                 .items_center()
                 .px(px(TAB_CHIP_PADDING_X_PX))
@@ -163,7 +167,12 @@ pub(crate) fn render_tab_strip(pane: &Pane, cx: &mut Context<Pane>) -> impl Into
         })
         .collect();
 
+    // The strip container carries the AccessKit `TabList` role + label (spec §3.6 roster); it needs
+    // a stable `.id` so the role/label builders (on `StatefulInteractiveElement`) attach.
     div()
+        .id("tab-strip")
+        .role(ChromeSurface::TabList.role())
+        .aria_label(ChromeSurface::TabList.label())
         .flex()
         .flex_row()
         .h(px(TAB_STRIP_HEIGHT_PX))

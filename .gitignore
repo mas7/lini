@@ -19,6 +19,8 @@ coverage/
 
 # Rust
 /target
+# Standalone example-extension fixtures build to their own target/ (separate micro-workspaces).
+extensions/*/target/
 **/*.rs.bk
 **/*.bak
 

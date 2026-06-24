@@ -241,3 +241,28 @@ command = "workbench.commandPalette"
 [[binding]]
 key = "cmd-shift-f"
 command = "workbench.focusSearch"
+
+# ── Find in file (⌘F, Phase 6 C8) ────────────────────────────────────────────────
+# cmd-f opens the buffer-local find bar over the focused editor (when = editorFocused);
+# enter / shift-enter / escape drive next / prev / dismiss while the find bar is focused
+# (when = findFocused, gpui context "Find").
+
+[[binding]]
+key = "cmd-f"
+command = "pane.openFind"
+when = "editorFocused"
+
+[[binding]]
+key = "enter"
+command = "pane.findNext"
+when = "findFocused"
+
+[[binding]]
+key = "shift-enter"
+command = "pane.findPrev"
+when = "findFocused"
+
+[[binding]]
+key = "escape"
+command = "pane.findDismiss"
+when = "findFocused"

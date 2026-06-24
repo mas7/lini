@@ -116,6 +116,16 @@ impl Theme {
     pub fn style_count(&self) -> usize {
         self.styles.len()
     }
+
+    /// The scope → resolved-style map for this theme, in deterministic (sorted) order. Carries the
+    /// full style (color + bold/italic/underline) so a caller can reconstruct the theme losslessly
+    /// as a `ThemeContribution` without duplicating the bundled tables.
+    pub fn scope_styles(&self) -> std::collections::BTreeMap<String, ResolvedStyle> {
+        self.scopes
+            .iter()
+            .map(|(s, &id)| (s.clone(), *self.style(id)))
+            .collect()
+    }
 }
 
 /// Accumulates de-duplicated styles into a `StyleId` table while building a `Theme`. `StyleId(0)` is
@@ -217,6 +227,41 @@ mod tests {
         let id = t.resolve("keyword.control");
         assert!(t.style(id).bold);
         assert_eq!(t.style(StyleId::DEFAULT), &ResolvedStyle::default());
+    }
+
+    #[test]
+    fn theme_exposes_scope_styles_in_sorted_order() {
+        let t = crate::default_dark_theme();
+        let styles = t.scope_styles();
+        // The dark theme defines a `keyword` scope; it carries a valid (opaque) color.
+        let kw = styles.get("keyword").expect("dark theme defines `keyword`");
+        assert_eq!(kw.color.a, 0xff, "keyword foreground is opaque");
+        // A STYLED scope survives: `comment` is italic in the bundled dark theme — the regression
+        // guard that `scope_styles` carries font modifiers, not just color.
+        assert!(
+            styles
+                .get("comment")
+                .expect("dark theme defines `comment`")
+                .italic,
+            "comment's italic modifier must survive into scope_styles"
+        );
+        // Sorted: keys are in ascending order (BTreeMap invariant, asserted explicitly).
+        let keys: Vec<&String> = styles.keys().collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(
+            keys, sorted,
+            "scope_styles must be deterministically ordered"
+        );
+    }
+
+    #[test]
+    fn scope_styles_round_trip_through_resolve() {
+        // Each emitted style is exactly the style the scope resolves to: it round-trips losslessly.
+        let t = crate::default_dark_theme();
+        for (scope, style) in t.scope_styles() {
+            assert_eq!(style, *t.style(t.resolve(&scope)));
+        }
     }
 
     proptest::proptest! {

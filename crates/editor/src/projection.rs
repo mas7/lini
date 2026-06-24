@@ -68,16 +68,7 @@ pub fn selection_spans_for_row(snap: &Snapshot, sel: &Selection, row: usize) -> 
     if row >= line_count {
         return Vec::new();
     }
-    let line_start = snap.point_to_byte(Point { row, col: 0 });
-    // line_end = start of next line, or document end on the last row.
-    let line_end = if row + 1 < line_count {
-        snap.point_to_byte(Point {
-            row: row + 1,
-            col: 0,
-        })
-    } else {
-        snap.len_bytes()
-    };
+    let (line_start, line_end) = row_byte_bounds(snap, row, line_count);
     let mut out = Vec::new();
     for r in sel.ranges() {
         let (lo, hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
@@ -88,6 +79,50 @@ pub fn selection_spans_for_row(snap: &Snapshot, sel: &Selection, row: usize) -> 
         }
     }
     out
+}
+
+/// For a visible `row`, the buffer-byte sub-ranges of every `[start, end)` range in `ranges` that
+/// intersect the row, clipped to its `[line_start, line_end)` span (same clipping as
+/// [`selection_spans_for_row`], but over an arbitrary range list rather than a `Selection`).
+///
+/// Drives the buffer-local find-highlight rects (spec §3.5 decoration path): the element maps each
+/// returned `[a, b)` to `x_for_index(a - line_start)` … `x_for_index(b - line_start)`, exactly like
+/// the selection. Called per VISIBLE row only, so the per-frame work is O(visible rows). Empty when
+/// the row is past the document or no range touches it.
+pub fn ranges_spans_for_row(
+    snap: &Snapshot,
+    ranges: &[Range<usize>],
+    row: usize,
+) -> Vec<Range<usize>> {
+    let line_count = snap.len_lines();
+    if row >= line_count {
+        return Vec::new();
+    }
+    let (line_start, line_end) = row_byte_bounds(snap, row, line_count);
+    let mut out = Vec::new();
+    for r in ranges {
+        let a = r.start.max(line_start);
+        let b = r.end.min(line_end);
+        if a < b {
+            out.push(a..b);
+        }
+    }
+    out
+}
+
+/// The `[line_start, line_end)` buffer-byte span of `row` (where `line_end` is the start of the next
+/// line, or the document end on the last row). Shared by the selection/find span clippers.
+fn row_byte_bounds(snap: &Snapshot, row: usize, line_count: usize) -> (usize, usize) {
+    let line_start = snap.point_to_byte(Point { row, col: 0 });
+    let line_end = if row + 1 < line_count {
+        snap.point_to_byte(Point {
+            row: row + 1,
+            col: 0,
+        })
+    } else {
+        snap.len_bytes()
+    };
+    (line_start, line_end)
 }
 
 /// New `scroll_top_lines` so `caret_row` is fully visible with minimal movement (respects a one-line

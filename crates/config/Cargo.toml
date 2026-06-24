@@ -7,6 +7,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Exposes the test-only `ThemeSet::bundled_for_test` accessor so cross-crate no-drift oracles
+# (e.g. `lini-extension`) can reconstruct the pre-registry bundled set. OFF for normal builds.
+testing = []
+
 [dependencies]
 lini-core = { path = "../core" }
 toml = { workspace = true }

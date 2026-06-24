@@ -1238,6 +1238,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn extension_occupies_the_l3_slot_with_core_config_commands() {
+        // Pin the `extension` crate's governed position: layer 3, allowed deps exactly
+        // {core, config, commands}, and the upward edge into it (commands -> extension) forbidden.
+        assert_eq!(layer_of("extension"), Some(3), "extension is L3 (spec §3)");
+        let allowed = allowed_deps_of("extension").expect("extension must be in CRATE_DEPS");
+        assert_eq!(
+            allowed,
+            &["core", "config", "commands"],
+            "extension's allowed deps are exactly core/config/commands"
+        );
+
+        // The allowed downward edges hold end-to-end through the layering engine.
+        let d = TempDir::new().unwrap();
+        let root = d.path();
+        crate_with_dep(root, "core", &[]);
+        crate_with_dep(root, "config", &["core"]);
+        crate_with_dep(root, "commands", &["core", "config"]);
+        crate_with_dep(root, "extension", &["core", "config", "commands"]);
+        let vs = check_layering_only(root);
+        assert!(
+            !vs.iter()
+                .any(|v| v.0.contains("crate `extension`") && v.0.contains("not allowed")),
+            "extension->core,config,commands must be allowed, got {vs:?}"
+        );
+
+        // The upward edge `commands -> extension` is forbidden: extension (L3) sits ABOVE
+        // commands (L2), so commands must never depend on it.
+        crate_with_dep(root, "commands", &["core", "config", "extension"]);
+        let vs_up = check_layering_only(root);
+        assert!(
+            vs_up.iter().any(|v| v.0.contains("crate `commands`")
+                && v.0.contains("extension")
+                && v.0.contains("not allowed")),
+            "commands->extension must be forbidden (upward edge), got {vs_up:?}"
+        );
+    }
+
     // ── package-name convention tests ─────────────────────────────────────────
 
     fn write_cargo_toml(root: &std::path::Path, dir: &str, pkg_name: &str) {

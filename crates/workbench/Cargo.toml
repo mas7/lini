@@ -16,8 +16,10 @@ lini-syntax   = { path = "../syntax" }
 lini-config   = { path = "../config" }
 lini-search   = { path = "../search" }
 lini-commands = { path = "../commands" }
+lini-extension = { path = "../extension" }
 gpui          = { workspace = true }
 gpui_platform = { workspace = true }
+regex         = { workspace = true }
 thiserror     = { workspace = true }
 
 [features]
