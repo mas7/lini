@@ -89,10 +89,16 @@ pub fn flatten(groups: &[FileGroup]) -> Vec<ResultRow> {
 /// clamping and snapping (nothing to highlight).
 pub fn highlight_span(m: &Match, snippet: &str) -> Option<std::ops::Range<usize>> {
     let snippet_len = snippet.len();
-    let start = (m.col.saturating_sub(1)) as usize;
+    let raw_start = (m.col.saturating_sub(1)) as usize;
     let len = m.byte_range.end.saturating_sub(m.byte_range.start);
-    let start = floor_char_boundary(snippet, start.min(snippet_len));
-    let end = floor_char_boundary(snippet, start.saturating_add(len).min(snippet_len));
+    // Floor start and end INDEPENDENTLY from the raw (pre-floor) start so that flooring
+    // start never silently shortens the highlight: end is derived from raw_start + len,
+    // not from the already-floored start. Both are then boundary-safe and snippet-clamped.
+    let start = floor_char_boundary(snippet, raw_start.min(snippet_len));
+    let end = floor_char_boundary(
+        snippet,
+        raw_start.saturating_add(len).min(snippet_len),
+    );
     if start >= end {
         None
     } else {
@@ -239,6 +245,33 @@ mod tests {
         // The raw end (4) floors to 3 (é starts at 3), so the highlight is "caf".
         assert_eq!(span, 0..3);
         assert_eq!(&snippet[span], "caf");
+    }
+
+    #[test]
+    fn highlight_span_preserves_match_width_on_multibyte_snippet() {
+        // "café x": 'é' is 2 bytes (bytes 3..5). A match on " x" starts at col 6 (byte 5),
+        // width 2 → must yield bytes 5..7 unchanged (start is already a char boundary).
+        // Under the old code: start was floored from byte 5 (already boundary → 5),
+        // then end = start(5) + len(2) = 7. In this case both give the same result.
+        // The REAL regression is when start floors DOWN: a col landing at byte 4 (mid-é)
+        // floors start to 3 but raw_start+len = 4+2 = 6 ≠ 3+2 = 5, so the old end (5)
+        // was shorter by 1 byte than the faithful end (6).
+        let snippet = "café x";
+        // Match " x" at col 6 (byte 5), absolute width 2.
+        let m = mk_match("/x", 1, 6, 100..102, snippet);
+        let span = highlight_span(&m, snippet).expect("non-empty span");
+        assert_eq!(span, 5..7, "two-byte match width preserved on a char boundary");
+        assert_eq!(&snippet[span], " x");
+
+        // A col landing MID-codepoint (byte 4 = inside é): old code would compute
+        // end = floor(4) + 2 = 3 + 2 = 5; new code computes end = floor(4 + 2) = floor(6) = 6.
+        let m2 = mk_match("/x", 1, 5, 100..102, snippet); // col 5 → raw_start 4 (mid-é)
+        let span2 = highlight_span(&m2, snippet).expect("non-empty");
+        // end must be floor(raw_start(4) + len(2)) = floor(6) = 6 (char boundary).
+        assert_eq!(span2.end, 6, "end computed from raw_start, not floored start");
+        assert!(snippet.is_char_boundary(span2.start), "start is a char boundary");
+        assert!(snippet.is_char_boundary(span2.end), "end is a char boundary");
+        assert!(span2.end <= snippet.len());
     }
 
     // ── viewport geometry (mirrors explorer::projection unit tests) ─────────────
