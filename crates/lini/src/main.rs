@@ -274,3 +274,34 @@ fn main() {
         cx.activate(true);
     });
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::resolve_target;
+    use std::path::PathBuf;
+
+    #[test]
+    fn none_arg_yields_cwd_and_no_file() {
+        let (root, file) = resolve_target(None);
+        assert_eq!(
+            root,
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        );
+        assert_eq!(file, None);
+    }
+
+    #[test]
+    fn nonexistent_path_falls_back_to_cwd() {
+        let (_root, file) = resolve_target(Some("/no/such/path/xyzzy_lini_test".into()));
+        assert_eq!(file, None, "a non-existent arg opens no initial file");
+    }
+
+    #[test]
+    fn existing_dir_arg_yields_dir_root_and_no_file() {
+        // Use /tmp which always exists on macOS/Linux.
+        let (root, file) = resolve_target(Some("/tmp".into()));
+        assert!(root.is_dir(), "root must be a directory");
+        assert_eq!(file, None);
+    }
+}
