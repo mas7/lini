@@ -119,7 +119,8 @@ Currently wired (Phase 4 + Phase 5 additions):
 - `lini-commands` (L2 — Phase 5; the data-driven `Keymap` + `CommandRegistry` + `WhenClause`
   evaluator + `ContextKeys` that replaces the hardcoded `default_keymap()` — D5/D6; pre-reserved
   in xtask, no Constitution edit — D1)
-- `lini-text` (L1 — `Transaction`, `Origin`; dev-dependency only, used in buffer-store tests)
+- `lini-text` (L1 — `Transaction`, `Origin`; production dependency used in `BufferStore` and split-pane
+  wiring; also a dev-dependency so integration tests under `tests/` can import it directly)
 - `gpui` (the GPU framework; pinned at workspace rev)
 - `gpui_platform` (platform abstractions; pinned at workspace rev)
 
