@@ -172,6 +172,14 @@ insert it in `ThemeSet::bundled()`. See `docs/workflows/add-a-theme.md` for full
 New typed config keys: add a match arm in `Config::from_merged` (with a `TypeMismatch` degrade) and
 a proptest.
 
+**Extension/contribution bridge (Phase 6, built-ins-as-contributions):** `ThemeSet::insert` and
+`ThemeSet::empty` are `pub`, and `parse_theme` is re-exported at the crate root (`pub use`),
+specifically so `lini-extension` can populate a `ThemeSet` from registry THEME contributions without
+double-loading the bundled pair. The `testing` Cargo feature (feature-gated `ThemeSet::bundled_for_test()`)
+exposes the bundled set for cross-crate no-drift oracle tests. The bundled-set path
+(`ThemeSet::bundled()`) remains `pub(crate)` for `lini_config`'s own non-registry callers and MUST
+NOT be made `pub`. Do not widen these further without updating `crates/extension/AGENTS.md`.
+
 ## Tests
 
 Deep-merge precedence proptests (workspace > user > defaults on every leaf; empty over-layer = identity;

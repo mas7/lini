@@ -187,6 +187,28 @@ and headless; the only path to the live editor is the host service traits, imple
 - **Service-trait seam.** The host never owns the editor: it calls `HostEditor`/`HostWorkspace`/
   `HostStatusBar`/`HostNotify`, defined here and implemented in `workbench` over the live
   `Document`/`Workspace`. Host calls are `async` so they run off the UI thread.
+- **Built-ins as contributions (B1–B7 workstream).** The built-in themes and commands are
+  re-expressed as registry contributions loaded at `PrecedenceTier::Default`, letting user/workspace
+  `Override`-tier contributions replace individual entries by key. The seam has two halves:
+  - *Sources* — `builtins::{theme_contributions, command_contributions}` return the built-in
+    content as `&[ThemeContribution]` / `&[CommandContribution]`; `builtins::builtin_registry()`
+    pre-loads them both into a `Registry` at `PrecedenceTier::Default` (the single startup
+    call the binary makes at boot).
+  - *Bridges* — `builtins::{theme_set_from_contributions, command_registry_from_contributions}`
+    are one-way functions that build a live `lini_config::ThemeSet` /
+    `lini_commands::CommandRegistry` from contributions, reusing `lini_config::parse_theme` and
+    `lini_commands::WhenClause::parse` so the contribution path and the user-config path share one
+    parser and one warning shape.
+  - *Wiring* — the binary (not this crate) calls `builtin_registry()` at boot, runs the populate
+    bridges, and injects the results into `Config`/`Workbench`. This crate provides the seam; it
+    does not own the wiring.
+  - *Warning surface* — `ContributionWarning` (`ThemeParse` / `CommandWhenParse`) is the
+    friendly, non-fatal degrade surface for contribution bridge errors, mirroring
+    `lini_config::ConfigWarning`. A malformed scope is skipped; a malformed `when` clause
+    degrades to always-available; neither panics.
+  - *Scope* — themes and commands are the v1 proof (per spec §3.2). Keymaps and languages are
+    declared-loadable-as-contributions but NOT yet wired into live state and MUST NOT be wired
+    until a future workstream task explicitly does so.
 
 ## Anti-patterns
 
