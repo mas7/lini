@@ -1,72 +1,194 @@
-//! `lini-extension` error and non-fatal-warning surfaces (`thiserror`).
+//! The crate's typed error surface (`thiserror`). Nothing here ever panics; a malformed manifest,
+//! a denied capability, or a guest trap is a value, not an abort (mirrors `lini_config`).
 //!
-//! Nothing here ever panics: a malformed manifest, a denied capability, or a guest trap is a value,
-//! not an abort (mirroring [`lini_config`]). These enums are intentionally minimal stubs; the
-//! owning workstream tasks (H2/H4/H6, S2+) add variants as each concern lands.
+//! **Fatal vs. non-fatal:** [`ManifestError`] is fatal (parse fails entirely); [`ManifestWarning`]
+//! is non-fatal (a single field was unrecognisable but the rest of the manifest still loads).
 
-/// A fatal error parsing a `manifest.json` (malformed JSON that is not recoverable as a layer).
+/// A host import was called whose backing [`crate::capability`] the manifest did not grant.
 ///
-/// Non-fatal validation findings are [`ManifestWarning`]s instead, mirroring
-/// [`lini_config::ConfigWarning`]: a malformed field degrades and warns, never aborts.
+/// For `result`-typed WIT imports this is surfaced to the guest as the error arm; for infallible
+/// imports the host traps the instance instead (the call never reaches a host resource — spec §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("capability denied: import `{import}` requires `{capability}`, which was not granted")]
+pub struct CapabilityDenied {
+    /// The host import that was refused (e.g. `"apply-edit"`).
+    pub import: String,
+    /// The capability the manifest would have had to declare (e.g. `"editor:write"`).
+    pub capability: String,
+}
+
+/// A failure originating in the wasmtime sandbox (instantiation, a guest trap, or a host-call
+/// failure). Carries a message, never a live wasmtime handle, so it stays GPU-free and `Send`.
+#[derive(Debug, thiserror::Error)]
+pub enum HostError {
+    /// The component failed to compile or instantiate.
+    #[error("failed to instantiate extension component: {message}")]
+    Instantiate {
+        /// The wasmtime error message.
+        message: String,
+    },
+    /// The guest trapped (an epoch-deadline interrupt, a memory-cap growth failure, or a panic).
+    #[error("extension guest trapped: {reason}")]
+    Trap {
+        /// A short human-readable reason (e.g. `"epoch deadline exceeded"`).
+        reason: String,
+    },
+    /// A denied capability propagated out of an infallible host call as a trap.
+    #[error(transparent)]
+    Denied(#[from] CapabilityDenied),
+}
+
+/// A fatal error parsing a `manifest.json` (the schema is unrecoverable JSON). Non-fatal findings
+/// are [`ManifestWarning`]s instead, mirroring `lini_config::ConfigWarning`.
+///
+/// Only unrecoverable parse failures live here; field-level problems (unknown keys, wrong types,
+/// missing optional fields) become warnings so the manifest degrades gracefully.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ManifestError {
-    /// The manifest bytes were not valid JSON at all.
-    #[error("manifest is not valid JSON: {0}")]
-    Json(String),
+    /// The manifest text was not valid JSON.
+    #[error("manifest is not valid JSON: {message}")]
+    Json {
+        /// The `serde_json` error message.
+        message: String,
+    },
 }
 
 /// A non-fatal manifest-validation finding (the parse still yields a usable manifest).
 ///
-/// Mirrors [`lini_config::ConfigWarning`]: a malformed field degrades and warns, never panics.
+/// Mirrors `lini_config::ConfigWarning`: a malformed field degrades and warns, never panics.
+/// Collected and returned alongside a successful [`ManifestError`]-free parse.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ManifestWarning {
-    /// An unknown top-level key was ignored.
+    /// An unknown top-level key was encountered and ignored.
+    ///
+    /// Emitted so extension authors are notified of typos without breaking activation.
     #[error("unknown manifest key {key:?} was ignored")]
     UnknownKey {
-        /// The dotted path of the unrecognized key.
+        /// The dotted path of the unrecognised key.
+        key: String,
+    },
+    /// A known key held a value of the wrong JSON type and was replaced by the default.
+    ///
+    /// Emitted so authors see type errors without a hard failure (degrades gracefully).
+    #[error("manifest key {key:?} has wrong type (expected {expected}); using default")]
+    TypeMismatch {
+        /// The dotted path of the field.
+        key: String,
+        /// A short description of the expected type (e.g. `"string"`, `"array of strings"`).
+        expected: String,
+    },
+    /// A required field was absent; the manifest loaded with a built-in default.
+    ///
+    /// Non-fatal because the registry can substitute a sane default (e.g. empty activation list).
+    #[error("manifest key {key:?} is missing; using default")]
+    MissingField {
+        /// The dotted path of the absent field.
         key: String,
     },
 }
 
-/// A registry ingest/query error.
+/// A fatal error ingesting a manifest into the contribution registry.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RegistryError {
-    /// Two contributions of the same id collided at the same precedence tier.
-    #[error("duplicate contribution {id:?} at tier {tier} (extensions {a:?} and {b:?})")]
-    DuplicateAtTier {
-        /// The colliding contribution id.
+    /// Two extensions in the same precedence tier claimed the same contribution id.
+    ///
+    /// Across tiers the higher tier wins (no error); within a tier a collision is unresolvable and
+    /// must be reported to the user rather than silently dropping one contributor.
+    #[error("duplicate contribution id `{id}` within one precedence tier")]
+    DuplicateId {
+        /// The colliding fully-qualified contribution id.
         id: String,
-        /// The tier name at which they collided.
-        tier: &'static str,
-        /// One contributing extension id.
-        a: String,
-        /// The other contributing extension id.
-        b: String,
     },
 }
 
-/// A host-call failure surfaced to the guest (mediated editor/workspace seam).
-#[derive(Debug, thiserror::Error)]
-pub enum HostError {
-    /// The requested buffer range was out of bounds for the active document.
-    #[error("range {start}..{end} is out of bounds (len {len})")]
-    RangeOutOfBounds {
-        /// Range start byte offset.
-        start: u32,
-        /// Range end byte offset.
-        end: u32,
-        /// The active buffer length.
-        len: u32,
-    },
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// A capability check denied a host call (default-deny). Returned for `result`-typed WIT imports;
-/// infallible imports trap the guest instead (see [`crate::host`]).
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("capability {requested} was not granted to extension {extension:?}")]
-pub struct CapabilityDenied {
-    /// The extension whose call was denied.
-    pub extension: String,
-    /// A human-readable description of the missing capability.
-    pub requested: String,
+    #[test]
+    fn errors_render_friendly_messages() {
+        let d = CapabilityDenied {
+            capability: "editor:write".to_string(),
+            import: "apply-edit".to_string(),
+        };
+        assert!(d.to_string().contains("apply-edit"));
+        assert!(d.to_string().contains("editor:write"));
+
+        let h = HostError::Trap {
+            reason: "epoch deadline exceeded".to_string(),
+        };
+        assert!(h.to_string().contains("deadline"));
+
+        let m = ManifestError::Json {
+            message: "expected `,`".to_string(),
+        };
+        assert!(m.to_string().contains("expected"));
+
+        let r = RegistryError::DuplicateId {
+            id: "lini.word-count".to_string(),
+        };
+        assert!(r.to_string().contains("word-count"));
+    }
+
+    #[test]
+    fn host_error_denied_wraps_capability_denied() {
+        let denied = CapabilityDenied {
+            capability: "fs:read".to_string(),
+            import: "read-file".to_string(),
+        };
+        let h: HostError = denied.into();
+        let s = h.to_string();
+        assert!(s.contains("read-file"));
+        assert!(s.contains("fs:read"));
+    }
+
+    #[test]
+    fn host_error_instantiate_message() {
+        let h = HostError::Instantiate {
+            message: "component type mismatch".to_string(),
+        };
+        assert!(h.to_string().contains("component type mismatch"));
+    }
+
+    #[test]
+    fn manifest_warnings_render() {
+        let w1 = ManifestWarning::UnknownKey {
+            key: "engines.vscode".to_string(),
+        };
+        assert!(w1.to_string().contains("engines.vscode"));
+
+        let w2 = ManifestWarning::TypeMismatch {
+            key: "activationEvents".to_string(),
+            expected: "array of strings".to_string(),
+        };
+        assert!(w2.to_string().contains("activationEvents"));
+        assert!(w2.to_string().contains("array of strings"));
+
+        let w3 = ManifestWarning::MissingField {
+            key: "displayName".to_string(),
+        };
+        assert!(w3.to_string().contains("displayName"));
+        assert!(w3.to_string().contains("default"));
+    }
+
+    #[test]
+    fn registry_error_duplicate_id() {
+        let e = RegistryError::DuplicateId {
+            id: "lini.word-count".to_string(),
+        };
+        assert!(e.to_string().contains("word-count"));
+        assert!(e.to_string().contains("precedence tier"));
+    }
+
+    #[test]
+    fn capability_denied_debug_and_clone() {
+        let d = CapabilityDenied {
+            capability: "editor:write".to_string(),
+            import: "apply-edit".to_string(),
+        };
+        let d2 = d.clone();
+        assert_eq!(d, d2);
+        let dbg = format!("{d:?}");
+        assert!(dbg.contains("CapabilityDenied"));
+    }
 }
