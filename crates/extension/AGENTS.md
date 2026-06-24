@@ -192,7 +192,10 @@ and headless; the only path to the live editor is the host service traits, imple
   independent oracles and proptests, all without GPUI or a display server.
 - **The wasmtime integration test** (`tests/host_integration.rs`, workstream X) covers the thin
   runtime glue (instantiate → capability-gated host calls → epoch/memory limits), since the sandbox
-  itself is not unit-coverable headlessly.
+  itself is not unit-coverable headlessly. It loads the real `word-count`/`spin-and-grow` components,
+  so it requires `cargo xtask build-fixtures` first (CI builds them before the test step; run it
+  on demand locally). Each test **self-skips** with a hint if the component `.wasm` is absent, so
+  `cargo xtask check` stays green without a fixture build.
 - **The WIT compatibility test** (workstream S6) pins `wit/lini.wit` v0 so the world evolves only
   additively.
 - **The governance smoke test** (`tests/charter_layering.rs`, this task) asserts the crate links as
