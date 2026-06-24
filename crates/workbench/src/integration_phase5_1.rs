@@ -548,10 +548,18 @@ async fn path_reload_preserves_user_rebinding_through_collapsed_reconcile(cx: &m
     );
 
     // Drive the SINGLE collapsed reconcile from the keymap Path (the binary's pump path): set the
-    // confinement boundary, then reconcile — which reads keys.toml via `user_keymap_toml`.
+    // confinement boundary, resolve keys.toml off the reconcile (as the pump does off-thread, via
+    // `user_keymap_toml` confined against the workspace config dir), then reconcile with the
+    // materialized string — the reconcile itself performs no fs I/O.
+    let (user_keymap, keymap_warning) =
+        Workbench::resolve_user_keymap_toml(&config, Some(dir.path()));
+    assert!(
+        keymap_warning.is_none(),
+        "resolving the workspace keys.toml Path must not warn: {keymap_warning:?}"
+    );
     wb.update(vcx, |w, cx| {
         w.set_workspace_config_dir(Some(dir.path().to_path_buf()));
-        w.reconcile_config(config, warnings, cx);
+        w.reconcile_config(config, user_keymap, warnings, cx);
     });
     vcx.run_until_parked();
 

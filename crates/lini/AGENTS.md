@@ -38,9 +38,11 @@ private helpers).
 - `cx.bind_keys(lini_workbench::default_keymap())` is called ONCE before any window opens.
   `default_keymap()` already includes the editor keymap — do NOT call `lini_editor::default_keymap()`
   separately.
-- `Workbench::reconcile_config(config, vec![], cx)` is called immediately after
+- `Workbench::reconcile_config(config, user_keymap_toml, vec![], cx)` is called immediately after
   `Workbench::new` so the first render uses the configured theme.  It is the single, window-free
-  reconcile path — one authoritative apply code path for both boot, live hot-reload, and tests.
+  reconcile path — one authoritative apply code path for both boot, live hot-reload, and tests.  The
+  keymap TOML is resolved *off the UI thread* (boot: before the run-loop; reload: in the watcher
+  pump's background closure) and passed in, so `reconcile_config` itself does no fs I/O.
 - `Workbench::start_file_watcher` is called ONCE, immediately after `Workbench::new`, inside the
   window builder closure.  It is NOT called in tests (the blocking `recv` hangs `run_until_parked`).
 - `Workbench::start_config_watcher` is called ONCE (if `watch_existing` found dirs to watch),
@@ -75,7 +77,8 @@ application().run(move |cx: &mut App| {
         cx.new(|cx| {
             let mut wb = Workbench::new(provider.clone(), root.clone(), window, cx);
             // 3. Apply boot config (theme + keymap baseline) before first render.
-            wb.reconcile_config(config, Vec::new(), cx);
+            //    `user_keymap_toml` is resolved off the run-loop and passed in (no UI-thread fs).
+            wb.reconcile_config(config, user_keymap_toml, Vec::new(), cx);
             // 4. Start watcher pumps (never in tests).
             wb.start_file_watcher(provider.clone(), root.clone(), cx);
             if let Some((_watcher, stream)) = watcher_and_stream {

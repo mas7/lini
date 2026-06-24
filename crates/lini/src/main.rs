@@ -202,6 +202,10 @@ fn main() {
                 let config = config.clone();
                 let user_dir = user_dir.clone();
                 let workspace_dir = workspace_dir.clone();
+                // The boot keymap TOML was resolved off the render loop above (line ~154); hand the
+                // already-materialized string to `reconcile_config` so the boot apply, like the live
+                // pump, performs no UI-thread fs read.  Keeps the reconcile API uniform (B4).
+                let boot_user_keymap = user_keymap_toml.clone();
                 move |window, cx| {
                     cx.new(|cx| {
                         let mut wb = Workbench::new(provider.clone(), root.clone(), window, cx);
@@ -215,8 +219,9 @@ fn main() {
 
                         // Apply the boot config immediately so the first render uses the configured
                         // theme.  Re-uses the single window-free reconcile path — one authoritative
-                        // apply code path for both boot and live hot-reload.
-                        wb.reconcile_config(config, Vec::new(), cx);
+                        // apply code path for both boot and live hot-reload.  The keymap TOML was
+                        // resolved off the render loop above, so this apply does no UI-thread fs I/O.
+                        wb.reconcile_config(config, boot_user_keymap, Vec::new(), cx);
 
                         // Start the live fs-watcher pump (blocking recv on a background thread;
                         // do NOT call this in gpui tests — `run_until_parked` would hang).

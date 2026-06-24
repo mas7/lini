@@ -121,8 +121,9 @@ fn boot_with_layered_config_applies_cleanly(cx: &mut gpui::TestAppContext) {
         let config = config.clone();
         move |window, cx| {
             let mut wb = Workbench::new(provider, root, window, cx);
-            // Apply the loaded config — mirrors the bin's boot sequence (Task 20).
-            wb.reconcile_config(config, Vec::new(), cx);
+            // Apply the loaded config — mirrors the bin's boot sequence (Task 20). This workspace
+            // layer sets only the theme (no keymap selector), so the keymap TOML is `None` (no fs).
+            wb.reconcile_config(config, None, Vec::new(), cx);
             wb
         }
     });
@@ -185,7 +186,8 @@ fn malformed_workspace_config_degrades_gracefully(cx: &mut gpui::TestAppContext)
         let config = config.clone();
         move |window, cx| {
             let mut wb = Workbench::new(provider, root, window, cx);
-            wb.reconcile_config(config, warnings, cx);
+            // Malformed layer skipped → Default keymap selector → no keymap TOML, no fs read.
+            wb.reconcile_config(config, None, warnings, cx);
             wb
         }
     });

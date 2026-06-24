@@ -706,8 +706,11 @@ binding = [ { key = "cmd-shift-b", command = "workbench.toggleSidebar" } ]
     // Bind the layered keymap into the app first (mirrors what the binary does at startup; the
     // reload's clear+rebind then re-applies it). Then drive the in-place reconcile.
     vcx.update(|_window, cx| cx.bind_keys(crate::keymap::default_keymap()));
+    // The keymap override here is an Inline selector carried by `config`; resolve it the way the
+    // pump does (no Path, so no fs) before the reconcile, which itself does no I/O.
+    let (user_keymap, _) = Workbench::resolve_user_keymap_toml(&config, None);
     wb.update(vcx, |w, cx| {
-        w.reconcile_config(config, warnings, cx);
+        w.reconcile_config(config, user_keymap, warnings, cx);
     });
     vcx.run_until_parked();
 
@@ -776,9 +779,10 @@ async fn live_reload_with_warnings_is_non_fatal(cx: &mut TestAppContext) {
         "a malformed layer must produce at least one (non-fatal) warning (D7)"
     );
 
-    // Applying it must not panic and must keep prior good state (the open tab survives).
+    // Applying it must not panic and must keep prior good state (the open tab survives). The
+    // malformed layer was skipped, so the keymap selector is Default → no keymap TOML, no fs.
     wb.update(vcx, |w, cx| {
-        w.reconcile_config(config, warnings, cx);
+        w.reconcile_config(config, None, warnings, cx);
     });
     vcx.run_until_parked();
 
