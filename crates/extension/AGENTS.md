@@ -37,7 +37,10 @@ not listed stays private.
 - **Manifest** (`manifest`): `Manifest`, `Contributions`, and the per-contribution descriptors;
   `Manifest::parse(&str) -> Result<(Manifest, Vec<ManifestWarning>), ManifestError>`.
 - **Registry** (`registry`): `Registry`, `PrecedenceTier`.
-- **Activation** (`activation`): `ActivationEvent`, `ActivationSet`.
+- **Activation** (`activation`): `ActivationEvent`, `ActivationTrigger`, `ActivationSet`. **(SHIPPED
+  in H4.)** Parses the manifest's raw `activation_events` (degrades on unknown/malformed, never
+  panics) and matches a runtime trigger to the extensions it lazily activates (once-only); the
+  wasmtime instantiation it gates lives in a later workstream task.
 - **Capability** (`capability`): `Capability`, `GrantSet` (default-deny), `GrantWarning`.
 - **Limits** (`limits`): `Limits`, `MAX_ACTIVATION_DEADLINE`, `MAX_GUEST_MEMORY_BYTES`.
 - **Host seam** (`host`): the service traits `HostEditor`, `HostWorkspace`, `HostStatusBar`,

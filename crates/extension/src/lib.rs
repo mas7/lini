@@ -28,6 +28,7 @@ pub mod limits;
 pub mod manifest;
 pub mod registry;
 
+pub use activation::{ActivationEvent, ActivationSet, ActivationTrigger};
 pub use error::{CapabilityDenied, HostError, ManifestError, ManifestWarning, RegistryError};
 pub use manifest::{
     Alignment, CommandContribution, Contributions, KeybindingContribution, LanguageContribution,
