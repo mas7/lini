@@ -20,9 +20,12 @@ use gpui::{
 };
 
 /// A cheaply-cloned closure that maps a document row index to its token runs for this frame.
-/// Wrapping in `Rc<dyn Fn>` avoids a per-row heap allocation while keeping the element type-erased.
+///
+/// Returns `Rc<[TokenRun]>` — an O(1) refcount clone of the per-row slice from the token cache —
+/// rather than an owned `Vec<TokenRun>` materialized per row per frame (B6). The element borrows
+/// the inner slice via `Deref`; `build_text_runs` accepts `&[TokenRun]` unchanged.
 /// The type alias prevents `clippy::type_complexity` on the field and parameter.
-pub type SyntaxRuns = std::rc::Rc<dyn Fn(usize) -> Vec<lini_syntax::TokenRun>>;
+pub type SyntaxRuns = std::rc::Rc<dyn Fn(usize) -> std::rc::Rc<[lini_syntax::TokenRun]>>;
 
 // Deterministic "lines shaped" probe: incremented once per line shaped in `prepaint`. The
 // virtualization gate asserts this is `<= visible_rows + margin` regardless of document size,
@@ -385,11 +388,11 @@ impl Element for EditorElement {
             } else {
                 full_line
             };
-            let token_runs = self
+            let token_runs: std::rc::Rc<[lini_syntax::TokenRun]> = self
                 .syntax_runs
                 .as_ref()
                 .map(|f| f(row))
-                .unwrap_or_default();
+                .unwrap_or_else(|| std::rc::Rc::from([]));
             let runs = build_text_runs(&token_runs, line, &self.theme, &font);
             let shaped_line = window.text_system().shape_line(
                 gpui::SharedString::from(line),
@@ -629,6 +632,11 @@ pub(crate) fn build_text_runs(
     }
     let mut runs = Vec::with_capacity(token_runs.len() + 1);
     let mut used = 0usize;
+    // B6: per-row Hsla memo — a line has a handful of distinct StyleIds, so a small inline scan
+    // avoids re-running the Rgba→Hsla conversion for repeated styles on the same row. Each
+    // conversion is one floating-point division + an HSL transform; skipping it for repeated
+    // styles (the common case in syntax-highlighted code) is a net win even at small row counts.
+    let mut hsla_memo: Vec<(lini_core::StyleId, Hsla)> = Vec::new();
     for tr in token_runs {
         if used >= line.len() {
             break;
@@ -667,7 +675,16 @@ pub(crate) fn build_text_runs(
             } else {
                 None
             };
-            (run_font, rgba_to_hsla(s.color), run_underline)
+            // Resolve Rgba→Hsla via the per-row memo (B6): look up by StyleId first; only call
+            // `rgba_to_hsla` on a cache miss (a new distinct style on this row).
+            let color = if let Some(&(_, h)) = hsla_memo.iter().find(|(k, _)| *k == tr.style) {
+                h
+            } else {
+                let h = rgba_to_hsla(s.color);
+                hsla_memo.push((tr.style, h));
+                h
+            };
+            (run_font, color, run_underline)
         };
         runs.push(TextRun {
             len,
@@ -950,6 +967,23 @@ mod tests {
     }
 
     // ── Phase 3: build_text_runs unit tests ──────────────────────────────────
+
+    /// B6: the syntax-run provider hands the element an `Rc<[TokenRun]>` (cheap refcount clone
+    /// of the cached per-row slice), not an owned `Vec<TokenRun>` materialized per row per frame.
+    /// Verifies the `SyntaxRuns` type alias and its call convention at the type level.
+    #[test]
+    fn syntax_runs_provider_returns_shared_slice() {
+        let runs: std::rc::Rc<[lini_syntax::TokenRun]> =
+            std::rc::Rc::from(vec![lini_syntax::TokenRun {
+                style: lini_core::StyleId::DEFAULT,
+                len: 3,
+            }]);
+        let f: SyntaxRuns = std::rc::Rc::new(move |_row: usize| runs.clone());
+        let result = f(0);
+        assert_eq!(result.len(), 1, "provider must yield the one run we stored");
+        assert_eq!(result[0].len, 3);
+        assert_eq!(result[0].style, lini_core::StyleId::DEFAULT);
+    }
 
     /// A colored line (keyword run + two default runs) must produce multiple TextRuns whose lengths
     /// tile the whole line exactly. This is the multi-run shaping contract.

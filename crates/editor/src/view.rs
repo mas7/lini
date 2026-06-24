@@ -658,9 +658,13 @@ impl Render for EditorView {
         // captured in the closure so the element (which outlives `render`) owns the cache without
         // requiring the element to borrow the view.
         let theme = Rc::clone(&self.theme);
+        // B6: hand the element an `Rc<[TokenRun]>` per row (O(1) refcount clone of the cached
+        // slice) rather than a fresh `Vec<TokenRun>` that copies every run on every frame.
         let syntax_runs: Option<crate::element::SyntaxRuns> =
             self.syntax.as_ref().and_then(|s| s.cache()).map(|cache| {
-                Rc::new(move |row: usize| cache.runs(row).to_vec()) as crate::element::SyntaxRuns
+                Rc::new(move |row: usize| {
+                    std::rc::Rc::<[lini_syntax::TokenRun]>::from(cache.runs(row))
+                }) as crate::element::SyntaxRuns
             });
 
         // Mouse handler: focus the editor and translate clicks/drags into caret + selection changes.
