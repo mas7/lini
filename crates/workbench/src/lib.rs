@@ -10,6 +10,7 @@ pub mod pane;
 pub mod panel;
 pub mod search;
 pub mod split;
+pub mod status_bar;
 pub(crate) mod virtualization;
 pub mod workbench;
 
@@ -62,6 +63,7 @@ pub use search::{
     SearchResultsElement,
 };
 pub use split::{splits_keymap, Axis, PaneId, SplitView};
+pub use status_bar::{StatusItem, StatusModel};
 pub use workbench::Workbench;
 
 #[cfg(any(test, feature = "perf-probe"))]
