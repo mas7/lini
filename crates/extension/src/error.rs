@@ -28,14 +28,63 @@ pub enum HostError {
         message: String,
     },
     /// The guest trapped (an epoch-deadline interrupt, a memory-cap growth failure, or a panic).
+    /// `kind` classifies the trap so the sandbox-limit proofs can assert *which* bound fired
+    /// ([`is_epoch_interrupt`](HostError::is_epoch_interrupt) /
+    /// [`is_memory_denied`](HostError::is_memory_denied)); `reason` keeps the original wasmtime text.
     #[error("extension guest trapped: {reason}")]
     Trap {
         /// A short human-readable reason (e.g. `"epoch deadline exceeded"`).
         reason: String,
+        /// The classified cause of the trap (epoch interrupt / memory cap / other).
+        kind: TrapKind,
     },
     /// A denied capability propagated out of an infallible host call as a trap.
     #[error(transparent)]
     Denied(#[from] CapabilityDenied),
+}
+
+impl HostError {
+    /// `true` iff this is a guest trap caused by crossing the epoch deadline (a runaway guest was
+    /// interrupted). The wasmtime glue classifies a `Trap::Interrupt` as
+    /// [`TrapKind::EpochInterrupt`] when mapping the failed call.
+    pub fn is_epoch_interrupt(&self) -> bool {
+        matches!(
+            self,
+            HostError::Trap {
+                kind: TrapKind::EpochInterrupt,
+                ..
+            }
+        )
+    }
+
+    /// `true` iff this is a guest trap caused by an over-cap linear-memory growth being denied by the
+    /// store's `ResourceLimiter` (the guest trapped without OOMing the host). The wasmtime glue
+    /// classifies it as [`TrapKind::MemoryDenied`] when the limiter's over-cap `Err` surfaces.
+    pub fn is_memory_denied(&self) -> bool {
+        matches!(
+            self,
+            HostError::Trap {
+                kind: TrapKind::MemoryDenied,
+                ..
+            }
+        )
+    }
+}
+
+/// The classified cause of a guest [`HostError::Trap`]. The wasmtime glue (`host.rs`) inspects the
+/// raw `wasmtime::Error` when mapping a failed call and tags it here, so the sandbox-limit proofs can
+/// assert *which* deterministic bound fired without parsing free-form trap text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrapKind {
+    /// The epoch deadline was crossed (a `wasmtime::Trap::Interrupt`) — a runaway guest was
+    /// interrupted within the activation deadline (spec §3.4).
+    EpochInterrupt,
+    /// An over-cap linear-memory growth was denied by the store's `ResourceLimiter`. The limiter
+    /// returns an `Err` on a grow past `MAX_GUEST_MEMORY_BYTES`, so the guest traps inside the
+    /// sandbox WITHOUT OOMing the host (spec §3.4).
+    MemoryDenied,
+    /// Any other trap (a guest panic, an unreachable, a denied infallible host import, …).
+    Other,
 }
 
 /// A fatal error parsing a `manifest.json` (the schema is unrecoverable JSON). Non-fatal findings
@@ -122,6 +171,7 @@ mod tests {
 
         let h = HostError::Trap {
             reason: "epoch deadline exceeded".to_string(),
+            kind: TrapKind::EpochInterrupt,
         };
         assert!(h.to_string().contains("deadline"));
 
@@ -149,6 +199,37 @@ mod tests {
         let s = h.to_string();
         assert!(s.contains("read-file"));
         assert!(s.contains("fs:read"));
+    }
+
+    #[test]
+    fn trap_kind_classifiers_match_only_their_own_kind() {
+        let epoch = HostError::Trap {
+            reason: "interrupt".to_string(),
+            kind: TrapKind::EpochInterrupt,
+        };
+        assert!(epoch.is_epoch_interrupt());
+        assert!(!epoch.is_memory_denied());
+
+        let mem = HostError::Trap {
+            reason: "memory limit exceeded".to_string(),
+            kind: TrapKind::MemoryDenied,
+        };
+        assert!(mem.is_memory_denied());
+        assert!(!mem.is_epoch_interrupt());
+
+        let other = HostError::Trap {
+            reason: "unreachable".to_string(),
+            kind: TrapKind::Other,
+        };
+        assert!(!other.is_epoch_interrupt());
+        assert!(!other.is_memory_denied());
+
+        // A non-trap variant is never an epoch/memory classification.
+        let inst = HostError::Instantiate {
+            message: "x".to_string(),
+        };
+        assert!(!inst.is_epoch_interrupt());
+        assert!(!inst.is_memory_denied());
     }
 
     #[test]

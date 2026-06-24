@@ -16,12 +16,14 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use std::time::Duration;
+
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
-use wasmtime::{Config, Engine, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Config, Engine, ResourceLimiter, Store};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::capability::{Capability, GrantSet};
-use crate::error::{CapabilityDenied, HostError};
+use crate::error::{CapabilityDenied, HostError, TrapKind};
 use crate::limits::StoreLimitsSpec;
 
 /// A byte-offset range in the active buffer (mirrors `lini.wit` `record range`).
@@ -95,6 +97,57 @@ pub trait HostNotify: Send + Sync {
 /// via [`ExtensionHost::capability_denials`] (workstream X7).
 pub type DenialLog = Arc<Mutex<Vec<Capability>>>;
 
+/// The marker string a [`CappedLimiter`] over-cap denial carries in its `wasmtime::Error`, so the
+/// call-error classifier ([`trap_from`]) can recognise a memory-cap trap unambiguously regardless of
+/// how the guest's allocator reacts to the failed `memory.grow`.
+const MEMORY_LIMIT_MARKER: &str = "lini: guest linear-memory cap exceeded";
+
+/// A large but FINITE epoch-deadline delta used to re-arm a store far in the future after a manual
+/// epoch budget. Unlike `u64::MAX`, it can't overflow `current_epoch + delta` once the engine epoch
+/// has advanced past 0 (the deadline is stored relative to the current epoch). 2^40 ticks is
+/// astronomically beyond any real call, so it never spuriously trips.
+const LARGE_EPOCH_DELTA: u64 = 1 << 40;
+
+/// The per-store linear-memory limiter (wired via [`Store::limiter`]). Unlike wasmtime's built-in
+/// `StoreLimits` (which returns `Ok(false)` on an over-cap grow — surfacing only as a generic guest
+/// alloc-abort trap), this returns an `Err` carrying [`MEMORY_LIMIT_MARKER`] so a denial is
+/// CLASSIFIABLE host-side as [`TrapKind::MemoryDenied`] (spec §3.4: an over-cap grow traps the guest
+/// without OOMing the host). Tables are left unbounded (the guest declares none).
+struct CappedLimiter {
+    /// The linear-memory cap in bytes (from [`StoreLimitsSpec`]/`MAX_GUEST_MEMORY_BYTES`).
+    max_memory_bytes: usize,
+}
+
+impl ResourceLimiter for CappedLimiter {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        if desired > self.max_memory_bytes {
+            // Deny with a clear, classifiable reason rather than `Ok(false)`: the resulting call
+            // error carries this marker, so `trap_from` tags it `TrapKind::MemoryDenied` instead of
+            // having to guess from the guest allocator's downstream abort code.
+            Err(wasmtime::Error::msg(format!(
+                "{MEMORY_LIMIT_MARKER} (requested {desired} bytes > cap {} bytes)",
+                self.max_memory_bytes
+            )))
+        } else {
+            Ok(true)
+        }
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        _desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(true)
+    }
+}
+
 /// A no-op workspace seam: the v1 default when no real `fs:read` is granted. Every read is denied —
 /// the host never reaches the real filesystem unless `workbench` installs a live seam.
 #[derive(Default)]
@@ -130,7 +183,7 @@ pub struct HostState {
     grants: GrantSet,
     /// The wasmtime memory limiter, built from the default [`StoreLimitsSpec`]; exposed via
     /// [`limiter`](HostState::limiter) so an over-cap `memory.grow` traps (spec §3.4).
-    store_limits: StoreLimits,
+    store_limits: CappedLimiter,
     /// The editor seam this instance drives; gated reads/writes delegate here after the grant check.
     editor: Arc<dyn HostEditor>,
     /// The workspace seam (`read-file`); defaults to a deny-everything [`NullWorkspace`].
@@ -185,9 +238,9 @@ impl HostState {
         denials: DenialLog,
     ) -> Self {
         let spec = StoreLimitsSpec::default();
-        let store_limits = StoreLimitsBuilder::new()
-            .memory_size(spec.max_memory_bytes)
-            .build();
+        let store_limits = CappedLimiter {
+            max_memory_bytes: spec.max_memory_bytes,
+        };
         // A sealed WASI context: no preopened directories, no inherited stdio, no env — the guest is
         // granted zero ambient authority (filesystem access is mediated solely by the `read-file`
         // capability gate, never WASI). The default builder is already empty/sealed.
@@ -297,12 +350,38 @@ mod bindings {
 
 use bindings::lini::ext::types as wit_types;
 
-/// Map a wasmtime call error to a [`HostError`], preserving the message so the trap reason survives
-/// (X8 later classifies epoch/memory traps from this text). Never panics.
+/// Map a wasmtime call error to a [`HostError::Trap`], CLASSIFYING the cause into a [`TrapKind`] so
+/// the sandbox-limit proofs can assert *which* bound fired (spec §3.4). Never panics.
+///
+/// Classification (empirically verified against wasmtime 46.0.0 + the `spin-and-grow` guest):
+/// - An epoch-deadline interrupt surfaces as a `wasmtime::Trap::Interrupt` in the error chain →
+///   [`TrapKind::EpochInterrupt`].
+/// - An over-cap `memory.grow` is denied by [`CappedLimiter`], which returns an `Err` carrying
+///   [`MEMORY_LIMIT_MARKER`]; that marker propagates into the call error → [`TrapKind::MemoryDenied`].
+///   (Because the limiter returns `Err` — not `Ok(false)` — the denial reason is explicit rather than
+///   an approximation of the guest allocator's downstream abort trap.)
+/// - Anything else (guest panic, `unreachable`, a denied infallible host import) → [`TrapKind::Other`].
 fn trap_from(e: wasmtime::Error) -> HostError {
-    HostError::Trap {
-        reason: e.to_string(),
+    let reason = format!("{e:#}");
+    let kind = classify_trap(&e, &reason);
+    HostError::Trap { reason, kind }
+}
+
+/// Classify a wasmtime call error into a [`TrapKind`]. Downcasts to `wasmtime::Trap` for the epoch
+/// interrupt and scans the (already-formatted, full-chain) `reason` for the memory-cap marker.
+fn classify_trap(e: &wasmtime::Error, reason: &str) -> TrapKind {
+    // The limiter's over-cap denial carries the marker through the error chain (it may be wrapped by
+    // wasmtime's "error while executing" context, so match on the formatted chain, not just the root).
+    if reason.contains(MEMORY_LIMIT_MARKER) {
+        return TrapKind::MemoryDenied;
     }
+    // An epoch interrupt is a `Trap::Interrupt` somewhere in the chain.
+    if let Some(trap) = e.downcast_ref::<wasmtime::Trap>() {
+        if *trap == wasmtime::Trap::Interrupt {
+            return TrapKind::EpochInterrupt;
+        }
+    }
+    TrapKind::Other
 }
 
 /// Map an instantiation/linking error to a [`HostError::Instantiate`]. Never panics.
@@ -540,6 +619,14 @@ impl Instance {
             .await
             .map_err(trap_from)
     }
+
+    /// Arm this instance's per-store epoch deadline `ticks_beyond_current` engine-epoch increments in
+    /// the future. With [`epoch_deadline_trap`](Store::epoch_deadline_trap) set at instantiation,
+    /// crossing the deadline traps the guest at its next epoch check. Used by
+    /// [`ExtensionHost::run_with_epoch_budget`] to bound a runaway guest deterministically.
+    fn set_epoch_deadline(&mut self, ticks_beyond_current: u64) {
+        self.store.set_epoch_deadline(ticks_beyond_current);
+    }
 }
 
 /// A builder for [`ExtensionHost`]: collects the grant set + host seams, then builds the hardened
@@ -655,9 +742,11 @@ impl ExtensionHost {
     /// Instantiate a loaded component into a live [`Instance`]. Builds a `Store<HostState>` from the
     /// host's grants + seams + shared audit log, installs the memory limiter
     /// (`store.limiter(|s| s.limiter())` — an over-cap `memory.grow` traps), and ARMS the epoch
-    /// deadline far out (`set_epoch_deadline(u64::MAX)`) so a normal call never spuriously trips the
-    /// epoch interrupt (the store's default deadline of 0 would otherwise trap immediately). X8 drives
-    /// a small deadline + manual `Engine::increment_epoch` ticks to force the timeout trap.
+    /// deadline far out ([`LARGE_EPOCH_DELTA`]) so a normal call never spuriously trips the epoch
+    /// interrupt (the store's default deadline of 0 would otherwise trap immediately). A large FINITE
+    /// delta (not `u64::MAX`) keeps `current_epoch + delta` overflow-safe even when re-instantiating on
+    /// an engine whose epoch already advanced (e.g. after [`run_with_epoch_budget`]). X8 drives a small
+    /// deadline + manual `Engine::increment_epoch` ticks to force the timeout trap.
     pub async fn instantiate(&mut self, loaded: LoadedComponent) -> Result<Instance, HostError> {
         let state = HostState::with_seams(
             self.grants.clone(),
@@ -673,7 +762,7 @@ impl ExtensionHost {
         // `epoch_interruption(true)` the store starts at deadline 0 ("already elapsed"), which would
         // trap the very first epoch check. A large budget + no epoch ticks during `activate` = no trap.
         store.epoch_deadline_trap();
-        store.set_epoch_deadline(u64::MAX);
+        store.set_epoch_deadline(LARGE_EPOCH_DELTA);
 
         let bindings =
             bindings::Extension::instantiate_async(&mut store, &loaded.component, &self.linker)
@@ -696,6 +785,61 @@ impl ExtensionHost {
     pub fn engine(&self) -> Engine {
         self.engine.clone()
     }
+
+    /// Drive `inst.on_command(id)` under a bounded epoch budget, so a runaway guest is
+    /// EPOCH-INTERRUPTED deterministically (never allowed to hang the host).
+    ///
+    /// Mechanism (deterministic in outcome, bounded in work):
+    /// 1. Arm the instance's per-store epoch deadline a fixed (small) number of ticks out.
+    /// 2. Spawn a **bounded** background OS thread that increments the shared engine epoch a fixed
+    ///    number of times (`>` the deadline), with a tiny sleep between ticks. The thread STOPS after
+    ///    those increments — it is never an unbounded wait — so it cannot itself hang.
+    /// 3. Await the guest call. A spinning guest hits an epoch check, sees the crossed deadline, and
+    ///    traps; the call returns `Err` classified as [`TrapKind::EpochInterrupt`]. A well-behaved
+    ///    guest returns `Ok` before the deadline.
+    /// 4. Join the ticker (it has finished its bounded loop) so no thread leaks.
+    ///
+    /// `budget` maps to the tick count (a small, deterministic translation — the absolute wall time is
+    /// irrelevant to the outcome, only that the epoch crosses the deadline while the guest spins).
+    pub async fn run_with_epoch_budget(
+        &mut self,
+        budget: Duration,
+        inst: &mut Instance,
+        id: &str,
+    ) -> Result<(), HostError> {
+        // Deadline: trap after this many epoch increments. Small + fixed → deterministic.
+        const DEADLINE_TICKS: u64 = 2;
+        // The bounded ticker fires strictly more increments than the deadline, so the deadline is
+        // GUARANTEED crossed even if the call starts a hair late. It then stops — never unbounded.
+        const TICKER_INCREMENTS: u64 = 64;
+
+        inst.set_epoch_deadline(DEADLINE_TICKS);
+
+        // Translate the budget to a tiny per-tick sleep, clamped so the whole ticker runs in a small,
+        // bounded wall-time window regardless of the configured deadline. The outcome (the guest
+        // traps) does not depend on this value; it only paces the bounded increments.
+        let per_tick = (budget / (TICKER_INCREMENTS as u32 * 4)).min(Duration::from_micros(200));
+
+        let eng = self.engine();
+        let ticker = std::thread::spawn(move || {
+            for _ in 0..TICKER_INCREMENTS {
+                eng.increment_epoch();
+                if !per_tick.is_zero() {
+                    std::thread::sleep(per_tick);
+                }
+            }
+        });
+
+        let result = inst.on_command(self, id).await;
+
+        // The ticker runs a fixed, bounded loop, so this join always completes (it is not waiting on
+        // the guest). Re-arm the deadline far out so the instance stays usable after the call. Use a
+        // large FINITE delta (not `u64::MAX`): the deadline is stored as `current_epoch + delta`, and
+        // the engine epoch is no longer 0 after the ticker, so `u64::MAX` would overflow.
+        let _ = ticker.join();
+        inst.set_epoch_deadline(LARGE_EPOCH_DELTA);
+        result
+    }
 }
 
 #[cfg(test)]
@@ -703,6 +847,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::capability::{Capability, GrantSet};
+    use crate::limits::MAX_GUEST_MEMORY_BYTES;
     use std::sync::{Arc, Mutex};
 
     /// A fake editor capturing applied edits, so host-call gating is tested with NO wasm.
@@ -874,6 +1019,25 @@ mod tests {
         // The limiter is the wasmtime `ResourceLimiter` over the default memory cap; obtaining the
         // hook is what `Store::limiter` needs, and it never panics.
         let _limiter: &mut dyn ResourceLimiter = state.limiter();
+    }
+
+    #[test]
+    fn capped_limiter_allows_within_cap_and_denies_over_cap_with_a_classifiable_marker() {
+        let mut limiter = CappedLimiter {
+            max_memory_bytes: MAX_GUEST_MEMORY_BYTES,
+        };
+        // A grow up to the cap is allowed.
+        assert!(limiter
+            .memory_growing(0, MAX_GUEST_MEMORY_BYTES, None)
+            .expect("within-cap grow is Ok"));
+        // A grow PAST the cap is denied with an Err carrying the classifiable marker (so the host can
+        // tag it `TrapKind::MemoryDenied`), NOT `Ok(false)`.
+        let err = limiter
+            .memory_growing(0, MAX_GUEST_MEMORY_BYTES + 1, None)
+            .expect_err("over-cap grow is denied");
+        assert!(err.to_string().contains(MEMORY_LIMIT_MARKER));
+        // Tables are unbounded (the guest declares none).
+        assert!(limiter.table_growing(0, 1_000, None).expect("tables ok"));
     }
 
     #[test]

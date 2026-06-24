@@ -59,7 +59,9 @@ not listed stays private.
   `HostNotify` (defined here, implemented in `workbench`), the host value types `HostRange`,
   `HostEdit`, `HostLevel`, the capability-gated `HostState` (its `guarded_*` methods enforce the
   default-deny `GrantSet` BEFORE any host resource is touched, plus the `limiter()` `ResourceLimiter`
-  hook over the `StoreLimitsSpec` memory cap), and `build_engine()` (the hardened wasmtime `Engine`:
+  hook — a custom `CappedLimiter` that returns an `Err` carrying a marker on an over-cap
+  `memory.grow` so the denial is classifiable host-side as `TrapKind::MemoryDenied`), and
+  `build_engine()` (the hardened wasmtime `Engine`:
   epoch-interruption + component-model; async runs via the crate's `async` feature). **(Host CORE
   SHIPPED in S5.)** The thin wasmtime runtime — the `bindgen!` host bindings over `wit/lini.wit`
   (world struct `Extension`, world-import trait `ExtensionImports`, guest calls
@@ -70,9 +72,13 @@ not listed stays private.
   covers it. `read-file` returns the WIT `io-error::denied` **error arm** (not a trap) on a default-deny
   denial, recording the refused capability in a shared denial-audit log
   (`ExtensionHost::capability_denials`); every denial on an infallible import (`read-text` etc.) traps
-  the instance instead. The epoch deadline is armed far out per store (`set_epoch_deadline(u64::MAX)` +
-  `epoch_deadline_trap`) so a normal call never spuriously trips it; X8 drives a small budget + manual
-  `Engine::increment_epoch` ticks (the `Engine` is exposed clonable via `ExtensionHost::engine`).
+  the instance instead. The epoch deadline is armed far out per store (a large *finite* delta +
+  `epoch_deadline_trap`) so a normal call never spuriously trips it; `ExtensionHost::run_with_epoch_budget`
+  (X8) drives a small per-store deadline + a **bounded** background `Engine::increment_epoch` ticker (the
+  `Engine` is exposed clonable via `ExtensionHost::engine`), so a runaway guest is deterministically
+  epoch-interrupted (`HostError::is_epoch_interrupt`) without ever hanging the host. The over-cap memory
+  denial is `HostError::is_memory_denied`. Both are proven end-to-end by the `spin-and-grow` adversarial
+  fixture in `tests/host_integration.rs`.
 
 Each module currently ships a documented placeholder so the crate compiles; its owning workstream
 task replaces the placeholder with the real surface and updates this section in the same change

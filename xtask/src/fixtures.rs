@@ -11,6 +11,9 @@ use std::process::{Command, ExitCode};
 /// The `word-count` guest crate directory, relative to the workspace root.
 const WORD_COUNT_DIR: &str = "extensions/word-count";
 
+/// The `spin-and-grow` adversarial limits guest crate directory, relative to the workspace root.
+const SPIN_AND_GROW_DIR: &str = "extensions/spin-and-grow";
+
 fn workspace_root() -> PathBuf {
     #[allow(
         clippy::expect_used,
@@ -22,26 +25,25 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Build every bundled fixture extension. Returns FAILURE on the first build error.
+/// Build every bundled fixture extension. Builds them in order and returns FAILURE on the first
+/// build error (reporting `ok -> <path>` for each artifact). Idempotent: re-running just rebuilds.
 pub fn run() -> ExitCode {
     let root = workspace_root();
-    match build_word_count(&root) {
-        Ok(path) => {
-            println!("build-fixtures: ok -> {}", path.display());
-            ExitCode::SUCCESS
-        }
-        Err(msg) => {
-            eprintln!("build-fixtures: {msg}");
-            ExitCode::FAILURE
+    for build in [build_word_count, build_spin_and_grow] {
+        match build(&root) {
+            Ok(path) => println!("build-fixtures: ok -> {}", path.display()),
+            Err(msg) => {
+                eprintln!("build-fixtures: {msg}");
+                return ExitCode::FAILURE;
+            }
         }
     }
+    ExitCode::SUCCESS
 }
 
-/// Build the `word-count` component to wasm32-wasip2 and return the artifact path. The guest pulls
-/// the canonical WIT directly, so no copy is needed here.
-fn build_word_count(root: &Path) -> Result<PathBuf, String> {
-    let guest_dir = root.join(WORD_COUNT_DIR);
-
+/// Build a standalone wasm32-wasip2 guest component (each guest pulls the canonical WIT directly, so
+/// there is no per-fixture WIT copy to sync — this just compiles it). Returns the artifact path.
+fn build_guest(guest_dir: &Path, artifact_name: &str, label: &str) -> Result<PathBuf, String> {
     let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .args(["build", "--manifest-path"])
         .arg(guest_dir.join("Cargo.toml"))
@@ -49,11 +51,28 @@ fn build_word_count(root: &Path) -> Result<PathBuf, String> {
         .status()
         .map_err(|e| format!("spawn cargo build: {e}"))?;
     if !status.success() {
-        return Err("word-count component build failed".into());
+        return Err(format!("{label} component build failed"));
     }
-    let artifact = guest_dir.join("target/wasm32-wasip2/release/word_count.wasm");
+    let artifact = guest_dir
+        .join("target/wasm32-wasip2/release")
+        .join(artifact_name);
     if !artifact.exists() {
         return Err(format!("expected component at {artifact:?}"));
     }
     Ok(artifact)
+}
+
+/// Build the `word-count` component to wasm32-wasip2 and return the artifact path.
+fn build_word_count(root: &Path) -> Result<PathBuf, String> {
+    build_guest(&root.join(WORD_COUNT_DIR), "word_count.wasm", "word-count")
+}
+
+/// Build the `spin-and-grow` adversarial limits component to wasm32-wasip2 and return the artifact
+/// path. Drives X8's deterministic epoch-interrupt + memory-cap denial integration tests.
+fn build_spin_and_grow(root: &Path) -> Result<PathBuf, String> {
+    build_guest(
+        &root.join(SPIN_AND_GROW_DIR),
+        "spin_and_grow.wasm",
+        "spin-and-grow",
+    )
 }

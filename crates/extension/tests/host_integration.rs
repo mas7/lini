@@ -11,7 +11,10 @@
 
 mod support;
 use lini_extension::capability::Capability;
-use support::{host, word_count_component, FakeEditor, FakeStatusBar};
+use lini_extension::limits::{MAX_ACTIVATION_DEADLINE, MAX_GUEST_MEMORY_BYTES};
+use support::{
+    bare_host, host, spin_and_grow_component, word_count_component, FakeEditor, FakeStatusBar,
+};
 
 /// Independent host-side oracle: the word count of the same buffer the guest reads, computed with a
 /// separate code path (`split_whitespace`) so the assertion does not trust the guest's own count.
@@ -94,11 +97,17 @@ fn fs_access_is_capability_denied_and_does_not_touch_the_real_filesystem() {
         // Fire the guest's test-only command, which calls the host `read-file` import. The fixture is
         // granted only `editor:read`, so the host MUST refuse with `io-error::denied`; the guest
         // catches it (logs "denied") and the instance SURVIVES — no host filesystem access happened.
-        inst.on_command(&mut h, "word-count.__poke_fs").await.unwrap();
+        inst.on_command(&mut h, "word-count.__poke_fs")
+            .await
+            .unwrap();
 
         // The host audits every denied capability call; assert exactly one `fs:read` denial.
         let denials = h.capability_denials();
-        assert_eq!(denials.len(), 1, "exactly one fs capability denial expected");
+        assert_eq!(
+            denials.len(),
+            1,
+            "exactly one fs capability denial expected"
+        );
         assert!(
             matches!(denials[0], Capability::FsRead(_)),
             "the denied capability must be fs:read, got {:?}",
@@ -107,5 +116,69 @@ fn fs_access_is_capability_denied_and_does_not_touch_the_real_filesystem() {
 
         // The instance is still alive + functional after the denial: a later change still recomputes.
         inst.on_change(&mut h).await.unwrap();
+    });
+}
+
+#[test]
+fn spinning_guest_is_epoch_interrupted_within_the_deadline() {
+    let Some(path) = spin_and_grow_component() else {
+        eprintln!(
+            "skipping: run `cargo xtask build-fixtures` to build the spin-and-grow component"
+        );
+        return;
+    };
+    pollster::block_on(async {
+        let mut h = bare_host();
+        let component = h.load_component(&path).await.unwrap();
+        let mut inst = h.instantiate(component).await.unwrap();
+        inst.activate(&mut h).await.unwrap();
+
+        // Drive the epoch deadline DETERMINISTICALLY: `run_with_epoch_budget` arms a small per-store
+        // epoch deadline, then a bounded background ticker increments the shared engine epoch until
+        // the spinning guest's next epoch check crosses the deadline and traps. The ticker is bounded
+        // (it stops after a fixed number of increments) so the call cannot hang the test.
+        let result = h
+            .run_with_epoch_budget(MAX_ACTIVATION_DEADLINE, &mut inst, "spin")
+            .await;
+
+        let err = result.expect_err("a spinning guest must be interrupted, not return Ok");
+        assert!(
+            err.is_epoch_interrupt(),
+            "expected an epoch-deadline interrupt, got {err:?}"
+        );
+    });
+}
+
+#[test]
+fn over_cap_allocation_is_memory_denied() {
+    let Some(path) = spin_and_grow_component() else {
+        eprintln!(
+            "skipping: run `cargo xtask build-fixtures` to build the spin-and-grow component"
+        );
+        return;
+    };
+    pollster::block_on(async {
+        let mut h = bare_host();
+        let component = h.load_component(&path).await.unwrap();
+        let mut inst = h.instantiate(component).await.unwrap();
+        inst.activate(&mut h).await.unwrap();
+
+        // The store's ResourceLimiter caps linear memory at MAX_GUEST_MEMORY_BYTES; the guest's
+        // unbounded growth is denied inside the sandbox (memory_growing -> Err), trapping the guest
+        // WITHOUT OOMing the host.
+        let err = inst
+            .on_command(&mut h, "grow")
+            .await
+            .expect_err("an over-cap allocation must trap the guest");
+        assert!(
+            err.is_memory_denied(),
+            "expected a memory-cap denial, got {err:?}"
+        );
+        const {
+            assert!(
+                MAX_GUEST_MEMORY_BYTES > 0,
+                "memory cap must be a positive bound"
+            );
+        }
     });
 }

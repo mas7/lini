@@ -30,7 +30,9 @@ pub mod registry;
 
 pub use activation::{ActivationEvent, ActivationSet, ActivationTrigger};
 pub use capability::{Capability, GrantSet};
-pub use error::{CapabilityDenied, HostError, ManifestError, ManifestWarning, RegistryError};
+pub use error::{
+    CapabilityDenied, HostError, ManifestError, ManifestWarning, RegistryError, TrapKind,
+};
 pub use host::{
     build_engine, build_linker, DenialLog, ExtensionHost, ExtensionHostBuilder, HostEdit,
     HostEditor, HostLevel, HostNotify, HostRange, HostState, HostStatusBar, HostWorkspace,

@@ -25,6 +25,28 @@ pub fn word_count_component() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+/// Absolute path to the adversarial `spin-and-grow` limits component, or `None` if it is absent.
+///
+/// Same self-skip contract as [`word_count_component`]: returning `None` lets the limits tests
+/// early-return when the `.wasm` has not been built (`cargo xtask build-fixtures`).
+pub fn spin_and_grow_component() -> Option<PathBuf> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../extensions/spin-and-grow/target/wasm32-wasip2/release/spin_and_grow.wasm");
+    p.exists().then_some(p)
+}
+
+/// A no-capability host (empty grant set) for the adversarial fixture: the deterministic sandbox
+/// limits (epoch deadline + memory cap) are enforced regardless of capabilities, so an unprivileged
+/// guest must still be bounded.
+pub fn bare_host() -> ExtensionHost {
+    ExtensionHost::builder()
+        .grants(GrantSet::default())
+        .editor(Arc::new(FakeEditor::default()))
+        .status_bar(Arc::new(FakeStatusBar::default()))
+        .build()
+        .expect("bare host builds")
+}
+
 /// The fixture's manifest-derived grant set (editor:read, no fs).
 pub fn word_count_grants() -> GrantSet {
     let manifest_src = std::fs::read_to_string(
