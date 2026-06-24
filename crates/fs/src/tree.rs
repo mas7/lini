@@ -138,10 +138,30 @@ pub struct GitignoreMatcher {
 impl GitignoreMatcher {
     /// Build a matcher from the `.gitignore` in `root` (or an empty matcher if
     /// there is no `.gitignore` at that path).
+    ///
+    /// A missing `.gitignore` is **not** an error: the matcher is simply empty.
+    /// A present-but-malformed `.gitignore` is silently degraded by the `ignore`
+    /// crate; any parse diagnostic is logged to stderr with the `[lini-fs]` prefix
+    /// (mirroring `read_dir`'s skipped-entry convention) rather than silently
+    /// discarded.
     pub fn new(root: &Path) -> Self {
+        let (matcher, gitignore_err) = Self::new_with_error(root);
+        if let Some(e) = gitignore_err {
+            eprintln!("[lini-fs] GitignoreMatcher: .gitignore parse error in {root:?}: {e}");
+        }
+        matcher
+    }
+
+    /// Build a matcher from the `.gitignore` in `root`, returning any parse
+    /// error to the caller.
+    ///
+    /// The `ignore` crate degrades gracefully on a malformed `.gitignore` —
+    /// the returned matcher still works for the rules it could parse.  The
+    /// `Option<ignore::Error>` is `None` when the file is absent or valid.
+    pub fn new_with_error(root: &Path) -> (Self, Option<ignore::Error>) {
         let gitignore_path = root.join(".gitignore");
-        let (gitignore, _err) = ignore::gitignore::Gitignore::new(&gitignore_path);
-        Self { gitignore }
+        let (gitignore, err) = ignore::gitignore::Gitignore::new(&gitignore_path);
+        (Self { gitignore }, err)
     }
 }
 
@@ -1666,6 +1686,22 @@ mod tests {
             names.contains(&"src"),
             "src should be visible; got: {:?}",
             names
+        );
+    }
+
+    // ── GitignoreMatcher::new_with_error ──────────────────────────────────────
+
+    #[test]
+    fn gitignore_matcher_new_with_error_compiles_and_is_callable() {
+        // Pass a non-existent root — no .gitignore → no parse error.
+        let (matcher, err) = GitignoreMatcher::new_with_error(&std::path::PathBuf::from(
+            "/nonexistent/__lini_no_such_dir",
+        ));
+        let _ = matcher;
+        // A missing .gitignore is not an error per the ignore crate.
+        assert!(
+            err.is_none(),
+            "missing .gitignore must produce None, not an error"
         );
     }
 
