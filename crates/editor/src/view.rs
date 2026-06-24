@@ -70,6 +70,10 @@ pub struct EditorView {
     syntax: Option<EditorSyntax>,
     /// The active theme, shared with the element each frame for per-run color resolution.
     theme: Rc<Theme>,
+    /// Buffer-local find-bar match highlights (byte ranges), painted behind the text by the element
+    /// through the same per-visible-row quad path as the selection highlight (spec §3.5 decoration
+    /// path). Empty when the find bar is closed or has no matches. Driven by the pane's `FindView`.
+    find_highlights: Vec<std::ops::Range<usize>>,
     /// Frame-time histogram (pure, no clock) fed by the render callback. Used by the dev-hud
     /// overlay (`dev-hud` feature) to display p50/p99 latency. The clock read lives here (shell),
     /// keeping `core::latency` pure per spec D5.
@@ -125,6 +129,7 @@ impl EditorView {
             drag_anchor: Rc::new(Cell::new(None)),
             syntax,
             theme,
+            find_highlights: Vec::new(),
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
             #[cfg(feature = "dev-hud")]
@@ -632,6 +637,25 @@ impl EditorView {
         let id = self.theme.resolve(scope);
         *self.theme.style(id)
     }
+
+    /// Install the find-bar match highlights (buffer byte ranges), painted behind the text by the
+    /// element through the same per-visible-row quad path as the selection highlight (spec §3.5
+    /// decoration path). Replaces any prior set; `cx.notify()` schedules the repaint. The pane calls
+    /// this on `FindEvent::Highlights` and clears it (empty `ranges`) on `Dismissed`.
+    pub fn set_find_highlights(
+        &mut self,
+        ranges: Vec<std::ops::Range<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.find_highlights = ranges;
+        cx.notify();
+    }
+
+    /// The current find-bar highlight ranges (buffer byte offsets), in the order the find bar
+    /// supplied them. Empty when the find bar is closed or has no matches.
+    pub fn find_highlights(&self) -> &[std::ops::Range<usize>] {
+        &self.find_highlights
+    }
 }
 
 impl Focusable for EditorView {
@@ -753,6 +777,7 @@ impl Render for EditorView {
                 theme,
                 on_mouse,
                 Some(cx.entity().downgrade()),
+                self.find_highlights.clone(),
             ));
         // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
         // shipped in normal builds). The HUD reads `frame_hist` which is fed above.
@@ -1576,6 +1601,33 @@ mod tests {
             new_style, dark_style,
             "the keyword style must have CHANGED after switching from dark to light"
         );
+    }
+
+    /// Find highlights round-trip through the view's decoration sink: set installs the byte ranges
+    /// (observable via `find_highlights`), and clearing them empties the set (cancel-on-keystroke).
+    #[gpui::test]
+    async fn find_highlights_roundtrip(cx: &mut gpui::TestAppContext) {
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let doc = cx.new(|_| Document::from_str("foo foo foo"));
+            EditorView::new(doc, window, cx)
+        });
+        view.update(vcx, |v, cx| {
+            v.set_find_highlights(vec![0..3, 4..7], cx);
+        });
+        view.read_with(vcx, |v, _| {
+            assert_eq!(
+                v.find_highlights(),
+                &[0..3, 4..7],
+                "find highlights are stored on the view"
+            );
+        });
+        view.update(vcx, |v, cx| v.set_find_highlights(Vec::new(), cx));
+        view.read_with(vcx, |v, _| {
+            assert!(
+                v.find_highlights().is_empty(),
+                "clearing removes all find highlights"
+            );
+        });
     }
 
     /// `set_theme` in plain-text mode (no language) does not panic and the view remains usable.
