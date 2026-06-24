@@ -757,9 +757,12 @@ mod tests {
 
     // ── C4: corpus-materialization probe (Arc<[Candidate]> gate) ─────────
 
-    /// Per-keystroke fuzzy dispatch must NOT deep-clone the candidate corpus —
-    /// only bump an Arc refcount (O(1)). The corpus-materialization probe must
-    /// stay flat across keystrokes regardless of corpus size (R2).
+    /// `set_items` converts the candidate list into an `Arc<[Candidate]>`, so
+    /// `dispatch_filter` can clone the handle in O(1) without copying the corpus.
+    /// The corpus-materialization probe counts `set_items` calls, not Arc clones —
+    /// this test verifies the count stays zero across keystrokes (no re-materialization
+    /// on each query change).  The type (`Arc<[Candidate]>`) itself prevents a Vec
+    /// deep-clone; the probe asserts the probe-count invariant is respected.
     #[gpui::test]
     async fn keystrokes_do_not_materialize_the_corpus(cx: &mut TestAppContext) {
         use crate::overlay::{corpus_materialized, corpus_materialized_reset};
