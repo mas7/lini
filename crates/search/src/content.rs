@@ -636,6 +636,20 @@ mod tests {
     }
 
     #[test]
+    fn match_on_final_line_without_trailing_newline() {
+        // The last line has content but NO terminating '\n' — the terminal-line branch.
+        let dir = fixture(&[("a.txt", "alpha\nbeta")]); // no trailing newline
+        let token = SearchToken::new(1);
+        let got =
+            run_collect(dir.path(), &lit("beta"), &SearchOpts::default(), &token).expect("ok");
+        assert_eq!(got.len(), 1, "the unterminated final line must still match");
+        assert_eq!(got[0].line, 2, "match is on line 2");
+        // "alpha\n" = 6 bytes → "beta" occupies bytes 6..10.
+        assert_eq!(got[0].byte_range, 6..10);
+        assert_eq!(got[0].line_text, "beta");
+    }
+
+    #[test]
     fn col_is_one_based_byte_offset_within_line() {
         let dir = fixture(&[("a.txt", "xx hello\n")]);
         let token = SearchToken::new(1);
@@ -1166,10 +1180,26 @@ mod tests {
         proptest::string::string_regex("[a-z ]{0,20}").expect("valid regex strategy")
     }
 
-    /// File contents: several newline-terminated lines.
+    /// File contents: several lines, all newline-terminated EXCEPT (sometimes) the
+    /// last one — so the terminal-line-without-trailing-newline branch is exercised
+    /// against the oracle, not just a targeted unit test.
     fn contents_strategy() -> impl Strategy<Value = String> {
-        prop::collection::vec(line_strategy(), 0..6)
-            .prop_map(|lines| lines.into_iter().map(|l| format!("{l}\n")).collect())
+        (prop::collection::vec(line_strategy(), 0..6), any::<bool>()).prop_map(
+            |(lines, terminate_last)| {
+                let n = lines.len();
+                lines
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, l)| {
+                        if !terminate_last && i + 1 == n {
+                            l // final line: no trailing '\n'
+                        } else {
+                            format!("{l}\n")
+                        }
+                    })
+                    .collect()
+            },
+        )
     }
 
     proptest! {
