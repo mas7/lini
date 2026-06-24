@@ -4,4 +4,7 @@
 //! data exporter (no color/command tables are duplicated; they are adapted from the owning crates).
 
 pub mod commands;
+pub mod registry;
 pub mod themes;
+
+pub use registry::{builtin_registry, BUILTIN_MANIFEST_ID};

@@ -36,13 +36,27 @@ not listed stays private.
   guest trap is a *value*, never an abort. **(Stub shipped this task; variants grow with H2/H4/H6.)**
 - **Manifest** (`manifest`): `Manifest`, `Contributions`, and the per-contribution descriptors;
   `Manifest::parse(&str) -> Result<(Manifest, Vec<ManifestWarning>), ManifestError>`.
-- **Registry** (`registry`): `Registry`, `PrecedenceTier`. **(SHIPPED in H7.)** Ingests manifests
-  and dedups colliding contribution ids by precedence TIER (`Fallback < Default < Extend <
-  Override`): a strictly-higher tier wins, a strictly-lower ingest is a silent no-op, and a same-tier
-  id collision is a fatal `RegistryError::DuplicateAtTier` (it names both colliding source extensions
-  and the tier). The typed queries (`commands()`/`keybindings()`/`themes()`/`languages()`/
-  `settings()`/`status_bar_items()`) return the winning contributions in id-sorted, deterministic
-  order (each kind is a `BTreeMap` keyed by id; the keybinding key is the composite `key@command`).
+- **Registry** (`registry`): `Registry`, `PrecedenceTier`. **(SHIPPED in H7; registration-order +
+  `ingest_contributions` seam added in B3.)** Ingests manifests (`ingest(&Manifest, tier)`) or a bare
+  `Contributions` block (`ingest_contributions(&str id, &Contributions, tier)` — the seam the
+  built-ins use directly) and dedups colliding contribution keys by precedence TIER (`Fallback <
+  Default < Extend < Override`): a strictly-higher tier wins, a strictly-lower ingest is a silent
+  no-op, and a same-tier key collision is a fatal `RegistryError::DuplicateAtTier` (it names both
+  colliding source extensions and the tier). The typed queries (`commands()`/`keybindings()`/
+  `themes()`/`languages()`/`settings()`/`status_bar_items()`) return the winning contributions in
+  **registration order** — the order each key was first ingested, NOT id-sorted — matching the
+  Phase-5 `CommandRegistry`'s predictable-palette-order contract (so the B5 parity test holds). Each
+  kind is a `BTreeMap` keyed by id (the keybinding key is the composite `key@command`) for O(log n)
+  dedup, but every slot carries a monotonic insertion sequence that the queries sort by; an
+  across-tier override replaces the value in place and keeps the key's original sequence (it does not
+  jump to the end).
+- **Built-in registry** (`builtins::registry`): `builtin_registry() -> Registry`,
+  `BUILTIN_MANIFEST_ID: &str` (`"lini.builtins"`). **(SHIPPED in B3.)** The single startup seam: a
+  `Registry` pre-loaded with the built-in themes (`builtins::themes`) + commands
+  (`builtins::commands`) at `PrecedenceTier::Default`, so a user/workspace contribution at `Override`
+  can replace one by key while a `Fallback` contribution can never shadow a built-in. Panic-free: the
+  built-in set has no same-tier key collision, so the ingest is infallible by construction (the
+  `Result` is matched, never `unwrap`/`expect`).
 - **Activation** (`activation`): `ActivationEvent`, `ActivationTrigger`, `ActivationSet`. **(SHIPPED
   in H4.)** Parses the manifest's raw `activation_events` (degrades on unknown/malformed, never
   panics) and matches a runtime trigger to the extensions it lazily activates (once-only); the

@@ -30,6 +30,7 @@ pub mod manifest;
 pub mod registry;
 
 pub use activation::{ActivationEvent, ActivationSet, ActivationTrigger};
+pub use builtins::{builtin_registry, BUILTIN_MANIFEST_ID};
 pub use capability::{Capability, GrantSet};
 pub use error::{
     CapabilityDenied, HostError, ManifestError, ManifestWarning, RegistryError, TrapKind,

@@ -4,14 +4,18 @@
 //! Ingests parsed manifests (built-in and future third-party) into a deduplicated, precedence-
 //! ordered index of contributions (commands, keybindings, themes, languages, settings, status-bar
 //! items). A duplicate id within one precedence tier is a [`RegistryError`]; across tiers the higher
-//! tier wins (the lower ingest is a silent no-op). Each kind is keyed by id in a `BTreeMap`, so the
-//! typed queries return id-sorted, deterministic order.
+//! tier wins (the lower ingest is a silent no-op). Each kind is keyed by id in a `BTreeMap` (for
+//! O(log n) dedup), but every slot also records a monotonic insertion sequence so the typed queries
+//! return contributions in **registration order** — the order they were first ingested, not id-sorted
+//! — matching the Phase-5 `CommandRegistry`'s "predictable palette order" contract. An across-tier
+//! override of an existing key replaces the value but keeps the key's original sequence (it stays in
+//! its palette slot); it does not jump to the end.
 
 use std::collections::BTreeMap;
 
 use crate::error::RegistryError;
 use crate::manifest::{
-    CommandContribution, KeybindingContribution, LanguageContribution, Manifest,
+    CommandContribution, Contributions, KeybindingContribution, LanguageContribution, Manifest,
     SettingsContribution, StatusBarItemContribution, ThemeContribution,
 };
 
@@ -45,17 +49,29 @@ impl PrecedenceTier {
 }
 
 /// One tier-tagged contribution slot keyed by id, recording the source extension for diagnostics.
+///
+/// `seq` is the monotonic insertion sequence assigned when the key is **first** ingested; a later
+/// across-tier override of the same key replaces `value`/`tier`/`source_ext` but keeps the original
+/// `seq`, so the contribution stays in its registration-order palette slot. The typed queries sort by
+/// `seq` to restore registration order from the id-keyed `BTreeMap`.
 #[derive(Debug, Clone)]
 struct Slot<T> {
     tier: PrecedenceTier,
     source_ext: String,
+    seq: u64,
     value: T,
 }
 
 /// Insert/replace by precedence: a strictly-higher tier wins, a strictly-lower tier is ignored, a
 /// same-tier id collision is a [`RegistryError::DuplicateAtTier`].
+///
+/// On a first insert the key takes the next sequence from `next_seq` (advancing it); on an across-tier
+/// override the key **keeps** its original sequence (it stays in its registration slot) — only
+/// `value`/`tier`/`source_ext` change. This preserves both the exact dedup/precedence semantics and
+/// registration order.
 fn merge<T>(
     map: &mut BTreeMap<String, Slot<T>>,
+    next_seq: &mut u64,
     id: String,
     tier: PrecedenceTier,
     source_ext: &str,
@@ -69,12 +85,30 @@ fn merge<T>(
             b: source_ext.to_string(),
         }),
         Some(existing) if existing.tier > tier => Ok(()), // keep the higher tier
-        _ => {
+        Some(existing) => {
+            // Across-tier override: a strictly-higher tier replaces the value but keeps the original
+            // sequence, so it stays in its registration-order slot rather than jumping to the end.
+            let seq = existing.seq;
             map.insert(
                 id,
                 Slot {
                     tier,
                     source_ext: source_ext.to_string(),
+                    seq,
+                    value,
+                },
+            );
+            Ok(())
+        }
+        None => {
+            let seq = *next_seq;
+            *next_seq += 1;
+            map.insert(
+                id,
+                Slot {
+                    tier,
+                    source_ext: source_ext.to_string(),
+                    seq,
                     value,
                 },
             );
@@ -83,10 +117,18 @@ fn merge<T>(
     }
 }
 
+/// Collect a kind's slots into registration (insertion-sequence) order.
+fn in_registration_order<T>(map: &BTreeMap<String, Slot<T>>) -> Vec<&T> {
+    let mut slots: Vec<&Slot<T>> = map.values().collect();
+    slots.sort_by_key(|s| s.seq);
+    slots.into_iter().map(|s| &s.value).collect()
+}
+
 /// The aggregate contribution registry.
 ///
-/// Built incrementally via [`Registry::ingest`]; the typed `commands()`/`keybindings()`/… queries
-/// return the winning contributions in id-sorted, deterministic order.
+/// Built incrementally via [`Registry::ingest`] / [`Registry::ingest_contributions`]; the typed
+/// `commands()`/`keybindings()`/… queries return the winning contributions in **registration order**
+/// (the order they were first ingested), deterministically.
 #[derive(Debug, Default)]
 pub struct Registry {
     commands: BTreeMap<String, Slot<CommandContribution>>,
@@ -95,6 +137,9 @@ pub struct Registry {
     languages: BTreeMap<String, Slot<LanguageContribution>>,
     settings: BTreeMap<String, Slot<SettingsContribution>>,
     status_bar_items: BTreeMap<String, Slot<StatusBarItemContribution>>,
+    /// The monotonic counter handed out as each new key's insertion sequence (shared across all
+    /// kinds so query order within a kind matches the order its entries were first ingested).
+    next_seq: u64,
 }
 
 impl Registry {
@@ -105,58 +150,112 @@ impl Registry {
 
     /// Ingest one manifest's contributions at `tier`. A same-tier id collision is an error; across
     /// tiers the higher tier wins (a lower-tier ingest of an already-claimed id is a silent no-op).
+    ///
+    /// Delegates to [`ingest_contributions`](Self::ingest_contributions) keyed on the manifest's id.
     pub fn ingest(&mut self, m: &Manifest, tier: PrecedenceTier) -> Result<(), RegistryError> {
-        for c in &m.contributes.commands {
-            merge(&mut self.commands, c.id.clone(), tier, &m.id, c.clone())?;
+        self.ingest_contributions(&m.id, &m.contributes, tier)
+    }
+
+    /// Ingest a [`Contributions`] block under the source id `id` at `tier`.
+    ///
+    /// This is the seam the built-ins use directly (they are a [`Contributions`], not a parsed
+    /// [`Manifest`]). Same dedup/precedence semantics as [`ingest`](Self::ingest): a same-tier key
+    /// collision is a [`RegistryError::DuplicateAtTier`]; across tiers the higher tier wins (a
+    /// lower-tier ingest of an already-claimed key is a silent no-op). A first insert claims the next
+    /// registration sequence; an across-tier override keeps the key's original sequence.
+    pub fn ingest_contributions(
+        &mut self,
+        id: &str,
+        c: &Contributions,
+        tier: PrecedenceTier,
+    ) -> Result<(), RegistryError> {
+        for cmd in &c.commands {
+            merge(
+                &mut self.commands,
+                &mut self.next_seq,
+                cmd.id.clone(),
+                tier,
+                id,
+                cmd.clone(),
+            )?;
         }
-        for k in &m.contributes.keybindings {
-            let id = format!("{}@{}", k.key, k.command);
-            merge(&mut self.keybindings, id, tier, &m.id, k.clone())?;
+        for k in &c.keybindings {
+            let key = format!("{}@{}", k.key, k.command);
+            merge(
+                &mut self.keybindings,
+                &mut self.next_seq,
+                key,
+                tier,
+                id,
+                k.clone(),
+            )?;
         }
-        for t in &m.contributes.themes {
-            merge(&mut self.themes, t.name.clone(), tier, &m.id, t.clone())?;
+        for t in &c.themes {
+            merge(
+                &mut self.themes,
+                &mut self.next_seq,
+                t.name.clone(),
+                tier,
+                id,
+                t.clone(),
+            )?;
         }
-        for l in &m.contributes.languages {
-            merge(&mut self.languages, l.id.clone(), tier, &m.id, l.clone())?;
+        for l in &c.languages {
+            merge(
+                &mut self.languages,
+                &mut self.next_seq,
+                l.id.clone(),
+                tier,
+                id,
+                l.clone(),
+            )?;
         }
-        for s in &m.contributes.settings {
-            merge(&mut self.settings, s.key.clone(), tier, &m.id, s.clone())?;
+        for s in &c.settings {
+            merge(
+                &mut self.settings,
+                &mut self.next_seq,
+                s.key.clone(),
+                tier,
+                id,
+                s.clone(),
+            )?;
         }
-        for s in &m.contributes.status_bar_items {
+        for s in &c.status_bar_items {
             merge(
                 &mut self.status_bar_items,
+                &mut self.next_seq,
                 s.id.clone(),
                 tier,
-                &m.id,
+                id,
                 s.clone(),
             )?;
         }
         Ok(())
     }
 
-    /// All winning command contributions (id-sorted, deterministic).
+    /// All winning command contributions, in registration (first-ingest) order, deterministic.
     pub fn commands(&self) -> Vec<&CommandContribution> {
-        self.commands.values().map(|s| &s.value).collect()
+        in_registration_order(&self.commands)
     }
-    /// All winning keybinding contributions (composite-id-sorted, deterministic).
+    /// All winning keybinding contributions, in registration (first-ingest) order, deterministic.
     pub fn keybindings(&self) -> Vec<&KeybindingContribution> {
-        self.keybindings.values().map(|s| &s.value).collect()
+        in_registration_order(&self.keybindings)
     }
-    /// All winning theme contributions (name-sorted, deterministic).
+    /// All winning theme contributions, in registration (first-ingest) order, deterministic.
     pub fn themes(&self) -> Vec<&ThemeContribution> {
-        self.themes.values().map(|s| &s.value).collect()
+        in_registration_order(&self.themes)
     }
-    /// All winning language contributions (id-sorted, deterministic).
+    /// All winning language contributions, in registration (first-ingest) order, deterministic.
     pub fn languages(&self) -> Vec<&LanguageContribution> {
-        self.languages.values().map(|s| &s.value).collect()
+        in_registration_order(&self.languages)
     }
-    /// All winning settings-schema contributions (key-sorted, deterministic).
+    /// All winning settings-schema contributions, in registration (first-ingest) order, deterministic.
     pub fn settings(&self) -> Vec<&SettingsContribution> {
-        self.settings.values().map(|s| &s.value).collect()
+        in_registration_order(&self.settings)
     }
-    /// All winning status-bar item contributions (id-sorted, deterministic).
+    /// All winning status-bar item contributions, in registration (first-ingest) order, deterministic.
     pub fn status_bar_items(&self) -> Vec<&StatusBarItemContribution> {
-        self.status_bar_items.values().map(|s| &s.value).collect()
+        in_registration_order(&self.status_bar_items)
     }
 }
 
@@ -280,6 +379,36 @@ mod tests {
         assert_eq!(cmds[0].title, "Plugin X");
     }
 
+    /// An across-tier override keeps the key's ORIGINAL registration slot — it replaces the value in
+    /// place rather than re-appending at the end. Two commands `a` then `b` are ingested at `Default`;
+    /// overriding `a` at `Override` must leave the order `[a, b]` (a stayed first), with a's new title.
+    #[test]
+    fn override_keeps_original_registration_slot() {
+        let src = r#"{
+            "id": "base", "version": "1.0.0",
+            "contributes": { "commands": [
+              { "id": "a", "title": "A1" },
+              { "id": "b", "title": "B1" } ] }
+          }"#;
+        let mut reg = Registry::new();
+        reg.ingest(&Manifest::parse(src).unwrap().0, PrecedenceTier::Default)
+            .unwrap();
+        // Override `a` at a higher tier — it must replace in place, not move to the end.
+        let over = r#"{
+            "id": "over", "version": "1.0.0",
+            "contributes": { "commands": [ { "id": "a", "title": "A2" } ] } }"#;
+        reg.ingest(&Manifest::parse(over).unwrap().0, PrecedenceTier::Override)
+            .unwrap();
+        let cmds = reg.commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0].id, "a",
+            "overridden key keeps its first-ingest slot"
+        );
+        assert_eq!(cmds[0].title, "A2", "override replaced the value");
+        assert_eq!(cmds[1].id, "b");
+    }
+
     /// The collision error names both colliding source extensions and the tier.
     #[test]
     fn collision_error_names_sources_and_tier() {
@@ -302,9 +431,9 @@ mod tests {
         assert!(s.contains("ext-b"), "{s}");
     }
 
-    /// Every contribution KIND round-trips through ingest into its typed, id-sorted query.
+    /// Every contribution KIND round-trips through ingest into its typed, registration-order query.
     #[test]
-    fn all_contribution_kinds_round_trip_sorted() {
+    fn all_contribution_kinds_round_trip_in_registration_order() {
         let src = r#"{
             "id": "full", "version": "2.0.0",
             "contributes": {
@@ -320,11 +449,11 @@ mod tests {
         let mut reg = Registry::new();
         reg.ingest(&m, PrecedenceTier::Default).unwrap();
 
-        // Commands come back id-sorted (BTreeMap order): c.a before c.z.
+        // Commands come back in REGISTRATION order (as ingested): c.z before c.a — NOT id-sorted.
         let cmds = reg.commands();
         assert_eq!(cmds.len(), 2);
-        assert_eq!(cmds[0].id, "c.a");
-        assert_eq!(cmds[1].id, "c.z");
+        assert_eq!(cmds[0].id, "c.z");
+        assert_eq!(cmds[1].id, "c.a");
 
         let kbs = reg.keybindings();
         assert_eq!(kbs.len(), 1);
