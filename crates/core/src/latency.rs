@@ -101,26 +101,43 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
-    fn percentile_of_uniform_samples() {
+    fn percentile_lands_in_the_expected_bucket() {
         let mut h = LatencyHistogram::new();
-        for ns in 0..1000u64 {
-            h.record(DurationNanos(ns * 1000)); // 0..1ms in 1µs steps
+        // All samples are exactly 8ms = 8_000_000ns → floor(log2) = 22 → bucket 22,
+        // whose lower bound is 1<<22 = 4_194_304ns.
+        for _ in 0..100 {
+            h.record(DurationNanos(8_000_000));
         }
-        // p100 is at least the max bucket's lower bound; p0 is the min.
-        assert!(h.percentile(100.0) >= DurationNanos(0));
-        assert!(h.percentile(50.0) <= h.percentile(100.0));
-        assert!(h.percentile(0.0) <= h.percentile(50.0));
+        let expected = DurationNanos(1u64 << 22);
+        assert_eq!(h.percentile(50.0), expected, "p50 must sit in bucket 22");
+        assert_eq!(
+            h.percentile(99.0),
+            expected,
+            "p99 too — all samples share the bucket"
+        );
+        // A zero sample lands in bucket 0 (lower bound 0).
+        let mut z = LatencyHistogram::new();
+        z.record(DurationNanos(0));
+        assert_eq!(
+            z.percentile(100.0),
+            DurationNanos(0),
+            "0ns → bucket 0 lower bound 0"
+        );
     }
 
     #[test]
-    fn merge_sums_counts() {
+    fn merge_sums_counts_and_preserves_buckets() {
         let mut a = LatencyHistogram::new();
         let mut b = LatencyHistogram::new();
-        a.record(DurationNanos(1_000));
+        a.record(DurationNanos(1_000)); //   ~1µs  → bucket 9 (1<<9 = 512 ≤ 1000 < 1024)
         b.record(DurationNanos(1_000));
-        b.record(DurationNanos(8_000_000)); // ~8ms
+        b.record(DurationNanos(8_000_000)); // ~8ms → bucket 22
         a.merge(&b);
-        assert_eq!(a.count(), 3);
+        assert_eq!(a.count(), 3, "merged count sums");
+        // Two ~1µs samples collapse to bucket 9's lower bound; the lone 8ms is bucket 22.
+        // p50 (rank 2 of 3) is in the 1µs bucket; p100 is the 8ms bucket.
+        assert_eq!(a.percentile(50.0), DurationNanos(1u64 << 9));
+        assert_eq!(a.percentile(100.0), DurationNanos(1u64 << 22));
     }
 
     proptest! {
@@ -131,14 +148,23 @@ mod tests {
             let (p50, p90, p99) = (h.percentile(50.0), h.percentile(90.0), h.percentile(99.0));
             prop_assert!(p50 <= p90);
             prop_assert!(p90 <= p99);
+            // p100 never exceeds the bucket lower bound of the max sample.
+            let max = *samples.iter().max().unwrap();
+            let max_bucket_lb = if max == 0 { 0 } else { 1u64 << (63 - max.leading_zeros()) };
+            prop_assert!(h.percentile(100.0) <= DurationNanos(max_bucket_lb));
         }
 
         #[test]
-        fn merge_is_commutative_in_count(xs in proptest::collection::vec(0u64..20_000_000, 0..50), ys in proptest::collection::vec(0u64..20_000_000, 0..50)) {
+        fn merge_is_commutative_in_count_and_distribution(xs in proptest::collection::vec(0u64..20_000_000, 0..50), ys in proptest::collection::vec(0u64..20_000_000, 0..50)) {
             let build = |v: &[u64]| { let mut h = LatencyHistogram::new(); for s in v { h.record(DurationNanos(*s)); } h };
             let mut ab = build(&xs); ab.merge(&build(&ys));
             let mut ba = build(&ys); ba.merge(&build(&xs));
             prop_assert_eq!(ab.count(), ba.count());
+            // Commutative in DISTRIBUTION, not just count: a bucket-swap merge bug would pass a
+            // count-only check yet diverge here at some percentile.
+            for p in [50.0_f64, 90.0, 99.0, 100.0] {
+                prop_assert_eq!(ab.percentile(p), ba.percentile(p));
+            }
         }
     }
 }
