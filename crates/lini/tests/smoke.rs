@@ -10,7 +10,7 @@
 //! `gpui::TestAppContext::run_until_parked` drives the deterministic executor to completion, but
 //! a blocking `recv` never parks — it would cause `run_until_parked` to hang indefinitely.
 //! The reconciliation logic that `start_file_watcher` feeds is covered separately in the
-//! `lini-workbench` test suite.  Config hot-reload is tested by calling `apply_reloaded_config`
+//! `lini-workbench` test suite.  Config hot-reload is tested by calling `reconcile_config`
 //! directly with a constructed `Config` (the same seam the pump uses).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -89,7 +89,7 @@ fn workbench_mounts_empty_workspace(cx: &mut gpui::TestAppContext) {
 ///
 /// Seeds a `.lini/config.toml` in the workspace root (workspace layer) that sets `active_theme =
 /// "light"`.  Loads via `Config::load_from_dirs` with `DEFAULT_CONFIG_TOML` as the base, then
-/// applies the config to the workbench via `apply_reloaded_config`.  Asserts: no panic, sidebar
+/// applies the config to the workbench via `reconcile_config`.  Asserts: no panic, sidebar
 /// open, render parks — the D7 "never-panic" guarantee at the bin edge.
 ///
 /// NOTE: neither watcher is started — see module-level doc.
@@ -121,8 +121,9 @@ fn boot_with_layered_config_applies_cleanly(cx: &mut gpui::TestAppContext) {
         let config = config.clone();
         move |window, cx| {
             let mut wb = Workbench::new(provider, root, window, cx);
-            // Apply the loaded config — mirrors the bin's boot sequence (Task 20).
-            wb.apply_reloaded_config(config, Vec::new(), window, cx);
+            // Apply the loaded config — mirrors the bin's boot sequence (Task 20). This workspace
+            // layer sets only the theme (no keymap selector), so the keymap TOML is `None` (no fs).
+            wb.reconcile_config(config, None, Vec::new(), cx);
             wb
         }
     });
@@ -185,7 +186,8 @@ fn malformed_workspace_config_degrades_gracefully(cx: &mut gpui::TestAppContext)
         let config = config.clone();
         move |window, cx| {
             let mut wb = Workbench::new(provider, root, window, cx);
-            wb.apply_reloaded_config(config, warnings, window, cx);
+            // Malformed layer skipped → Default keymap selector → no keymap TOML, no fs read.
+            wb.reconcile_config(config, None, warnings, cx);
             wb
         }
     });

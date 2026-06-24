@@ -22,12 +22,12 @@ Lini is a Cargo workspace whose layers are compiler-enforced (an upward import d
   via tree-sitter `tags.scm`) and the command palette ⌘K (when-filtered, registered commands), a
   data-driven keymap replacing every hardcoded binding (`default_keymap_with_user` applies bundled
   default + optional user layer), `ContextKeys` updated by views on focus/selection change, and live
-  theme + keymap reload via `apply_reloaded_config` driven by the `ConfigWatcher` pump.
+  theme + keymap reload via `reconcile_config` driven by the `ConfigWatcher` pump.
 - **lini** (L6) — the thin binary entry point (Phase 2; rewired in Phases 4–5). Boots the GPUI
   application, loads the layered config (`Config::load_from_dirs`), resolves the user keymap via
   `Config::user_keymap_toml()`, binds the composed keymap (`default_keymap_with_user`), mounts the
   `Workbench` over a `LocalFs`-backed workspace, applies the boot config immediately
-  (`apply_reloaded_config`), and starts both the filesystem-watcher and config-watcher pumps for
+  (`reconcile_config`), and starts both the filesystem-watcher and config-watcher pumps for
   live reload. Workspace root is resolved from a folder/file CLI arg (single-file fallback opens
   the file in a pane). Requires full Xcode (Metal shader compilers) or
   `--features lini-editor/runtime_shaders` for a non-Xcode build.

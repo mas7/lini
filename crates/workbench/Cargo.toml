@@ -25,11 +25,16 @@ thiserror     = { workspace = true }
 perf-probe = []
 
 [dev-dependencies]
-gpui      = { workspace = true, features = ["test-support"] }
-lini-text = { path = "../text" }
-proptest  = { workspace = true }
-tempfile  = "3"
+gpui          = { workspace = true, features = ["test-support"] }
+lini-text     = { path = "../text" }
+# Enable the editor's `perf-probe` feature for the TEST build only (mirrors gpui's
+# `test-support` dev-dep above): the in-crate Phase-5.1 DoD gate reads the editor work
+# probe `lini_editor::bytes_shaped` through the real `EditorView` draw path. Dev-deps
+# never enter a downstream release graph, so the probe stays compiled OUT in release.
+lini-editor   = { path = "../editor", features = ["perf-probe"] }
+proptest      = { workspace = true }
+tempfile      = "3"
 # Used ONLY by the Phase-5 DoD gate (`integration_phase5.rs`) as an INDEPENDENT
 # in-test oracle for find-in-files parity — a synchronous `std::fs` re-walk that
 # must reproduce the workbench's streamed `Match` set (D3/D9). Not a runtime dep.
-regex     = { workspace = true }
+regex         = { workspace = true }

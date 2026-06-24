@@ -1083,10 +1083,9 @@ mod tests {
 
         make_dirty(&entity, cx);
 
-        // Simulate an external edit: overwrite the file via the provider directly.
-        // This changes both len and mtime, which the conflict check must detect.
-        // We need to briefly sleep or use a significantly different content so the metadata changes.
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        // Simulate an external edit: overwrite via the provider directly. The new content
+        // differs in LENGTH from the buffer baseline, so the conflict check detects it
+        // deterministically — no sleep / mtime race required.
         fs.write(Path::new("/r/a.txt"), b"externally changed!\n")
             .unwrap();
 

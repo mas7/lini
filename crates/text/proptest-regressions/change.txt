@@ -5,3 +5,6 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 61707b5a4bf26a25da90334fd7bd4bf6501d1455113c9d2e791899089880373e # shrinks to doc = "aa", a = 1, b = 1, ins = ""
+cc f12abc6efde114b3590c2ec3f277d4c4e54c69e1d93d7d7e3c6c486e6e70a2a5 # shrinks to doc = "aaaaa", s1 = 0, l1 = 5, ins1 = "", s2 = 0, l2 = 0, ins2 = "a"
+cc fa79ccde06cb75bfb11702328b0ef3745eb3e98114fd4e0683d4fcaa1748a6eb # shrinks to doc = "aaaaaaa", s1 = 7, l1 = 0, ins1 = "aaaa", s2 = 3, l2 = 4, ins2 = ""
+cc 2561b355084ebc3e480eee7a17e310d326898e55665da4a0f4608a3498b921d3 # shrinks to doc = "a", s1 = 1, l1 = 0, ins1 = "aaa", s2 = 0, l2 = 1, ins2 = ""

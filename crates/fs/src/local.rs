@@ -421,8 +421,18 @@ impl FileSystemProvider for LocalFs {
 
 /// Resolve the [`FileKind`] for an arbitrary path, following symlinks.
 ///
-/// On symlink-resolution failure (broken symlink or permission error) the
-/// entry is treated as [`FileKind::File`] — the safe default.
+/// Policy (the disk seam's symlink contract — an intentional, documented
+/// invariant, not an implicit one): [`fs::metadata`] follows symlinks, so a
+/// symlink to a directory is reported as [`FileKind::Dir`] and a symlink to a
+/// file as [`FileKind::File`]. On any resolution failure (broken link,
+/// permission error) we fall back to [`FileKind::File`] — the safe default that
+/// never expands a non-directory.
+///
+/// Confining traversal across a symlink whose target points *outside* the
+/// workspace root is deliberately out of scope for v1: no out-of-tree expansion
+/// happens here (the explorer only expands nodes already inside the arena), so
+/// the follow-and-trust behavior is the intended seam contract and a sandbox is
+/// a tracked future concern rather than a silent assumption.
 fn resolve_kind(path: &Path) -> FileKind {
     // `fs::metadata` follows symlinks; `fs::symlink_metadata` does not.
     // We always want the resolved kind.
@@ -453,6 +463,12 @@ fn map_notify_event(event: notify::Event) -> Vec<WatchEvent> {
             })
             .collect(),
         EventKind::Modify(notify::event::ModifyKind::Name(notify::event::RenameMode::Both)) => {
+            // notify delivers `RenameMode::Both` as a single event with two paths:
+            // paths[0] = source (old name), paths[1] = destination (new name).
+            // We expose this as one WatchEvent::Renamed { from: paths[0], to: paths[1] }.
+            // The outer `.path` field of WatchEvent is also set to paths[0] (the source)
+            // for consistency with other event variants — callers that only read `.path`
+            // see the pre-rename location.
             if event.paths.len() >= 2 {
                 vec![WatchEvent {
                     path: event.paths[0].clone(),
@@ -1048,22 +1064,37 @@ mod watch_tests {
         // Should not panic — just verifying clean shutdown.
     }
 
+    /// A real write under a watched dir delivers at least one event within a generous,
+    /// CI-safe timeout. `notify` delivery is platform-dependent, so we assert "an event
+    /// affecting our file arrives", not an exact kind/count (mirrors config's gated test).
     #[test]
     fn watch_create_remove_sends_events() {
         let tmp = tempfile::tempdir().unwrap();
         let fs = LocalFs::new();
         let stream = fs.watch(tmp.path()).unwrap();
 
-        // Give the watcher a moment to initialize.
-        std::thread::sleep(Duration::from_millis(100));
+        // Let the watcher initialize before mutating (matches config's 150 ms warm-up).
+        std::thread::sleep(Duration::from_millis(150));
 
-        // Create a file.
         let file_path = tmp.path().join("test.txt");
         std::fs::write(&file_path, b"hello").unwrap();
 
-        // Wait for event with timeout — may or may not arrive depending on platform.
-        let event = stream.recv_timeout(Duration::from_secs(2));
-        // Just verify we don't hang; the event delivery is platform-dependent.
-        let _ = event;
+        // Drain up to a few events within the window; assert one names our file.
+        let mut saw_our_file = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match stream.recv_timeout(Duration::from_secs(1)) {
+                Some(ev) if ev.path.ends_with("test.txt") => {
+                    saw_our_file = true;
+                    break;
+                }
+                Some(_) => continue, // an unrelated event; keep draining
+                None => continue,    // this 1s slice was dry; retry until the 5s deadline
+            }
+        }
+        assert!(
+            saw_our_file,
+            "watcher must deliver an event for the created file within the timeout"
+        );
     }
 }

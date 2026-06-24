@@ -79,6 +79,40 @@ pub enum SearchEvent {
 
 impl gpui::EventEmitter<SearchEvent> for SearchPanel {}
 
+// ── perf-probe: group_materialized counter (R2) ───────────────────────────────────
+//
+// Incremented once per `FileGroup` cloned into the element-shared handle. With the shared `Rc`
+// model + incremental rebuild, each streamed batch materializes at most O(1) groups — independent
+// of the model size — guarding the prior O(N^2) per-batch full-clone (`rebuild_rows`). Compiled
+// out of release builds; zero runtime cost in production.
+
+#[cfg(any(test, feature = "perf-probe"))]
+thread_local! {
+    static GROUP_MATERIALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the group-materialization probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn group_materialized_reset() {
+    GROUP_MATERIALIZED.with(|c| c.set(0));
+}
+
+/// Read the group-materialization probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn group_materialized() -> usize {
+    GROUP_MATERIALIZED.with(std::cell::Cell::get)
+}
+
+/// Add `n` to the group-materialization probe. No-op when compiled out.
+#[cfg(any(test, feature = "perf-probe"))]
+#[inline]
+fn note_groups_materialized(n: usize) {
+    GROUP_MATERIALIZED.with(|c| c.set(c.get() + n));
+}
+#[cfg(not(any(test, feature = "perf-probe")))]
+#[inline]
+fn note_groups_materialized(_n: usize) {}
+
 // ── Chrome constants ─────────────────────────────────────────────────────────────
 
 /// Foreground color for the one-line invalid-pattern indicator (a muted red accent). Named const
@@ -116,13 +150,13 @@ pub struct SearchPanel {
     /// epoch are appended (D3 supersession).
     epoch: QueryEpoch,
     /// The streamed results model: groups in arrival order, each accumulating its file's matches.
-    groups: Vec<FileGroup>,
+    /// Shared with the element via a cheap `Rc` clone (an `Rc` bump in `render`, not a deep copy);
+    /// mutated through `Rc::make_mut`, which clones the inner `Vec` at most once per batch — only
+    /// while the element still holds a reader — so streaming is O(batch), never O(model) (C5/R2).
+    groups: Rc<Vec<FileGroup>>,
     /// Pre-flattened row list (header + match rows). Shared with the element via cheap `Rc` clone;
-    /// never rebuilt inside `render`.
+    /// extended INCREMENTALLY (flatten only the appended tail) on each batch, never inside `render`.
     rows_cache: Rc<Vec<ResultRow>>,
-    /// `Rc` snapshot of `groups` handed to the element so `paint` can read snippets/paths.
-    /// Rebuilt alongside `rows_cache`.
-    groups_rc: Rc<Vec<FileGroup>>,
     /// Vertical scroll offset in fractional rows.
     scroll_top_rows: f32,
     /// Rows currently visible in the viewport; written by `SearchResultsElement::prepaint`.
@@ -172,9 +206,8 @@ impl SearchPanel {
             },
             opts: SearchOpts::default(),
             epoch: QueryEpoch::new(),
-            groups: Vec::new(),
+            groups: Rc::new(Vec::new()),
             rows_cache: Rc::new(Vec::new()),
-            groups_rc: Rc::new(Vec::new()),
             scroll_top_rows: 0.0,
             viewport_rows: Rc::new(Cell::new(1.0)),
             content_top: Rc::new(Cell::new(0.0)),
@@ -286,10 +319,20 @@ impl SearchPanel {
     /// case; we still defensively split on a path change WITHIN a batch so a (hypothetical)
     /// multi-file batch groups correctly.
     fn merge_batch(&mut self, batch: Vec<Match>) {
+        // `Rc::make_mut` clones the inner `Vec` ONLY if the element still shares it (a reader
+        // outstanding) — at most one clone per batch, and never when the panel uniquely owns the
+        // handle. The probe counts the groups actually copied so the gate can assert O(1)/batch:
+        // a clone copies `before` groups, a unique-owner mutation copies none.
+        let before = self.groups.len();
+        let shared = Rc::strong_count(&self.groups) > 1 || Rc::weak_count(&self.groups) > 0;
+        let groups = Rc::make_mut(&mut self.groups);
+        if shared {
+            note_groups_materialized(before);
+        }
         for m in batch {
-            match self.groups.last_mut() {
+            match groups.last_mut() {
                 Some(group) if group.path == m.path => group.matches.push(m),
-                _ => self.groups.push(FileGroup {
+                _ => groups.push(FileGroup {
                     path: m.path.clone(),
                     matches: vec![m],
                 }),
@@ -297,18 +340,58 @@ impl SearchPanel {
         }
     }
 
-    /// Rebuild `rows_cache`/`groups_rc` from the current model. Called only on a model change.
+    /// Extend `rows_cache` with the rows for any groups appended/grown since the last call.
+    ///
+    /// Incremental, O(new rows): under the arrival-order model only the TRAILING group can grow
+    /// (a batch either continues the last file or starts a new one — see [`SearchPanel::merge_batch`]
+    /// and the module-level "grouping by arrival" note), so we drop the trailing group's possibly-
+    /// stale rows and re-flatten from that group forward. This refreshes a grown trailing group's
+    /// rows WITHOUT duplicating them and without re-flattening the whole model (the C5/R2 fix for
+    /// the prior per-batch full re-clone). [`projection::flatten`] remains the bulk path used by
+    /// [`SearchPanel::clear_results`] and the initial empty model.
     fn rebuild_rows(&mut self) {
-        self.rows_cache = Rc::new(projection::flatten(&self.groups));
-        self.groups_rc = Rc::new(self.groups.clone());
+        let rows = Rc::make_mut(&mut self.rows_cache);
+        // The last `group_index` whose rows are already in the cache, if any.
+        let last_cached_group = rows.last().map(|r| match r {
+            ResultRow::Header { group_index } | ResultRow::Match { group_index, .. } => {
+                *group_index
+            }
+        });
+        let start_group = match last_cached_group {
+            // Drop every row of the trailing (possibly-grown) group, then re-emit it fresh.
+            Some(gi) => {
+                while matches!(
+                    rows.last(),
+                    Some(ResultRow::Header { group_index } | ResultRow::Match { group_index, .. })
+                        if *group_index == gi
+                ) {
+                    rows.pop();
+                }
+                gi
+            }
+            None => 0,
+        };
+        for (gi, group) in self.groups.iter().enumerate().skip(start_group) {
+            rows.push(ResultRow::Header { group_index: gi });
+            for match_index in 0..group.matches.len() {
+                rows.push(ResultRow::Match {
+                    group_index: gi,
+                    match_index,
+                });
+            }
+        }
     }
 
     /// Clear the results model (new query begins). Advances no epoch on its own.
+    ///
+    /// Resets both shared handles to fresh empties (a new `Rc` each — the element keeps its old
+    /// snapshot until the next `render`), so the incremental `rebuild_rows` tail-recompute starts
+    /// from an empty cache rather than carrying a prior query's rows.
     fn clear_results(&mut self) {
-        self.groups.clear();
+        Rc::make_mut(&mut self.groups).clear();
+        self.rows_cache = Rc::new(Vec::new());
         self.scroll_top_rows = 0.0;
         self.selected = None;
-        self.rebuild_rows();
     }
 
     // ── Click / Enter activation (Task 14) ────────────────────────────────────
@@ -528,7 +611,7 @@ impl Render for SearchPanel {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .children(error_row)
             .child(SearchResultsElement::new(
-                self.groups_rc.clone(),
+                self.groups.clone(),
                 self.rows_cache.clone(),
                 self.scroll_top_rows,
                 self.viewport_rows.clone(),
@@ -839,6 +922,100 @@ mod tests {
         assert!(
             first_token.is_cancelled(),
             "set_query must cancel the prior scan's token (F1 prompt cancel)"
+        );
+    }
+
+    /// C5: each streamed batch must NOT deep-clone the entire groups model (the O(N^2) defect at
+    /// `rebuild_rows`). The group-materialization probe must grow at most O(1) per batch —
+    /// independent of how many groups already accumulated (R2; the search MEDIUM fix).
+    #[gpui::test]
+    fn batches_do_not_reclone_the_whole_model(cx: &mut gpui::TestAppContext) {
+        let panel = cx.new(|cx| SearchPanel::new(PathBuf::from("/root"), provider(), cx));
+        let epoch = panel.update(cx, |p, cx| {
+            p.set_query(
+                Query {
+                    pattern: "x".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+            p.current_epoch()
+        });
+
+        group_materialized_reset();
+        // 100 batches, each a distinct file (a new group every batch).
+        for i in 0..100 {
+            let path = format!("/root/f{i}.rs");
+            panel.update(cx, |p, cx| {
+                p.append_batch(epoch, vec![mk_match(&path, 1, 1, 0..1, "x")], cx);
+            });
+        }
+        // O(1)/batch: at most one new group materialized per batch → ~100 total, NOT ~5050
+        // (Σ 1..100) which is what a per-batch full-model clone would cost.
+        assert!(
+            group_materialized() <= 100,
+            "group materializations {} indicate a per-batch full-model clone (O(N^2))",
+            group_materialized()
+        );
+    }
+
+    /// C5 correctness: when a streamed batch GROWS the already-seen trailing file's group (more
+    /// matches for the same path, not a new file), the incremental row cache must re-flatten that
+    /// group's rows — never leave them stale and never duplicate them. The flattened rows must equal
+    /// a from-scratch `flatten` of the model.
+    #[gpui::test]
+    fn growing_trailing_group_refreshes_its_rows_without_dup(cx: &mut gpui::TestAppContext) {
+        let panel = cx.new(|cx| SearchPanel::new(PathBuf::from("/root"), provider(), cx));
+        let epoch = panel.update(cx, |p, cx| {
+            p.set_query(
+                Query {
+                    pattern: "x".into(),
+                    kind: QueryKind::Literal,
+                },
+                cx,
+            );
+            p.current_epoch()
+        });
+
+        // file A (1 match), file B (1 match), then ANOTHER batch for file B (the trailing group
+        // grows from 1 → 2 matches), then a third B match.
+        panel.update(cx, |p, cx| {
+            p.append_batch(epoch, vec![mk_match("/root/a.rs", 1, 1, 0..1, "x")], cx);
+            p.append_batch(epoch, vec![mk_match("/root/b.rs", 1, 1, 0..1, "x")], cx);
+            p.append_batch(epoch, vec![mk_match("/root/b.rs", 2, 1, 0..1, "x")], cx);
+            p.append_batch(epoch, vec![mk_match("/root/b.rs", 3, 1, 0..1, "x")], cx);
+        });
+
+        let (rows, groups) = panel.read_with(cx, |p, _| (p.rows().to_vec(), p.groups().to_vec()));
+        // The incremental cache must match a fresh flatten of the model exactly (no stale/dup rows).
+        assert_eq!(
+            rows,
+            crate::search::projection::flatten(&groups),
+            "incremental rows must equal a from-scratch flatten of the grown model"
+        );
+        // Concretely: header(a) match(a) header(b) match(b,0) match(b,1) match(b,2).
+        assert_eq!(
+            rows,
+            vec![
+                ResultRow::Header { group_index: 0 },
+                ResultRow::Match {
+                    group_index: 0,
+                    match_index: 0
+                },
+                ResultRow::Header { group_index: 1 },
+                ResultRow::Match {
+                    group_index: 1,
+                    match_index: 0
+                },
+                ResultRow::Match {
+                    group_index: 1,
+                    match_index: 1
+                },
+                ResultRow::Match {
+                    group_index: 1,
+                    match_index: 2
+                },
+            ]
         );
     }
 

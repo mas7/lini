@@ -3,14 +3,20 @@
 Lini is a native, GPU-rendered, open-source IDE written in Rust — built as a reference masterpiece
 for performance, structure, and extensibility.
 
-> **Status:** Phases 0–5 shipped — governance scaffold → `core`/`text` editor core → hardening →
-> GPU shell → syntax highlighting → workspace/explorer/files → **search, commands, and
-> customization** (`search` L2: ripgrep content engine + `nucleo` fuzzy matcher, gitignore-aware,
-> epoch-superseded; `commands` L2: command registry + data-driven layered keymap + when-clauses,
-> retiring every hardcoded binding; `config` L1: full layered loader + `ConfigWatcher` hot-reload +
-> bundled light/dark themes; `workbench` surfaces: project-wide content-search panel, Quick-Open ⌘P
-> over files + tree-sitter symbols, command palette ⌘K, user-overridable keymap, live theme/keymap
-> reload). Run it: `cargo run -p lini [folder|file]` (requires full Xcode, or build with
+> **Status:** Phases 0–5 shipped + Phase 5.1 review remediation landed — governance scaffold →
+> `core`/`text` editor core → hardening → GPU shell → syntax highlighting → workspace/explorer/files
+> → **search, commands, and customization** (`search` L2: ripgrep content engine + `nucleo` fuzzy
+> matcher, gitignore-aware, epoch-superseded; `commands` L2: command registry + data-driven layered
+> keymap + when-clauses, retiring every hardcoded binding; `config` L1: full layered loader +
+> `ConfigWatcher` hot-reload + bundled light/dark themes; `workbench` surfaces: project-wide
+> content-search panel, Quick-Open ⌘P over files + tree-sitter symbols, command palette ⌘K,
+> user-overridable keymap, live theme/keymap reload). **Phase 5.1** (A− → fixes applied): both HIGH
+> defects closed (`MAX_WHEN_DEPTH` recursion bound + `Arc`/borrow materialization probes eliminating
+> UI-thread allocation breaches); `bytes_shaped` work probe + degraded long-line shaping; cold-start
+> instrumentation; `editor::diag` logging facade; fs disk-seam name validation + keymap-path
+> confinement; `compose`/`map_pos` + quick_open-epoch correctness fixes; reload collapsed to one
+> `reconcile_config` path; in-crate DoD gate (7 tests, runs in `cargo xtask check`). Run it:
+> `cargo run -p lini [folder|file]` (requires full Xcode, or build with
 > `--features lini-editor/runtime_shaders` for a non-Xcode environment). v1 builds a fast editor,
 > file explorer, and project-wide search with Tree-sitter highlighting, a command palette, a
 > user-customizable data-driven keymap, live theme/keymap reload, tabs/splits, and a Quick-Open for

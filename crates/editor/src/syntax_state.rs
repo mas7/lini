@@ -104,6 +104,21 @@ impl EditorSyntax {
         self.invalidate(); // clears the tree + bumps the generation
     }
 
+    /// Apply [`degrade`] only if `started` equals the current generation — i.e. no newer edit
+    /// has superseded the background decision that triggered this degrade.
+    ///
+    /// Returns `true` when the degrade was applied; `false` when discarded as stale.
+    /// The caller should `cx.notify()` only on `true`.
+    ///
+    /// [`degrade`]: Self::degrade
+    pub fn degrade_if_current(&mut self, started: usize) -> bool {
+        if self.generation.load(Ordering::SeqCst) != started {
+            return false;
+        }
+        self.degrade();
+        true
+    }
+
     /// Invalidate the current tree (the next reparse becomes a full parse) and bump the generation
     /// so any in-flight background parse is superseded. Used on undo/redo, which produce no
     /// `ChangeSet` to interpolate the tree with.
@@ -208,6 +223,38 @@ mod tests {
             es.cache().is_some(),
             "cache must be populated after a current install"
         );
+    }
+
+    /// `degrade_if_current` with a stale generation must return `false` and leave the state unchanged.
+    #[test]
+    fn degrade_if_current_rejects_stale_generation() {
+        let mut es = make_syntax();
+        es.on_edit(&[]); // generation → 1
+        let started = es.current_generation(); // 1
+        es.on_edit(&[]); // generation → 2 (newer edit)
+
+        // started=1 is stale vs live generation=2 → must return false, leave cache unchanged.
+        let applied = es.degrade_if_current(started);
+        assert!(!applied, "stale generation must be rejected");
+    }
+
+    /// `degrade_if_current` with the current generation must return `true` and clear the cache.
+    #[test]
+    fn degrade_if_current_accepts_current_generation() {
+        let mut es = make_syntax();
+        // Install a tree so degrade has something to clear.
+        es.on_edit(&[]);
+        let started = es.current_generation(); // 1
+        let src = "fn main() {}";
+        let tree = parse_snippet(src);
+        let snap = Buffer::new(src).snapshot();
+        let _ = es.install_if_current(tree, started, &snap, 0..snap.len_bytes());
+        assert!(es.cache().is_some(), "precondition: cache populated");
+
+        // Degrade at the current generation — must succeed and clear the cache.
+        let applied = es.degrade_if_current(started);
+        assert!(applied, "current generation must be accepted");
+        assert!(es.cache().is_none(), "degrade must clear the cache");
     }
 
     /// A second (newer) edit supersedes a pending install: generation N+1 vs started=N → rejected.

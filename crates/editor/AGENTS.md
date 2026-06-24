@@ -43,6 +43,13 @@ IME (Phase 2.5).
   state in the entity).
 - `lines_shaped()` / `lines_shaped_reset()` are exposed ONLY under `#[cfg(any(test, feature =
   "perf-probe"))]` — the deterministic virtualization gate's read/reset hooks; not a release surface.
+  and `bytes_shaped()` / `bytes_shaped_reset()` — the per-frame shaped-byte work probe (R2); same
+  `cfg`-gating.
+- `editor::diag::error(context: &str, err: &dyn std::fmt::Display)` — non-fatal diagnostic sink
+  (E1, Phase 5.1). In production: `eprintln!("[lini] {context}: {err}")`. In tests: pushes to a
+  thread-local buffer drained by `editor::diag::taken_logs()`. Library crates (`config`, `fs`, …)
+  do NOT call this — they return typed warnings/errors to their callers; only `workbench` (and the
+  thin binary for binary-edge observations) call through this facade.
 
 ## Allowed dependencies
 
@@ -71,6 +78,9 @@ Permitted but not yet added:
 
 - Virtualization: `prepaint` shapes ONLY the visible rows; work per frame is O(visible rows +
   selection ranges), independent of file size (the 120 Hz gate's algorithmic guarantee).
+- Degraded shaping (R1, master spec §5.4): a visible line longer than `MAX_SHAPED_BYTES`
+  (= `syntax::MAX_LINE_BYTES`, 32 KiB) is shaped only to a char-boundary-snapped prefix;
+  caret/selection columns clamp to that prefix via `x_for_index` (no panic).
 - The State/View seam: ALL layout math lives in the pure `projection` module (plain `f32` logical
   pixels, no gpui import); the element converts `f32` ↔ `gpui::Pixels` at the boundary.
 - All edits flow through `Document::apply` → `Buffer::apply`; the view never mutates the rope.
@@ -253,7 +263,7 @@ with a proptest first. Syntax runs/colors arrive with `syntax` (Phase 3).
 
 | Feature | Purpose |
 |---|---|
-| `perf-probe` | Exposes `lines_shaped()` / `lines_shaped_reset()` for the O(visible) virtualization gate (task 5). Off in release; on in tests automatically. |
+| `perf-probe` | Exposes `lines_shaped()` / `lines_shaped_reset()` for the O(visible) virtualization gate (task 5), and `bytes_shaped()` / `bytes_shaped_reset()` (work-counting gate, R2). Off in release; on in tests automatically. |
 | `dev-hud` | Activates the frame-time HUD overlay (`hud::hud`), the `hud_label` formatter, and the `frame_hist: LatencyHistogram` field in `EditorView`. Never compiled in normal builds. The clock read (`std::time::Instant`) lives in the view (`render`), keeping `core::latency` pure (spec D5). |
 
 ## Tests

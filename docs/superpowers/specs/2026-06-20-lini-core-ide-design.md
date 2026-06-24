@@ -488,6 +488,35 @@ spec→plan→implement cycle, with this spec as the umbrella.
   grammar crates ship no `tags.scm`); progressive search-result streaming (today: await-then-drain
   via `results_realized` gate — results-as-found is a tracked follow-up); Quick-Open enumerates the
   currently-loaded (expanded) tree only — unloaded directories contribute no candidates.
+- **Phase 5.1 — Review remediation.** ✓ **LANDED.** Closed the 90 findings from the Phases 1–5
+  post-review (grade A−). Both HIGH defects resolved: the `when`-clause recursive-descent parser's
+  unbounded stack growth on adversarial input is bounded by `MAX_WHEN_DEPTH = 64` (returning the
+  typed `WhenParseError::TooDeep` rather than aborting); the two UI-thread allocation breaches in
+  the picker (per-frame label clones) and the corpus (per-keystroke deep-clone) are eliminated via
+  `Arc<[Candidate]>` refcount bumps and a view-owned `Rc<[PickerRow]>` borrowed by the element for
+  the visible window only. WS-C adds the `bytes_shaped` work probe (editor `prepaint` ≤
+  `visible_rows × MAX_LINE_BYTES`) and the three O(visible)-independence materialization probes
+  (`picker_materialized`/`corpus_materialized`/`group_materialized`), plus degraded long-line
+  shaping (a line past `MAX_LINE_BYTES` shapes a bounded prefix without panicking — caret/selection
+  clamped to that prefix). WS-C also instruments cold-start (the `lini_core::coldstart` module with
+  `ColdStartTimer`/`Milestone` records milestones up to first-paint). WS-D fixes the
+  `compose`/`map_pos` cursor-projection correctness bug (an off-by-one in multi-edit anchor remapping
+  exposed by proptest) and the quick_open epoch guard (the old `_epoch` field was inert; replaced
+  with a live `EpochCell::install_if_current` gate matching the search panel). WS-E adds the
+  `editor::diag` logging facade (`diag::info!/warn!/error!` macros, `diag::taken_logs()` drain) so
+  all diagnostic output routes through one testable channel rather than bare `eprintln!` calls in
+  view code. WS-F extracts the `workbench::virtualization` basis (shared `VirtualList` logic for
+  explorer and overlay), collapses the two reload twins into a single `reconcile_config` path (the
+  binary's config-watcher pump and tests drive the same method — no Window required), and removes the
+  dead epoch scaffolding. WS-A additionally hardens the fs disk seam (`validate_child_name` rejects
+  separator/`..`/NUL/absolute/multi-component names with `FsError::InvalidPath`), bounds the content-
+  search compiled-regex size (named `MAX_REGEX_SIZE`/`MAX_DFA_SIZE` consts), bounds the undo history
+  (`MAX_UNDO_ENTRIES`), the arena (`MAX_ARENA_NODES`), and the `flatten` recursion (iterative
+  worklist), adds `Selection::new` validation, and confines keymap `Path` to the config dir. The
+  in-crate Phase-5.1 DoD gate (`crates/workbench/src/integration_phase5_1.rs`, 7 tests) asserts the
+  headline remediations end-to-end and runs in the normal `cargo xtask check`. **Gate held:**
+  `cargo xtask check` green; pure-crate coverage ≥ 90% (core 97.42 %, text 97.22 %, fs 91.09 %,
+  config 97.19 %, syntax 97.23 %, search 96.91 %, commands 99.49 %).
 - **Phase 6 — Extension scaffolding + polish.** `extension` (contribution registry; built-ins loaded
   *as* contributions; `lini.wit` v0 frozen; wasmtime host + one example extension end-to-end;
   capabilities + limits); status bar; AccessKit a11y; perf/fidelity polish vs `design-reference/`.

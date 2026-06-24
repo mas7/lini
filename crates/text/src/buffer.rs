@@ -86,6 +86,18 @@ impl Snapshot {
         crate::rope_ops::point_to_byte(&self.rope, p)
     }
 
+    /// Byte offset of the first byte on `row` (0-based line index).
+    ///
+    /// Equivalent to `point_to_byte(Point { row, col: 0 })` with an explicit clamp:
+    /// if `row >= len_lines()`, returns `len_bytes()` (past-end — safe for range-clamping
+    /// at call sites). O(log n) via the rope B-tree index.
+    pub fn byte_offset_for_line(&self, row: usize) -> usize {
+        if row >= self.len_lines() {
+            return self.len_bytes();
+        }
+        self.point_to_byte(lini_core::Point { row, col: 0 })
+    }
+
     /// Number of Unicode-scalar (char) indices.
     pub fn len_chars(&self) -> usize {
         self.rope.len_chars()
@@ -655,5 +667,38 @@ mod tests {
         let s = b.snapshot();
         assert_eq!(s.line(2).to_string(), "ef");
         assert_eq!(s.byte_slice(0..2).to_string(), "ab");
+    }
+
+    #[test]
+    fn byte_offset_for_line_zero_is_zero() {
+        let s = Buffer::new("hello\nworld\n").snapshot();
+        assert_eq!(s.byte_offset_for_line(0), 0);
+    }
+
+    #[test]
+    fn byte_offset_for_line_second_line() {
+        // "hello\n" is 6 bytes; line 1 starts at byte 6.
+        let s = Buffer::new("hello\nworld\n").snapshot();
+        assert_eq!(s.byte_offset_for_line(1), 6);
+    }
+
+    #[test]
+    fn byte_offset_for_line_clamps_past_end() {
+        let s = Buffer::new("hello\nworld\n").snapshot();
+        // row 99 is past all lines → clamps to len_bytes().
+        assert_eq!(s.byte_offset_for_line(99), s.len_bytes());
+    }
+
+    #[test]
+    fn byte_offset_for_line_empty_doc() {
+        let s = Buffer::new("").snapshot();
+        assert_eq!(s.byte_offset_for_line(0), 0);
+    }
+
+    #[test]
+    fn byte_offset_for_line_multibyte_lines() {
+        // "café\n" = 6 bytes (c a f é[2 bytes] \n). Line 1 starts at byte 6.
+        let s = Buffer::new("café\nworld\n").snapshot();
+        assert_eq!(s.byte_offset_for_line(1), 6);
     }
 }

@@ -544,4 +544,33 @@ mod tests {
             let _ = Keystroke::parse(&s);
         }
     }
+
+    #[test]
+    fn keystroke_parse_lenient_and_strict_cases() {
+        // Documented leniency: bare dash is the dash key with no modifiers.
+        assert_eq!(
+            Keystroke::parse("-").unwrap().key(),
+            "-",
+            "bare dash is the dash key"
+        );
+        // "cmd--" → cmd + the literal '-' key (trailing-dash rule; empty interior token is skipped).
+        let cmd_dash = Keystroke::parse("cmd--").unwrap();
+        assert_eq!(cmd_dash.key(), "-");
+        assert!(cmd_dash.has_command());
+        // Stacked known modifiers parse fine.
+        assert!(
+            Keystroke::parse("cmd-shift-p").is_ok(),
+            "stacked known modifiers parse"
+        );
+        // An unknown modifier token always returns InvalidKeystroke.
+        assert!(matches!(
+            Keystroke::parse("hyper-q"),
+            Err(KeymapError::InvalidKeystroke { .. })
+        ));
+        // Empty string returns EmptyKeystroke.
+        assert!(matches!(
+            Keystroke::parse(""),
+            Err(KeymapError::EmptyKeystroke)
+        ));
+    }
 }

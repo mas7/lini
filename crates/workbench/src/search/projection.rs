@@ -13,14 +13,9 @@
 use lini_search::Match;
 use std::path::PathBuf;
 
-/// Row height in logical pixels — the uniform height used for every results row (header or match).
-/// Kept as a named const per AGENTS.md "No magic values". Matches the explorer's row height so the
-/// two virtualizing lists share a visual rhythm.
-pub const ROW_HEIGHT_PX: f32 = 22.0;
-
-/// Font size used for results-row labels in logical pixels.
-/// Named const per AGENTS.md "No magic values".
-pub const FONT_SIZE_PX: f32 = 13.0;
+pub use crate::virtualization::{
+    floor_char_boundary, row_top, visible_rows, Viewport, VisibleRows, FONT_SIZE_PX, ROW_HEIGHT_PX,
+};
 
 // ── Results model ──────────────────────────────────────────────────────────────
 
@@ -77,69 +72,7 @@ pub fn flatten(groups: &[FileGroup]) -> Vec<ResultRow> {
     rows
 }
 
-// ── Viewport geometry (mirrors explorer::projection) ────────────────────────────
-
-/// The visible viewport in logical pixels + fractional rows.
-///
-/// Scroll offset uses fractional rows (not pixels) so viewport math is symmetric with the
-/// explorer's fractional-rows scroll and keeps clamping arithmetic simple in the view.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Viewport {
-    /// Scroll offset from the top, in fractional rows (whole = top row, fraction = sub-row scroll).
-    pub scroll_top_rows: f32,
-    /// Viewport height in logical pixels.
-    pub height: f32,
-    /// Row height in logical pixels (always [`ROW_HEIGHT_PX`] for uniform results rows).
-    pub row_height: f32,
-    /// Viewport width in logical pixels.
-    pub width: f32,
-}
-
-/// A half-open row window `[start, end)` — the only rows ever realized (the virtualization basis).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VisibleRows {
-    /// First visible row (inclusive).
-    pub start: usize,
-    /// One past the last visible row (exclusive).
-    pub end: usize,
-}
-
-/// The visible row window, clamped to the row list. `start = floor(scroll_top_rows)`;
-/// `end = ceil(scroll_top_rows + height/row_height)`. `floor`/`ceil` keep partially-visible edge
-/// rows. Both ends clamp to `[0, row_count]`. O(1) — the basis of virtualization: only these rows
-/// are realized in `SearchResultsElement::prepaint`.
-pub fn visible_rows(vp: &Viewport, row_count: usize) -> VisibleRows {
-    if row_count == 0 || vp.row_height <= 0.0 {
-        return VisibleRows { start: 0, end: 0 };
-    }
-    let rows_in_view = vp.height / vp.row_height;
-    let start = vp.scroll_top_rows.floor().max(0.0) as usize;
-    let end_f = (vp.scroll_top_rows + rows_in_view).ceil().max(0.0);
-    let start = start.min(row_count);
-    let end = (end_f as usize).min(row_count).max(start);
-    VisibleRows { start, end }
-}
-
-/// Top-left y of a row in element space (logical px): `row_height * (row - scroll_top_rows)`.
-/// May be negative for a partially-scrolled-off top row (intentional — the element clips).
-pub fn row_top(vp: &Viewport, row: usize) -> f32 {
-    vp.row_height * (row as f32 - vp.scroll_top_rows)
-}
-
 // ── Inline highlight span ───────────────────────────────────────────────────────
-
-/// Round `i` DOWN to the nearest UTF-8 char boundary of `s` (the stable equivalent of the unstable
-/// `str::floor_char_boundary`). Mirrors `editor::element::floor_char_boundary` — used so a highlight
-/// span can never land mid-codepoint and split a `TextRun` (which panics the shaper, B1/F3).
-fn floor_char_boundary(s: &str, mut i: usize) -> usize {
-    if i >= s.len() {
-        return s.len();
-    }
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
 
 /// The in-line byte span of a match within its `line_text` snippet, clamped to the snippet AND
 /// snapped to UTF-8 char boundaries.
@@ -156,10 +89,13 @@ fn floor_char_boundary(s: &str, mut i: usize) -> usize {
 /// clamping and snapping (nothing to highlight).
 pub fn highlight_span(m: &Match, snippet: &str) -> Option<std::ops::Range<usize>> {
     let snippet_len = snippet.len();
-    let start = (m.col.saturating_sub(1)) as usize;
+    let raw_start = (m.col.saturating_sub(1)) as usize;
     let len = m.byte_range.end.saturating_sub(m.byte_range.start);
-    let start = floor_char_boundary(snippet, start.min(snippet_len));
-    let end = floor_char_boundary(snippet, start.saturating_add(len).min(snippet_len));
+    // Floor start and end INDEPENDENTLY from the raw (pre-floor) start so that flooring
+    // start never silently shortens the highlight: end is derived from raw_start + len,
+    // not from the already-floored start. Both are then boundary-safe and snippet-clamped.
+    let start = floor_char_boundary(snippet, raw_start.min(snippet_len));
+    let end = floor_char_boundary(snippet, raw_start.saturating_add(len).min(snippet_len));
     if start >= end {
         None
     } else {
@@ -306,6 +242,46 @@ mod tests {
         // The raw end (4) floors to 3 (é starts at 3), so the highlight is "caf".
         assert_eq!(span, 0..3);
         assert_eq!(&snippet[span], "caf");
+    }
+
+    #[test]
+    fn highlight_span_preserves_match_width_on_multibyte_snippet() {
+        // "café x": 'é' is 2 bytes (bytes 3..5). A match on " x" starts at col 6 (byte 5),
+        // width 2 → must yield bytes 5..7 unchanged (start is already a char boundary).
+        // Under the old code: start was floored from byte 5 (already boundary → 5),
+        // then end = start(5) + len(2) = 7. In this case both give the same result.
+        // The REAL regression is when start floors DOWN: a col landing at byte 4 (mid-é)
+        // floors start to 3 but raw_start+len = 4+2 = 6 ≠ 3+2 = 5, so the old end (5)
+        // was shorter by 1 byte than the faithful end (6).
+        let snippet = "café x";
+        // Match " x" at col 6 (byte 5), absolute width 2.
+        let m = mk_match("/x", 1, 6, 100..102, snippet);
+        let span = highlight_span(&m, snippet).expect("non-empty span");
+        assert_eq!(
+            span,
+            5..7,
+            "two-byte match width preserved on a char boundary"
+        );
+        assert_eq!(&snippet[span], " x");
+
+        // A col landing MID-codepoint (byte 4 = inside é): old code would compute
+        // end = floor(4) + 2 = 3 + 2 = 5; new code computes end = floor(4 + 2) = floor(6) = 6.
+        let m2 = mk_match("/x", 1, 5, 100..102, snippet); // col 5 → raw_start 4 (mid-é)
+        let span2 = highlight_span(&m2, snippet).expect("non-empty");
+        // end must be floor(raw_start(4) + len(2)) = floor(6) = 6 (char boundary).
+        assert_eq!(
+            span2.end, 6,
+            "end computed from raw_start, not floored start"
+        );
+        assert!(
+            snippet.is_char_boundary(span2.start),
+            "start is a char boundary"
+        );
+        assert!(
+            snippet.is_char_boundary(span2.end),
+            "end is a char boundary"
+        );
+        assert!(span2.end <= snippet.len());
     }
 
     // ── viewport geometry (mirrors explorer::projection unit tests) ─────────────

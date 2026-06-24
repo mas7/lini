@@ -10,6 +10,7 @@ pub mod pane;
 pub mod panel;
 pub mod search;
 pub mod split;
+pub(crate) mod virtualization;
 pub mod workbench;
 
 /// Phase-4 definition-of-done gate: the full open→split→edit→save flow through the
@@ -24,6 +25,14 @@ mod integration;
 /// internal state. In-crate (not `tests/`) for the same reason as [`integration`].
 #[cfg(test)]
 mod integration_phase5;
+
+/// Phase-5.1 review-remediation definition-of-done gate (design §4 items 3,4,8; §6): the six
+/// *headline* security/perf/correctness remediations exercised end-to-end through the assembled
+/// [`Workbench`] (or the real cross-crate seam), asserting internal state via the crate's
+/// `#[cfg(test)]` accessors. In-crate (not `tests/`) for the same reason as [`integration`] — and
+/// so it runs in the NORMAL `cargo xtask check` (the perf probes are `cfg(any(test, perf-probe))`).
+#[cfg(test)]
+mod integration_phase5_1;
 
 pub use async_query::{DebounceToken, QueryEpoch};
 pub use buffer_store::{BufferStore, WorkbenchError};
@@ -51,6 +60,11 @@ pub use workbench::Workbench;
 #[cfg(any(test, feature = "perf-probe"))]
 pub use explorer::{rows_realized, rows_realized_reset};
 #[cfg(any(test, feature = "perf-probe"))]
-pub use overlay::{overlay_realized, overlay_realized_reset};
+pub use overlay::{
+    corpus_materialized, corpus_materialized_reset, overlay_realized, overlay_realized_reset,
+    picker_materialized, picker_materialized_reset,
+};
 #[cfg(any(test, feature = "perf-probe"))]
-pub use search::{results_realized, results_realized_reset};
+pub use search::{
+    group_materialized, group_materialized_reset, results_realized, results_realized_reset,
+};

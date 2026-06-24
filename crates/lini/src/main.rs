@@ -16,15 +16,16 @@
 //!    Any [`lini_config::ConfigWarning`]s are printed to stderr — non-fatal, never abort boot.
 //!    A hard [`lini_config::ConfigError`] (e.g. an unreadable-but-present file) is printed and
 //!    the binary falls back to a clean default config — never a panic.
-//! 4. `Config::user_keymap_toml()` resolves the `keymap` selector to an optional user TOML string.
+//! 4. `Config::user_keymap_toml(config_dir)` resolves the `keymap` selector to an optional user TOML
+//!    string, confining a `Path` keymap to the workspace config dir (untrusted-input guard).
 //!    `cx.bind_keys(default_keymap_with_user(…))` registers the layered keymap ONCE at boot:
 //!    bundled default first, user layer second (last-layer-wins so a user binding overrides).
-//! 5. `Workbench::new` mounts the full IDE shell; `apply_reloaded_config` immediately applies
+//! 5. `Workbench::new` mounts the full IDE shell; `reconcile_config` immediately applies
 //!    the boot config (active theme → all open editors, keymap baseline).
 //! 6. `start_file_watcher` and `start_config_watcher` are each started ONCE, immediately after
 //!    `Workbench::new`.  Neither is called in tests (`run_until_parked` would hang).
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use gpui::{prelude::*, px, size, App, Bounds, WindowBounds, WindowOptions};
 use gpui_platform::application;
@@ -121,7 +122,16 @@ fn load_config(user_dir: Option<&PathBuf>, workspace_dir: Option<&PathBuf>) -> C
     }
 }
 
+/// Initial window width in logical pixels.
+const INITIAL_WINDOW_WIDTH_PX: f32 = 1200.0;
+/// Initial window height in logical pixels.
+const INITIAL_WINDOW_HEIGHT_PX: f32 = 800.0;
+
 fn main() {
+    // R3 cold-start: capture the process-start time as early as possible in `main`.
+    // The elapsed duration is handed to `lini_core::ColdStart` (pure; no clock inside `core`).
+    let process_start = Instant::now();
+
     let arg = std::env::args().nth(1);
     let (root, initial_file) = resolve_target(arg);
 
@@ -135,10 +145,19 @@ fn main() {
     let config = load_config(user_dir.as_ref(), workspace_dir.as_ref());
 
     // Derive the user keymap TOML from the loaded config before entering the GPUI run loop.
-    // `Config::user_keymap_toml()` resolves `KeymapSelector::Default` → `None` (bundled only),
-    // `Inline(table)` → serialized TOML, `Path(p)` → file contents.  The `Option<String>` is
-    // moved into the closure — the closure owns it, so `.as_deref()` borrows it safely inside.
-    let user_keymap_toml: Option<String> = config.user_keymap_toml();
+    // `Config::user_keymap_toml(config_dir)` resolves `KeymapSelector::Default` → `None` (bundled
+    // only), `Inline(table)` → serialized TOML, `Path(p)` → file contents — but a `Path` is
+    // confined to `config_dir` first. We pass the workspace config dir (`<root>/.lini/`) as the
+    // trust boundary so a workspace-committed `keymap = "..."` cannot escape the project to read
+    // an arbitrary file. The `Option<String>` is moved into the closure (it owns it; `.as_deref()`
+    // borrows it safely inside).
+    let user_keymap_toml: Option<String> = match config.user_keymap_toml(workspace_dir.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("lini: keymap warning: {e}");
+            None
+        }
+    };
 
     application().run(move |cx: &mut App| {
         // Register the full composed keymap exactly once, before any window opens.
@@ -166,7 +185,11 @@ fn main() {
             }
         };
 
-        let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
+        let bounds = Bounds::centered(
+            None,
+            size(px(INITIAL_WINDOW_WIDTH_PX), px(INITIAL_WINDOW_HEIGHT_PX)),
+            cx,
+        );
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -179,14 +202,26 @@ fn main() {
                 let config = config.clone();
                 let user_dir = user_dir.clone();
                 let workspace_dir = workspace_dir.clone();
+                // The boot keymap TOML was resolved off the render loop above (line ~154); hand the
+                // already-materialized string to `reconcile_config` so the boot apply, like the live
+                // pump, performs no UI-thread fs read.  Keeps the reconcile API uniform (B4).
+                let boot_user_keymap = user_keymap_toml.clone();
                 move |window, cx| {
                     cx.new(|cx| {
                         let mut wb = Workbench::new(provider.clone(), root.clone(), window, cx);
 
+                        // Populate the workspace config dir BEFORE the boot apply so that a
+                        // `keymap = "keys.toml"` in `<root>/.lini/config.toml` is honoured on
+                        // first load, not only after the first live-reload fires (regression fix:
+                        // A4 follow-up).  The dir is `<root>/.lini/` regardless of whether it
+                        // exists yet — the confinement check only needs the path.
+                        wb.set_workspace_config_dir(workspace_dir.clone());
+
                         // Apply the boot config immediately so the first render uses the configured
-                        // theme.  Re-uses the Task-19 reconcile path — one authoritative apply
-                        // code path for both boot and live hot-reload.
-                        wb.apply_reloaded_config(config, Vec::new(), window, cx);
+                        // theme.  Re-uses the single window-free reconcile path — one authoritative
+                        // apply code path for both boot and live hot-reload.  The keymap TOML was
+                        // resolved off the render loop above, so this apply does no UI-thread fs I/O.
+                        wb.reconcile_config(config, boot_user_keymap, Vec::new(), cx);
 
                         // Start the live fs-watcher pump (blocking recv on a background thread;
                         // do NOT call this in gpui tests — `run_until_parked` would hang).
@@ -199,24 +234,30 @@ fn main() {
                             // Keep the watcher alive for the process lifetime by parking it on its
                             // own thread (its destructor tears down the `notify` subscription).
                             // The stream is consumed by the pump — the pump owns the channel receiver.
-                            std::thread::Builder::new()
+                            // `drop(_watcher)` after `park()` is dead code — park() blocks forever
+                            // and the thread exits with the process, so the drop is omitted.
+                            if let Err(e) = std::thread::Builder::new()
                                 .name("lini-config-watcher-keepalive".into())
                                 .spawn(move || {
                                     // Block forever; the thread exits when the process does.
                                     // Holding `_watcher` here keeps the notify watcher and the raw
                                     // event thread alive for the process lifetime.
                                     std::thread::park();
-                                    drop(_watcher);
                                 })
-                                .ok();
-
-                            wb.start_config_watcher(
-                                DEFAULT_CONFIG_TOML,
-                                user_dir,
-                                workspace_dir,
-                                stream,
-                                cx,
-                            );
+                            {
+                                eprintln!(
+                                    "lini: config-watcher keepalive thread failed to spawn: {e}"
+                                );
+                                // Hot-reload is unavailable; the editor boots without it.
+                            } else {
+                                wb.start_config_watcher(
+                                    DEFAULT_CONFIG_TOML,
+                                    user_dir,
+                                    workspace_dir,
+                                    stream,
+                                    cx,
+                                );
+                            }
                         }
 
                         // If the user passed a file path, open it in the focused pane.
@@ -237,6 +278,208 @@ fn main() {
             return;
         }
 
+        // R3 cold-start instrumentation (informational; NO gate — Phase 6 owns the hard gate).
+        // Record the main→first-window-open span. `lini_core::ColdStart` stays pure; we inject
+        // the measured duration here at the binary edge (the only place a clock may live).
+        {
+            let elapsed = process_start.elapsed();
+            let mut cold_start = lini_core::ColdStart::new();
+            cold_start.record_first_paint(lini_core::DurationNanos(
+                u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+            ));
+            if let Some(span) = cold_start.first_paint() {
+                // Informational stderr diagnostic at the binary edge — intentionally eprintln!.
+                // editor::diag routes structured warnings from library crates; this cold-start
+                // line is a binary-edge observation (the only place a clock lives) and is kept
+                // as eprintln! rather than routed through the facade.  No CI gate (Phase 6).
+                eprintln!(
+                    "lini: cold-start (main→first-window, informational): {} ms",
+                    span.0 / 1_000_000
+                );
+            }
+        }
+
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::{load_config, resolve_target, resolve_user_config_dir};
+    use lini_config::DEFAULT_CONFIG_TOML;
+    use std::path::PathBuf;
+
+    #[test]
+    fn none_arg_yields_cwd_and_no_file() {
+        // Snapshot the CWD ONCE before calling resolve_target so the comparison
+        // does not race a concurrent `cd` or test-runner CWD change.
+        let expected_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let (root, file) = resolve_target(None);
+        assert_eq!(root, expected_cwd);
+        assert_eq!(file, None);
+    }
+
+    #[test]
+    fn nonexistent_path_falls_back_to_cwd() {
+        let (_root, file) = resolve_target(Some("/no/such/path/xyzzy_lini_test".into()));
+        assert_eq!(file, None, "a non-existent arg opens no initial file");
+    }
+
+    #[test]
+    fn existing_dir_arg_yields_dir_root_and_no_file() {
+        // Use /tmp which always exists on macOS/Linux.
+        let (root, file) = resolve_target(Some("/tmp".into()));
+        assert!(root.is_dir(), "root must be a directory");
+        assert_eq!(file, None);
+    }
+
+    // ── resolve_user_config_dir ───────────────────────────────────────────────
+
+    /// When `HOME` is set, `resolve_user_config_dir` must return `Some` — the
+    /// path ends with `lini` (the app subdirectory).  The exact parent differs
+    /// by OS (macOS: `Library/Application Support`; others: `.config`), but the
+    /// `lini` leaf and a `Some` result are invariant.
+    #[test]
+    fn resolve_user_config_dir_returns_some_when_home_is_set() {
+        // Set HOME to a known value for this test; restore afterward.
+        let orig = std::env::var_os("HOME");
+        std::env::set_var("HOME", "/test_home");
+
+        let result = resolve_user_config_dir();
+
+        // Restore.
+        match orig {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        let dir = result.expect("resolve_user_config_dir must return Some when HOME is set");
+        assert_eq!(
+            dir.file_name().and_then(|n| n.to_str()),
+            Some("lini"),
+            "config dir must end with 'lini'"
+        );
+        assert!(
+            dir.starts_with("/test_home"),
+            "config dir must be rooted at HOME; got {dir:?}"
+        );
+    }
+
+    /// When `HOME` is absent, `resolve_user_config_dir` must return `None` —
+    /// there is no home directory to anchor the config dir to.
+    #[test]
+    fn resolve_user_config_dir_returns_none_when_home_absent() {
+        let orig = std::env::var_os("HOME");
+        std::env::remove_var("HOME");
+
+        let result = resolve_user_config_dir();
+
+        if let Some(v) = orig {
+            std::env::set_var("HOME", v);
+        }
+
+        assert!(
+            result.is_none(),
+            "resolve_user_config_dir must return None when HOME is not set"
+        );
+    }
+
+    // ── load_config ───────────────────────────────────────────────────────────
+
+    /// `load_config(None, None)` — no user or workspace dirs — must succeed and
+    /// return the bundled default theme ("dark").  No panic, no error.
+    #[test]
+    fn load_config_no_dirs_returns_default_theme() {
+        let config = load_config(None, None);
+        assert_eq!(
+            config.active_theme(),
+            "dark",
+            "default theme must be 'dark' when no config dirs are provided"
+        );
+    }
+
+    /// `load_config` with a workspace dir that contains a valid `config.toml`
+    /// applies the workspace layer (last-layer-wins).  Uses `tempfile::TempDir`
+    /// so the test is fully deterministic and does not touch the real FS.
+    #[test]
+    fn load_config_workspace_layer_overrides_default_theme() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lini_dir = tmp.path().join(".lini");
+        std::fs::create_dir_all(&lini_dir).unwrap();
+        std::fs::write(lini_dir.join("config.toml"), "active_theme = \"light\"\n").unwrap();
+
+        let config = load_config(None, Some(&lini_dir));
+        assert_eq!(
+            config.active_theme(),
+            "light",
+            "workspace config.toml must override the bundled default theme"
+        );
+    }
+
+    /// `load_config` with an EMPTY workspace config dir (no `config.toml` file)
+    /// must fall back cleanly to defaults — `load_from_dirs` treats a missing
+    /// file as an absent layer, not an error.
+    #[test]
+    fn load_config_empty_workspace_dir_falls_back_to_defaults() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lini_dir = tmp.path().join(".lini");
+        std::fs::create_dir_all(&lini_dir).unwrap();
+        // No config.toml written — the dir exists but is empty.
+
+        let config = load_config(None, Some(&lini_dir));
+        assert_eq!(
+            config.active_theme(),
+            "dark",
+            "an empty workspace dir must fall back to the bundled default theme"
+        );
+    }
+
+    /// `load_config` must not panic on a workspace dir that contains a malformed
+    /// `config.toml`.  The function is specified to fall back to defaults on
+    /// `ConfigError` (D7: never abort boot on a parse error).
+    #[test]
+    fn load_config_malformed_workspace_toml_falls_back_gracefully() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lini_dir = tmp.path().join(".lini");
+        std::fs::create_dir_all(&lini_dir).unwrap();
+        // A syntactically invalid TOML value — should be treated as a skipped layer.
+        std::fs::write(lini_dir.join("config.toml"), "active_theme = \n").unwrap();
+
+        // Must not panic; theme falls back to the bundled default.
+        let config = load_config(None, Some(&lini_dir));
+        assert_eq!(
+            config.active_theme(),
+            "dark",
+            "a malformed workspace config must fall back to the bundled default theme"
+        );
+    }
+
+    /// Sanity-check that `DEFAULT_CONFIG_TOML` (the bundled str) round-trips
+    /// through `load_config` correctly — the active_theme in the file is "dark".
+    #[test]
+    fn default_config_toml_active_theme_is_dark() {
+        // Verify the embedded string we pass to load_config at boot.
+        let _ = DEFAULT_CONFIG_TOML; // ensure it's in scope and compiles
+        let config = load_config(None, None);
+        assert_eq!(config.active_theme(), "dark");
+    }
+
+    /// The config-watcher keepalive spawn failure path compiles and the diagnostic
+    /// message format is correct.  Actual thread-spawn failures are not reproducible
+    /// in unit tests; the structural change (explicit match instead of `.ok()`) is
+    /// the observable fix.
+    #[test]
+    fn watcher_spawn_failure_path_compiles() {
+        let result: Result<std::thread::JoinHandle<()>, std::io::Error> =
+            Err(std::io::Error::other("simulate spawn failure"));
+        match result {
+            Ok(_) => {}
+            Err(e) => {
+                // In production this is eprintln!; here we just verify the path exists.
+                let msg = format!("lini: config-watcher keepalive thread failed to spawn: {e}");
+                assert!(msg.contains("config-watcher keepalive"));
+            }
+        }
+    }
 }

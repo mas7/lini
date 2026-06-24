@@ -154,19 +154,22 @@ impl QuickOpen {
     ///   languages — documented seam D4), emit `QuickOpenKey::Symbol{path,line}`.
     ///
     /// The epoch is advanced before the spawn; a stale result (epoch superseded by a
-    /// newer call to this method) is discarded at install time via the `debounce_token`.
-    fn refresh_candidates(
+    /// newer call to this method) is discarded at install time via
+    /// `candidate_epoch.install_if_current` on the host (mirrors the search panel, D3).
+    ///
+    /// `pub(crate)` so the supersession test can drive two back-to-back refreshes and
+    /// assert the stale build is dropped.
+    pub(crate) fn refresh_candidates(
         &mut self,
         raw_candidates: Vec<Candidate>,
         root: PathBuf,
         active_snapshot: Option<(PathBuf, Snapshot, LanguageId)>,
         cx: &mut Context<Self>,
     ) {
-        let _epoch = self.candidate_epoch.advance();
+        let epoch = self.candidate_epoch.advance();
         let token = self.candidate_epoch.debounce_token();
-        let overlay = self.overlay.downgrade();
 
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |this, cx| {
             let items = cx
                 .background_executor()
                 .spawn(async move {
@@ -224,16 +227,52 @@ impl QuickOpen {
                 })
                 .await;
 
-            // Install on the UI thread — epoch guard discards stale results (D3).
-            overlay
-                .update(cx, |ov, cx| {
-                    if let Some(it) = items {
-                        ov.set_items(it, cx);
-                    }
-                })
-                .ok();
+            // Install on the UI thread through the host epoch guard (D3): a stale build
+            // (a newer `refresh_candidates` advanced the epoch since the spawn) is dropped.
+            if let Some(items) = items {
+                this.update(cx, |host, cx| host.install_candidates(epoch, items, cx))
+                    .ok();
+            }
         })
         .detach();
+    }
+
+    /// Install a freshly-built candidate list into the overlay, IFF `epoch` is still
+    /// current (D3). The single install seam — every candidate build funnels through it.
+    ///
+    /// A build tagged with a SUPERSEDED epoch (a newer [`refresh_candidates`] has advanced
+    /// `candidate_epoch` since this build was spawned) is DROPPED — the overlay is left
+    /// untouched and `false` is returned — so a slow stale enumeration can never overwrite
+    /// a newer corpus. This runs on the HOST against the host's own `candidate_epoch`,
+    /// exactly mirroring [`crate::search::panel::SearchPanel::append_batch`]'s
+    /// `install_if_current` gate.
+    ///
+    /// `pub(crate)` so the supersession test can feed the seam a stale epoch directly,
+    /// mirroring the search panel's `superseded_epoch_batch_is_dropped`.
+    pub(crate) fn install_candidates(
+        &mut self,
+        epoch: u64,
+        items: Vec<PickerItem<QuickOpenKey>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // D3: a superseded build must never paint over a newer corpus.
+        if !self.candidate_epoch.install_if_current(epoch) {
+            return false;
+        }
+        self.overlay.update(cx, |ov, cx| ov.set_items(items, cx));
+        true
+    }
+
+    /// Advance the host candidate epoch and return the new value (test-only seam).
+    ///
+    /// The `candidate_epoch` field is private to this module; the Phase-5.1 DoD gate
+    /// (a sibling `#[cfg(test)]` module) advances it through this accessor to drive
+    /// [`install_candidates`](Self::install_candidates) with an explicit stale vs current
+    /// epoch — proving the superseded-build drop is CONSULTED (D2), exactly as the in-module
+    /// `quick_open_drops_superseded_candidate_build` test does via the private field.
+    #[cfg(test)]
+    pub(crate) fn advance_candidate_epoch(&self) -> u64 {
+        self.candidate_epoch.advance()
     }
 }
 
@@ -257,7 +296,7 @@ pub fn handle_activation(
             let path = path.clone();
             splits.update(cx, |sv, cx| {
                 if let Err(e) = sv.open_in_focused(&path, window, cx) {
-                    eprintln!("[lini-workbench] quick_open: open_in_focused failed: {e}");
+                    lini_editor::diag::error("quick_open open_in_focused", &e);
                     return;
                 }
                 sv.focus_active_editor(window, cx);
@@ -270,7 +309,7 @@ pub fn handle_activation(
             // Open the file in the focused pane.
             let open_result = splits.update(cx, |sv, cx| sv.open_in_focused(&path, window, cx));
             if let Err(e) = open_result {
-                eprintln!("[lini-workbench] quick_open symbol: open_in_focused failed: {e}");
+                lini_editor::diag::error("quick_open symbol open_in_focused", &e);
                 return;
             }
 
@@ -280,12 +319,11 @@ pub fn handle_activation(
                 Ok(doc) => {
                     doc.update(cx, |d, _| {
                         let snap = d.snapshot();
-                        // Convert 1-based `line` to a 0-based row, then sum preceding
-                        // line byte lengths to find the byte offset of that line's start.
+                        // Convert 1-based `line` to a 0-based row, then use the rope's
+                        // O(log n) B-tree index. byte_offset_for_line clamps to
+                        // len_bytes() when row >= len_lines().
                         let row = (line as usize).saturating_sub(1);
-                        let byte_offset: usize = snap.line_byte_lens().take(row).sum();
-                        // Clamp to document length in case `line` exceeds the file.
-                        let byte_offset = byte_offset.min(snap.len_bytes());
+                        let byte_offset = snap.byte_offset_for_line(row);
                         // Collapsed selection: anchor == head at the line start.
                         d.set_selection(Selection::new(
                             vec![SelectionRange {
@@ -297,9 +335,7 @@ pub fn handle_activation(
                     });
                 }
                 Err(e) => {
-                    eprintln!(
-                        "[lini-workbench] quick_open symbol: failed to resolve document: {e}"
-                    );
+                    lini_editor::diag::error("quick_open symbol resolve document", &e);
                 }
             }
 
@@ -350,6 +386,16 @@ mod tests {
         fs.write(Path::new("/root/a.rs"), b"fn main() {}").unwrap();
         fs.write(Path::new("/root/b.txt"), b"hello").unwrap();
         fs
+    }
+
+    /// Build a `PickerItem` with the given label and key (no detail). Used by the
+    /// supersession test to feed the install seam directly.
+    fn mk_item(label: &str, key: QuickOpenKey) -> PickerItem<QuickOpenKey> {
+        PickerItem {
+            label: label.to_owned(),
+            detail: None,
+            key,
+        }
     }
 
     /// Seed:  /root/lib.rs  with Rust source containing ≥1 symbol.
@@ -573,6 +619,115 @@ mod tests {
         assert_eq!(
             primary.head, expected_byte,
             "selection must be collapsed (head == anchor)"
+        );
+    }
+
+    // ── Test 7: a superseded candidate build is dropped (host epoch guard) ────
+
+    /// A candidate build tagged with a SUPERSEDED epoch must be DROPPED at the install
+    /// seam — never written into the overlay — exactly mirroring the search panel's
+    /// `superseded_epoch_batch_is_dropped`.
+    ///
+    /// We drive [`QuickOpen::install_candidates`] directly with an explicit stale epoch
+    /// (the install seam the background task funnels through), bypassing the in-task
+    /// `debounce_token`. This isolates the HOST `candidate_epoch.install_if_current` gate:
+    /// without it the stale items would overwrite the newer corpus.
+    #[gpui::test]
+    async fn quick_open_drops_superseded_candidate_build(cx: &mut TestAppContext) {
+        let fs = seed_fs(); // /root/a.rs + /root/b.txt
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+        vcx.run_until_parked();
+
+        let qo = wb.read_with(vcx, |w, _| w.quick_open().clone());
+
+        // Advance the host epoch twice — like two back-to-back refreshes — and capture
+        // the stale (first) and current (second) epoch values.
+        let (stale_epoch, current_epoch) = qo.update(vcx, |q, _| {
+            let stale = q.candidate_epoch.advance();
+            let current = q.candidate_epoch.advance();
+            (stale, current)
+        });
+        assert_ne!(
+            stale_epoch, current_epoch,
+            "the second refresh advanced the epoch"
+        );
+
+        // A 2-item build tagged with the STALE epoch must be dropped (returns false),
+        // leaving the overlay untouched.
+        let stale_installed = qo.update(vcx, |q, cx| {
+            let two = vec![
+                mk_item("a.rs", QuickOpenKey::File(PathBuf::from("/root/a.rs"))),
+                mk_item("b.txt", QuickOpenKey::File(PathBuf::from("/root/b.txt"))),
+            ];
+            q.install_candidates(stale_epoch, two, cx)
+        });
+        assert!(
+            !stale_installed,
+            "a superseded-epoch candidate build must NOT install"
+        );
+        let after_stale = qo.read_with(vcx, |q, cx| q.overlay().read(cx).scored().len());
+        assert_eq!(
+            after_stale, 0,
+            "the overlay is untouched by the dropped stale build; got {after_stale}"
+        );
+
+        // A 1-item build tagged with the CURRENT epoch installs normally.
+        let current_installed = qo.update(vcx, |q, cx| {
+            let one = vec![mk_item(
+                "only.rs",
+                QuickOpenKey::File(PathBuf::from("/root/only.rs")),
+            )];
+            q.install_candidates(current_epoch, one, cx)
+        });
+        assert!(
+            current_installed,
+            "the current-epoch candidate build installs"
+        );
+        vcx.run_until_parked();
+        let count = qo.read_with(vcx, |q, cx| q.overlay().read(cx).scored().len());
+        assert_eq!(count, 1, "only the current corpus survives; got {count}");
+    }
+
+    /// End-to-end: two back-to-back `refresh_candidates` calls (the real spawn path) must
+    /// leave only the newer corpus visible — the stale build is dropped (by the in-task
+    /// `debounce_token` AND, decisively, the host epoch guard at install).
+    #[gpui::test]
+    async fn quick_open_refresh_keeps_only_newer_corpus(cx: &mut TestAppContext) {
+        let fs = seed_fs(); // /root/a.rs + /root/b.txt
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+
+        let qo = wb.read_with(vcx, |w, _| w.quick_open().clone());
+
+        qo.update(vcx, |q, cx| {
+            let two = vec![
+                Candidate {
+                    id: 0,
+                    text: "a.rs".into(),
+                },
+                Candidate {
+                    id: 1,
+                    text: "b.txt".into(),
+                },
+            ];
+            q.refresh_candidates(two, PathBuf::from("/root"), None, cx);
+            let one = vec![Candidate {
+                id: 0,
+                text: "only.rs".into(),
+            }];
+            q.refresh_candidates(one, PathBuf::from("/root"), None, cx);
+        });
+        vcx.run_until_parked();
+
+        let count = qo.read_with(vcx, |q, cx| q.overlay().read(cx).scored().len());
+        assert_eq!(
+            count, 1,
+            "superseded candidate build must be dropped; got {count}"
         );
     }
 }

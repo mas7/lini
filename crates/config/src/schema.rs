@@ -68,41 +68,83 @@ impl Config {
 
     /// Resolve the user keymap layer to an optional TOML string for downstream layering.
     ///
-    /// - [`KeymapSelector::Default`] — no user layer; returns `None`.
+    /// - [`KeymapSelector::Default`] — no user layer; returns `Ok(None)`.
     /// - [`KeymapSelector::Inline(table)`] — serializes the table back to a TOML string and
-    ///   returns `Some`. The table must contain a `[[binding]]` array to be meaningful, but
-    ///   validation is left to the downstream [`lini_commands::Keymap::parse_layered`] caller —
+    ///   returns `Ok(Some(...))`. The table must contain a `[[binding]]` array to be meaningful,
+    ///   but validation is left to the downstream [`lini_commands::Keymap::parse_layered`] caller —
     ///   a structurally invalid inline table degrades gracefully there rather than being rejected
-    ///   here.
-    /// - [`KeymapSelector::Path(p)`] — reads the file at `p` via [`std::fs::read_to_string`].
-    ///   Returns `Some(contents)` on success, or `None` + an `eprintln!` warning on I/O failure
-    ///   (unreadable path → fall back to the bundled default; never panics).
+    ///   here.  A serialization failure returns `Err(ConfigWarning::KeymapSerialize { .. })`.
+    /// - [`KeymapSelector::Path(p)`] — reads the file at `p` via [`std::fs::read_to_string`],
+    ///   **only after** confirming the path is confined to `config_dir` (see below).
+    ///   Returns `Ok(Some(contents))` on success, or `Ok(None)` when the path is rejected by the
+    ///   confinement check, or `Err(ConfigWarning::KeymapRead { .. })` on I/O failure.
     ///
-    /// # Logging
+    /// # Keymap-path confinement (trust boundary)
     ///
-    /// Failures (I/O errors or serialization edge cases) are logged to `stderr` with the prefix
-    /// `[lini-config]`.  They are never fatal — the returned `None` tells the caller to use the
-    /// bundled default keymap only.
-    pub fn user_keymap_toml(&self) -> Option<String> {
+    /// A `keymap = "..."` path is treated as **untrusted input**: the merged config can carry a
+    /// workspace-layer `[keymap]` from a `.lini/config.toml` committed to a repository the user
+    /// merely opened. To stop a hostile workspace pointing the keymap at an arbitrary file
+    /// (`/etc/...`, a secret outside the project), the `Path` arm is confined to `config_dir` —
+    /// the trusted directory the selector was loaded from. A relative path is joined onto that
+    /// dir; an absolute path or any `..` traversal that escapes it is rejected (`Ok(None)`).
+    ///
+    /// Callers pass the **workspace config dir** as `config_dir` so the workspace layer is held to
+    /// its own directory. A user-supplied path (the user's own `~/Library/Application Support/lini`
+    /// or `~/.config/lini`) is already inside the user's trust domain; if a deployment wants to
+    /// honor user-layer absolute paths it passes the user config dir instead. Passing `None`
+    /// rejects every `Path` (no trusted root → nothing is read).
+    ///
+    /// Note: a symlink *inside* `config_dir` that points to a target outside it is still followed —
+    /// confinement is checked against the lexical joined path, not the canonicalized one.  True
+    /// hermetic confinement (e.g. preventing symlink escapes) would require `canonicalize`, which
+    /// is intentionally omitted here; the fs follow-and-trust seam treats symlinks as intentional.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`ConfigWarning`] on I/O or serialization failure so callers can surface it
+    /// via their diagnostic facade — this library crate never writes to stderr.
+    pub fn user_keymap_toml(
+        &self,
+        config_dir: Option<&std::path::Path>,
+    ) -> Result<Option<String>, ConfigWarning> {
         match &self.keymap {
-            KeymapSelector::Default => None,
+            KeymapSelector::Default => Ok(None),
             KeymapSelector::Inline(table) => match toml::to_string(table) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    eprintln!("[lini-config] inline keymap could not be serialized: {e}");
-                    None
-                }
+                Ok(s) => Ok(Some(s)),
+                Err(e) => Err(ConfigWarning::KeymapSerialize {
+                    message: e.to_string(),
+                }),
             },
-            KeymapSelector::Path(path) => match std::fs::read_to_string(path) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    eprintln!(
-                        "[lini-config] user keymap file {:?} could not be read: {e}",
-                        path
-                    );
-                    None
+            KeymapSelector::Path(path) => {
+                // Confine the keymap path to the trusted config directory: reject an absolute
+                // escape or any `..` traversal that would leave it. No trusted dir → reject.
+                // The resolved (dir-joined) path is what we read, so a relative path is read
+                // relative to the trusted dir rather than the process CWD.
+                let resolved = config_dir.and_then(|dir| {
+                    let joined = if path.is_absolute() {
+                        path.clone()
+                    } else {
+                        dir.join(path)
+                    };
+                    let confined = joined.starts_with(dir)
+                        && !joined
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir));
+                    confined.then_some(joined)
+                });
+                let Some(resolved) = resolved else {
+                    // Path escapes the trusted config dir — silently reject (confinement, not an
+                    // error worth surfacing as a warning since this is expected for hostile input).
+                    return Ok(None);
+                };
+                match std::fs::read_to_string(&resolved) {
+                    Ok(s) => Ok(Some(s)),
+                    Err(e) => Err(ConfigWarning::KeymapRead {
+                        path: resolved,
+                        message: e.to_string(),
+                    }),
                 }
-            },
+            }
         }
     }
 
@@ -319,8 +361,8 @@ mod tests {
     fn user_keymap_toml_default_is_none() {
         let c = Config::default();
         assert!(
-            c.user_keymap_toml().is_none(),
-            "Default selector must yield None"
+            c.user_keymap_toml(None).unwrap().is_none(),
+            "Default selector must yield Ok(None)"
         );
     }
 
@@ -330,7 +372,11 @@ mod tests {
         // Use a simple inline table — parse_layered validates the [[binding]] shape downstream.
         let c = Config::from_merged(table("[keymap]\nfoo = \"bar\"\n"), &mut warnings);
         assert!(matches!(c.keymap(), KeymapSelector::Inline(_)));
-        let toml_str = c.user_keymap_toml().expect("Inline must yield Some");
+        // Inline serialization ignores config_dir entirely (no path is read).
+        let toml_str = c
+            .user_keymap_toml(None)
+            .expect("Inline must be Ok")
+            .expect("Inline must yield Some");
         // The serialized string must be valid TOML (round-trips back without error).
         let reparsed: toml::Table = toml_str
             .parse()
@@ -339,16 +385,90 @@ mod tests {
     }
 
     #[test]
-    fn user_keymap_toml_path_missing_returns_none_no_panic() {
+    fn user_keymap_toml_path_missing_returns_keymap_read_warning() {
         let mut warnings = Vec::new();
-        let c = Config::from_merged(
-            table("keymap = \"/this/path/does/not/exist/keymap.toml\"\n"),
-            &mut warnings,
-        );
+        // A relative, in-dir path that does not exist on disk: confinement passes but the
+        // read fails → Err(ConfigWarning::KeymapRead), never a panic.
+        let c = Config::from_merged(table("keymap = \"keymap.toml\"\n"), &mut warnings);
         assert!(matches!(c.keymap(), KeymapSelector::Path(_)));
-        // Must not panic — returns None on I/O failure.
-        let result = c.user_keymap_toml();
-        assert!(result.is_none(), "missing path must yield None, not panic");
+        let result = c.user_keymap_toml(Some(std::path::Path::new("/home/u/.config/lini")));
+        assert!(
+            matches!(result, Err(ConfigWarning::KeymapRead { .. })),
+            "missing path must yield Err(ConfigWarning::KeymapRead), got {result:?}"
+        );
+    }
+
+    // ── keymap-path confinement ──────────────────────────────────────────────────
+
+    fn config_with_keymap_path(keymap_path: &str) -> Config {
+        let mut warnings = Vec::new();
+        Config::from_merged(table(&format!("keymap = {keymap_path:?}\n")), &mut warnings)
+    }
+
+    #[test]
+    fn keymap_path_outside_config_dir_is_ignored() {
+        // A workspace-layer absolute path escaping the trusted config dir must be rejected
+        // before any read is attempted — silently returns Ok(None).
+        let c = config_with_keymap_path("/etc/evil.toml");
+        let dir = std::path::Path::new("/home/u/.config/lini");
+        assert!(
+            c.user_keymap_toml(Some(dir)).unwrap().is_none(),
+            "out-of-dir absolute path must not be read"
+        );
+    }
+
+    #[test]
+    fn keymap_path_with_parent_traversal_is_ignored() {
+        // A relative `..` escape must be rejected even though it would join under the dir —
+        // silently returns Ok(None).
+        let c = config_with_keymap_path("../../../etc/passwd");
+        let dir = std::path::Path::new("/home/u/.config/lini");
+        assert!(
+            c.user_keymap_toml(Some(dir)).unwrap().is_none(),
+            "`..` traversal out of the config dir must not be read"
+        );
+    }
+
+    #[test]
+    fn keymap_path_with_no_config_dir_is_ignored() {
+        // No trusted root at all → a Path selector reads nothing — returns Ok(None).
+        let c = config_with_keymap_path("keys.toml");
+        assert!(
+            c.user_keymap_toml(None).unwrap().is_none(),
+            "without a config dir there is no trusted root, so reject"
+        );
+    }
+
+    #[test]
+    fn keymap_path_inside_config_dir_is_read() {
+        // A relative path that resolves inside the trusted dir is accepted and read.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        std::fs::write(dir.join("keys.toml"), "[[binding]]\n").expect("write keymap");
+        let c = config_with_keymap_path("keys.toml");
+        let out = c
+            .user_keymap_toml(Some(dir))
+            .expect("in-dir path must be Ok");
+        assert_eq!(
+            out.as_deref(),
+            Some("[[binding]]\n"),
+            "in-dir relative path must be read"
+        );
+    }
+
+    #[test]
+    fn user_keymap_toml_path_not_found_returns_warning() {
+        // A path that is within the trust boundary but does not exist → ConfigWarning::KeymapRead,
+        // not stderr output and not a panic.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        // Point at a nonexistent file inside the trusted dir.
+        let c = config_with_keymap_path("no_such_keymap_E2.toml");
+        let result = c.user_keymap_toml(Some(dir));
+        assert!(
+            matches!(result, Err(ConfigWarning::KeymapRead { .. })),
+            "missing file must be Err(ConfigWarning::KeymapRead), got {result:?}"
+        );
     }
 
     #[test]

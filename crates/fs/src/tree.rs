@@ -138,10 +138,30 @@ pub struct GitignoreMatcher {
 impl GitignoreMatcher {
     /// Build a matcher from the `.gitignore` in `root` (or an empty matcher if
     /// there is no `.gitignore` at that path).
+    ///
+    /// A missing `.gitignore` is **not** an error: the matcher is simply empty.
+    /// A present-but-malformed `.gitignore` is silently degraded by the `ignore`
+    /// crate; any parse diagnostic is logged to stderr with the `[lini-fs]` prefix
+    /// (mirroring `read_dir`'s skipped-entry convention) rather than silently
+    /// discarded.
     pub fn new(root: &Path) -> Self {
+        let (matcher, gitignore_err) = Self::new_with_error(root);
+        if let Some(e) = gitignore_err {
+            eprintln!("[lini-fs] GitignoreMatcher: .gitignore parse error in {root:?}: {e}");
+        }
+        matcher
+    }
+
+    /// Build a matcher from the `.gitignore` in `root`, returning any parse
+    /// error to the caller.
+    ///
+    /// The `ignore` crate degrades gracefully on a malformed `.gitignore` —
+    /// the returned matcher still works for the rules it could parse.  The
+    /// `Option<ignore::Error>` is `None` when the file is absent or valid.
+    pub fn new_with_error(root: &Path) -> (Self, Option<ignore::Error>) {
         let gitignore_path = root.join(".gitignore");
-        let (gitignore, _err) = ignore::gitignore::Gitignore::new(&gitignore_path);
-        Self { gitignore }
+        let (gitignore, err) = ignore::gitignore::Gitignore::new(&gitignore_path);
+        (Self { gitignore }, err)
     }
 }
 
@@ -264,6 +284,17 @@ impl Workspace {
         }
     }
 
+    /// A cheap clone of the underlying [`FileSystemProvider`] handle.
+    ///
+    /// The provider is `Send + Sync`, so the returned `Arc` can be moved into a
+    /// background task to perform a blocking `read_dir` off the UI thread (B5). The
+    /// caller then installs the pre-read entries on the UI thread via
+    /// [`expand_with_entries`](Self::expand_with_entries) — so NO `read_dir` runs on
+    /// the UI thread, only the cheap, in-memory tree mutation.
+    pub fn provider(&self) -> Arc<dyn FileSystemProvider> {
+        Arc::clone(&self.provider)
+    }
+
     /// The [`NodeId`] of the root directory.
     pub fn root_id(&self) -> NodeId {
         self.root
@@ -293,8 +324,22 @@ impl Workspace {
     }
 
     /// Allocate a new node in the arena and return its [`NodeId`].
+    ///
+    /// # Arena growth bound
+    ///
+    /// [`NodeId`] is a `u32` index into the append-only `arena` (tombstoned slots
+    /// are never reclaimed, so the arena only grows). The cast below is guarded:
+    /// allocating a `u32::MAX`-th node panics rather than silently wrapping a
+    /// `NodeId` back to an in-use slot. That bound (4.29 billion nodes) is far
+    /// beyond any real project, so the panic is a documented unreachable invariant,
+    /// not a user-input path.
     fn alloc(&mut self, node: Node) -> NodeId {
-        let id = NodeId(self.arena.len() as u32);
+        // INVARIANT: arena length never reaches u32::MAX (4.29B nodes) — see doc above.
+        // The `expect` is a documented unreachable invariant, not a user-input path.
+        #[allow(clippy::expect_used)]
+        let raw = u32::try_from(self.arena.len())
+            .expect("fs arena exceeded u32::MAX nodes — workspace far beyond any real project");
+        let id = NodeId(raw);
         self.arena.push(Some(node));
         id
     }
@@ -321,6 +366,13 @@ impl Workspace {
     ///
     /// Returns `Ok(())` on success, or an [`FsError`] if the provider fails.
     /// Returns `Ok(())` silently when `id` is a file (files are not expanded).
+    ///
+    /// # Off-thread expand
+    ///
+    /// This is the **synchronous** path: the `read_dir` runs inline. A caller that
+    /// must keep the disk read off a UI thread reads the directory itself (off-thread)
+    /// and installs the children via [`expand_with_entries`](Self::expand_with_entries),
+    /// which is exactly `expand`'s tree-mutation half with the read already done.
     pub fn expand(&mut self, id: NodeId) -> Result<(), FsError> {
         // Guard: files can't be expanded.
         let is_file = self
@@ -331,13 +383,66 @@ impl Workspace {
             return Ok(());
         }
 
-        // Load children if not already cached.
+        // Load children if not already cached (the read happens here, inline).
         if !self
             .get(id)
             .map(|n| n.children.is_loaded())
             .unwrap_or(false)
         {
-            self.load_children(id)?;
+            let path = self
+                .get(id)
+                .map(|n| n.path.clone())
+                .ok_or_else(|| FsError::NotFound(PathBuf::new()))?;
+            let entries = self.provider.read_dir(&path)?;
+            self.install_children(id, path, entries);
+        }
+
+        self.expanded.insert(id);
+        Ok(())
+    }
+
+    /// Expand directory `id` from **pre-read** entries (off-thread-read variant of [`expand`]).
+    ///
+    /// This is the tree-mutation half of [`expand`](Self::expand) with the `read_dir`
+    /// already performed by the caller (so a slow/networked directory read can run on a
+    /// background executor, never on the UI thread — spec D6). It filters `entries` via the
+    /// ignore matcher, sorts dirs-first case-insensitively, allocates child nodes, marks the
+    /// directory `Loaded`, and adds `id` to `expanded`. On a node whose children are *already*
+    /// loaded it does NOT re-install (matching `expand`'s lazy-load short-circuit), so a
+    /// duplicate install is a no-op. A file node is silently ignored (files are not expanded).
+    ///
+    /// # Equivalence
+    ///
+    /// `expand_with_entries(id, provider.read_dir(path)?)` produces exactly the same tree,
+    /// `flatten`, and `expanded` state as `expand(id)` — the only difference is *where* the
+    /// read ran. There is ONE mutation path: both `expand` and `expand_with_entries` funnel
+    /// through the private `install_children`.
+    pub fn expand_with_entries(
+        &mut self,
+        id: NodeId,
+        entries: Vec<crate::DirEntry>,
+    ) -> Result<(), FsError> {
+        // Guard: files can't be expanded.
+        let is_file = self
+            .get(id)
+            .map(|n| n.kind == FileKind::File)
+            .unwrap_or(false);
+        if is_file {
+            return Ok(());
+        }
+
+        // Install only if not already cached — mirrors `expand`'s lazy-load short-circuit so a
+        // duplicate (e.g. superseded-then-retried) install never re-allocates child nodes.
+        if !self
+            .get(id)
+            .map(|n| n.children.is_loaded())
+            .unwrap_or(false)
+        {
+            let path = self
+                .get(id)
+                .map(|n| n.path.clone())
+                .ok_or_else(|| FsError::NotFound(PathBuf::new()))?;
+            self.install_children(id, path, entries);
         }
 
         self.expanded.insert(id);
@@ -362,15 +467,15 @@ impl Workspace {
         }
     }
 
-    /// Load children from the provider for directory `id` (internal).
-    fn load_children(&mut self, id: NodeId) -> Result<(), FsError> {
-        let path = self
-            .get(id)
-            .map(|n| n.path.clone())
-            .ok_or_else(|| FsError::NotFound(PathBuf::new()))?;
-
-        let entries = self.provider.read_dir(&path)?;
-
+    /// Install pre-read `entries` as the children of directory `id` (internal).
+    ///
+    /// This is the **single tree-mutation path** shared by both the synchronous
+    /// [`expand`](Self::expand) (which reads inline) and the off-thread
+    /// [`expand_with_entries`](Self::expand_with_entries) (which takes a read done on a
+    /// background executor). It filters ignored entries, sorts dirs-first then
+    /// case-insensitively, allocates child nodes (keeping `path_index` in sync), and marks
+    /// the directory `Loaded`. `path` is `id`'s path, passed in to avoid re-borrowing.
+    fn install_children(&mut self, id: NodeId, path: PathBuf, entries: Vec<crate::DirEntry>) {
         // Filter ignored entries, then sort dirs-first, then case-insensitive name.
         let mut accepted: Vec<_> = entries
             .into_iter()
@@ -396,7 +501,13 @@ impl Workspace {
                     FileKind::Dir => Children::Unloaded,
                     FileKind::File => Children::Loaded(Vec::new()),
                 };
-                let next_id = NodeId(self.arena.len() as u32);
+                // INVARIANT: arena length never reaches u32::MAX — see `alloc`'s doc.
+                // Predicts the id `alloc` will assign; both sites share the same guard.
+                #[allow(clippy::expect_used)]
+                let raw = u32::try_from(self.arena.len()).expect(
+                    "fs arena exceeded u32::MAX nodes — workspace far beyond any real project",
+                );
+                let next_id = NodeId(raw);
                 let child = Node {
                     id: next_id,
                     parent: Some(id),
@@ -415,8 +526,6 @@ impl Workspace {
         if let Some(node) = self.get_mut(id) {
             node.children = Children::Loaded(child_ids);
         }
-
-        Ok(())
     }
 
     // ── Rename ────────────────────────────────────────────────────────────────
@@ -684,7 +793,12 @@ impl Workspace {
             FileKind::File => Children::Loaded(Vec::new()),
         };
 
-        let next_id = NodeId(self.arena.len() as u32);
+        // INVARIANT: arena length never reaches u32::MAX — see `alloc`'s doc.
+        // Predicts the id `alloc` will assign; both sites share the same guard.
+        #[allow(clippy::expect_used)]
+        let raw = u32::try_from(self.arena.len())
+            .expect("fs arena exceeded u32::MAX nodes — workspace far beyond any real project");
+        let next_id = NodeId(raw);
         let child = Node {
             id: next_id,
             parent: Some(parent_id),
@@ -762,27 +876,34 @@ impl Workspace {
         rows
     }
 
-    /// Recursive helper for `flatten`.
+    /// Iterative helper for `flatten`: walks the subtree rooted at `id` with an
+    /// explicit worklist (pre-order) so a deeply nested tree cannot overflow the
+    /// call stack. Mirrors the worklist pattern in [`Workspace::remove_subtree`].
     fn flatten_node(&self, id: NodeId, depth: u32, rows: &mut Vec<VisibleRow>) {
-        let node = match self.get(id) {
-            Some(n) => n,
-            None => return,
-        };
+        let mut stack: Vec<(NodeId, u32)> = vec![(id, depth)];
+        while let Some((cur, d)) = stack.pop() {
+            let node = match self.get(cur) {
+                Some(n) => n,
+                None => continue,
+            };
 
-        let is_expanded = self.expanded.contains(&id);
+            let is_expanded = self.expanded.contains(&cur);
 
-        rows.push(VisibleRow {
-            id,
-            depth,
-            name: node.name.clone(),
-            kind: node.kind,
-            expanded: is_expanded,
-        });
+            rows.push(VisibleRow {
+                id: cur,
+                depth: d,
+                name: node.name.clone(),
+                kind: node.kind,
+                expanded: is_expanded,
+            });
 
-        if is_expanded {
-            if let Children::Loaded(ref child_ids) = node.children {
-                for &cid in child_ids {
-                    self.flatten_node(cid, depth + 1, rows);
+            if is_expanded {
+                if let Children::Loaded(ref child_ids) = node.children {
+                    // Push children in reverse so they pop in declaration order
+                    // (pre-order, matching the previous recursive output exactly).
+                    for &cid in child_ids.iter().rev() {
+                        stack.push((cid, d + 1));
+                    }
                 }
             }
         }
@@ -868,13 +989,46 @@ impl Workspace {
 
     // ── Provider-backed mutation methods ──────────────────────────────────────
 
+    /// Reject a child `name` that could escape `parent` at the disk seam.
+    ///
+    /// This is the **authoritative, non-bypassable gate** for every disk
+    /// mutation that joins a caller-supplied name onto a parent path
+    /// ([`child_path`](Self::child_path) and [`rename`](Self::rename)). The L5
+    /// `lini_workbench::explorer::mutations::validate_name` is a friendly UX
+    /// pre-flight; this is the security backstop (defense-in-depth) — `fs` is the
+    /// only disk seam, so validation must live here too.
+    ///
+    /// A valid child name must be a single, ordinary path component: not empty,
+    /// not `.` or `..`, containing no path separator (`/` or `\`), no NUL byte,
+    /// not absolute, and parsing to exactly one `Normal` component. Anything else
+    /// returns [`FsError::InvalidPath`] carrying `parent.join(name)` for context.
+    fn validate_child_name(parent: &Path, name: &str) -> Result<(), FsError> {
+        let as_path = Path::new(name);
+        let invalid = name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+            || as_path.is_absolute()
+            || as_path.components().count() != 1
+            || !matches!(
+                as_path.components().next(),
+                Some(std::path::Component::Normal(_))
+            );
+        if invalid {
+            return Err(FsError::InvalidPath(parent.join(name)));
+        }
+        Ok(())
+    }
+
     /// Resolve the absolute path for a child named `name` inside directory `parent`.
     ///
-    /// Returns [`FsError::NotFound`] when `parent` is not in the arena, and
-    /// [`FsError::NotADirectory`] when `parent` is a file node.
-    ///
-    /// `name` is assumed pre-validated by the caller (e.g. via
-    /// `lini_workbench::explorer::mutations::validate_name`).
+    /// Returns [`FsError::NotFound`] when `parent` is not in the arena,
+    /// [`FsError::NotADirectory`] when `parent` is a file node, and
+    /// [`FsError::InvalidPath`] when `name` is not a single, non-traversing path
+    /// component (see [`validate_child_name`](Self::validate_child_name)). The
+    /// returned path is therefore always a direct child of `parent`.
     fn child_path(&self, parent: NodeId, name: &str) -> Result<PathBuf, FsError> {
         let node = self
             .get(parent)
@@ -882,6 +1036,7 @@ impl Workspace {
         if node.kind != FileKind::Dir {
             return Err(FsError::NotADirectory(node.path.clone()));
         }
+        Self::validate_child_name(&node.path, name)?;
         Ok(node.path.join(name))
     }
 
@@ -946,10 +1101,12 @@ impl Workspace {
             .ok_or_else(|| FsError::NotFound(PathBuf::new()))?
             .path
             .clone();
-        let to = from
+        let parent = from
             .parent()
-            .map(|p| p.join(new_name))
             .ok_or_else(|| FsError::InvalidPath(from.clone()))?;
+        // Defense-in-depth: validate at the disk seam, not just the L5 caller.
+        Self::validate_child_name(parent, new_name)?;
+        let to = parent.join(new_name);
         self.provider.rename(&from, &to)?;
         self.apply_events(&[WatchEvent {
             path: from.clone(),
@@ -1203,6 +1360,131 @@ mod tests {
             count_after_first, count_after_second,
             "second expand must not re-read provider"
         );
+    }
+
+    // ── expand_with_entries equivalence (B5: off-thread read install) ─────────
+
+    /// `expand_with_entries(id, read_dir(path))` must produce the SAME tree, `flatten`,
+    /// and `expanded` state as the synchronous `expand(id)` — only *where* the read ran
+    /// differs. This is the load-bearing equivalence the off-thread explorer install relies on.
+    #[test]
+    fn expand_with_entries_equals_sync_expand() {
+        // Two independent workspaces over the same fixture.
+        let mut sync_ws = simple_workspace();
+        let mut split_ws = simple_workspace();
+
+        // Reference: the synchronous expand reads inline.
+        sync_ws.expand(sync_ws.root_id()).unwrap();
+
+        // Under test: read the directory ourselves (this is the off-thread read in production),
+        // then install the children via expand_with_entries.
+        let root_path = split_ws.get(split_ws.root_id()).unwrap().path.clone();
+        let entries = split_ws.provider().read_dir(&root_path).unwrap();
+        split_ws
+            .expand_with_entries(split_ws.root_id(), entries)
+            .unwrap();
+
+        // flatten output is identical.
+        assert_eq!(
+            sync_ws.flatten(),
+            split_ws.flatten(),
+            "expand_with_entries must yield the same flatten as sync expand"
+        );
+        // The directory is marked expanded in both.
+        assert!(split_ws.is_expanded(split_ws.root_id()));
+        // The same child names, in the same dirs-first / case-insensitive order.
+        let sync_names: Vec<_> = sync_ws.flatten().into_iter().map(|r| r.name).collect();
+        let split_names: Vec<_> = split_ws.flatten().into_iter().map(|r| r.name).collect();
+        assert_eq!(sync_names, split_names);
+
+        // Equivalence holds recursively: expanding a subdir the same way matches too.
+        let sync_src = sync_ws.node_at_path(Path::new("/root/src")).unwrap();
+        let split_src = split_ws.node_at_path(Path::new("/root/src")).unwrap();
+        sync_ws.expand(sync_src).unwrap();
+        let src_path = split_ws.get(split_src).unwrap().path.clone();
+        let src_entries = split_ws.provider().read_dir(&src_path).unwrap();
+        split_ws
+            .expand_with_entries(split_src, src_entries)
+            .unwrap();
+        assert_eq!(sync_ws.flatten(), split_ws.flatten());
+    }
+
+    /// `expand_with_entries` honors the ignore matcher exactly as `expand` does — a pre-read
+    /// entry that the matcher hides must NOT become a row.
+    #[test]
+    fn expand_with_entries_respects_ignore_matcher() {
+        struct LogIgnore;
+        impl IgnoreMatcher for LogIgnore {
+            fn is_ignored(&self, path: &Path, _is_dir: bool) -> bool {
+                path.extension().map(|e| e == "log").unwrap_or(false)
+            }
+        }
+
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/root")).unwrap();
+        fs.write(Path::new("/root/app.log"), b"log").unwrap();
+        fs.write(Path::new("/root/main.rs"), b"fn main(){}")
+            .unwrap();
+
+        let mut ws = Workspace::open(
+            PathBuf::from("/root"),
+            Arc::new(fs.clone()),
+            Box::new(LogIgnore),
+        );
+        // Read the directory ourselves (the raw read includes app.log) and install via the
+        // off-thread path. The matcher must still strip app.log inside install_children.
+        let entries = fs.read_dir(Path::new("/root")).unwrap();
+        ws.expand_with_entries(ws.root_id(), entries).unwrap();
+
+        let rows = ws.flatten();
+        assert_eq!(rows.len(), 1, "only main.rs should be visible");
+        assert_eq!(rows[0].name, "main.rs");
+    }
+
+    /// A second `expand_with_entries` on an already-loaded node does NOT re-allocate children —
+    /// it mirrors `expand`'s lazy-load short-circuit (so a superseded-then-retried install is safe).
+    #[test]
+    fn expand_with_entries_second_install_is_noop() {
+        let mut ws = simple_workspace();
+        let root = ws.root_id();
+        let path = ws.get(root).unwrap().path.clone();
+
+        let entries = ws.provider().read_dir(&path).unwrap();
+        ws.expand_with_entries(root, entries).unwrap();
+        let first = ws.flatten();
+        let child_count = match &ws.get(root).unwrap().children {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!("expected loaded"),
+        };
+
+        // Collapse and install AGAIN with a fresh read — must be a structural no-op (cached).
+        ws.collapse(root);
+        let entries2 = ws.provider().read_dir(&path).unwrap();
+        ws.expand_with_entries(root, entries2).unwrap();
+
+        let second_count = match &ws.get(root).unwrap().children {
+            Children::Loaded(ids) => ids.len(),
+            Children::Unloaded => panic!("expected loaded"),
+        };
+        assert_eq!(
+            child_count, second_count,
+            "second install must not re-allocate children"
+        );
+        assert_eq!(first, ws.flatten(), "flatten unchanged after re-install");
+    }
+
+    /// `expand_with_entries` on a file node is a silent no-op (files are not expandable),
+    /// matching `expand`'s file guard.
+    #[test]
+    fn expand_with_entries_on_file_is_noop() {
+        let mut ws = simple_workspace();
+        ws.expand(ws.root_id()).unwrap();
+        let cargo_id = ws.node_at_path(Path::new("/root/Cargo.toml")).unwrap();
+        assert_eq!(ws.get(cargo_id).unwrap().kind, FileKind::File);
+
+        // Installing entries onto a file must not expand it or add children.
+        ws.expand_with_entries(cargo_id, vec![]).unwrap();
+        assert!(!ws.is_expanded(cargo_id));
     }
 
     // ── NodeId stability across rename ────────────────────────────────────────
@@ -1512,6 +1794,57 @@ mod tests {
         assert_eq!(c_row.depth, 2);
     }
 
+    /// Build a fully-expanded chain of `depth` nested directories
+    /// (`/root/d0/d1/.../d{depth-1}`) and return the open, expanded workspace.
+    fn seed_deep_chain(depth: usize) -> Workspace {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/root")).unwrap();
+        let mut path = PathBuf::from("/root");
+        for i in 0..depth {
+            path.push(format!("d{i}"));
+            fs.create_dir(&path).unwrap();
+        }
+        let mut ws = Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore));
+        // Expand the whole chain so every directory is visible in `flatten`.
+        ws.expand(ws.root_id()).unwrap();
+        let mut cur = ws.root_id();
+        for _ in 0..depth {
+            let next = match ws.get(cur).unwrap().children.clone() {
+                Children::Loaded(ids) if !ids.is_empty() => ids[0],
+                _ => break,
+            };
+            ws.expand(next).unwrap();
+            cur = next;
+        }
+        ws
+    }
+
+    #[test]
+    fn flatten_handles_deep_chain_without_recursion_overflow() {
+        // A long expanded directory chain must not overflow the stack: the
+        // iterative worklist walks it on the heap. We run `flatten` on a thread
+        // with a deliberately small (128 KiB) stack — the previous recursive
+        // `flatten_node` overflowed it at this depth, while the iterative version
+        // completes because its worklist lives on the heap. The small stack keeps
+        // the chain length modest (the in-memory provider's `read_dir` scan makes
+        // the expand-loop setup O(depth²); the walk itself is O(depth)).
+        let depth = 2_000;
+        let ws = seed_deep_chain(depth);
+
+        let handle = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || ws.flatten())
+            .expect("spawn flatten thread");
+        let rows = handle.join().expect("flatten must not overflow the stack");
+
+        assert_eq!(rows.len(), depth);
+        // Depth increases monotonically by 1 down the chain (pre-order, top-down).
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.depth as usize, i, "row {i} has wrong depth");
+            assert_eq!(row.name, format!("d{i}"));
+        }
+    }
+
     // ── GitignoreMatcher integration test ─────────────────────────────────────
 
     #[test]
@@ -1547,6 +1880,22 @@ mod tests {
             names.contains(&"src"),
             "src should be visible; got: {:?}",
             names
+        );
+    }
+
+    // ── GitignoreMatcher::new_with_error ──────────────────────────────────────
+
+    #[test]
+    fn gitignore_matcher_new_with_error_compiles_and_is_callable() {
+        // Pass a non-existent root — no .gitignore → no parse error.
+        let (matcher, err) = GitignoreMatcher::new_with_error(&std::path::PathBuf::from(
+            "/nonexistent/__lini_no_such_dir",
+        ));
+        let _ = matcher;
+        // A missing .gitignore is not an error per the ignore crate.
+        assert!(
+            err.is_none(),
+            "missing .gitignore must produce None, not an error"
         );
     }
 
@@ -2304,6 +2653,116 @@ mod tests {
             other => panic!("expected Loaded(empty) children for a file, got {other:?}"),
         }
     }
+
+    // ── Disk-seam child-name validation (defense-in-depth, spec A2) ────────────
+    //
+    // `child_path`/`rename` are the only place a raw `&str` becomes a disk path.
+    // They reject any name that is not a single, non-traversing path component so
+    // a caller that forgets the L5 `explorer::validate_name` pre-flight can never
+    // write outside the parent directory.
+
+    #[test]
+    fn create_file_rejects_separator_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        let err = ws
+            .create_file(root, "a/b")
+            .expect_err("separator must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn create_file_rejects_backslash_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        let err = ws
+            .create_file(root, "a\\b")
+            .expect_err("backslash must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn create_dir_rejects_dotdot_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        let err = ws
+            .create_dir(root, "..")
+            .expect_err("`..` must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn create_file_rejects_dot_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        let err = ws.create_file(root, ".").expect_err("`.` must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn create_file_rejects_empty_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        let err = ws
+            .create_file(root, "")
+            .expect_err("empty name must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn create_file_rejects_nul_and_absolute_names() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        assert!(matches!(
+            ws.create_file(root, "a\0b"),
+            Err(FsError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            ws.create_file(root, "/etc/passwd"),
+            Err(FsError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn create_dir_rejects_traversal_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        let err = ws
+            .create_dir(root, "../../etc/cron.d/x")
+            .expect_err("multi-component traversal must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn rename_rejects_traversal_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let child = ws.node_at_path(Path::new("/r/Cargo.toml")).unwrap();
+        let err = ws
+            .rename(child, "../escapee")
+            .expect_err("traversal must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn rename_rejects_separator_name() {
+        let (mut ws, _fs) = mutation_workspace();
+        let child = ws.node_at_path(Path::new("/r/Cargo.toml")).unwrap();
+        let err = ws
+            .rename(child, "sub/dir")
+            .expect_err("separator must be rejected");
+        assert!(matches!(err, FsError::InvalidPath(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn create_file_accepts_ordinary_and_hidden_names() {
+        let (mut ws, _fs) = mutation_workspace();
+        let root = ws.root_id();
+        // Ordinary and dotfile names are single components → accepted.
+        assert!(ws.create_file(root, "README.md").is_ok());
+        assert!(ws.create_file(root, ".gitignore").is_ok());
+        assert!(ws.node_at_path(Path::new("/r/README.md")).is_some());
+        assert!(ws.node_at_path(Path::new("/r/.gitignore")).is_some());
+    }
 }
 
 // ── Proptests ─────────────────────────────────────────────────────────────────
@@ -2357,6 +2816,40 @@ mod proptests {
             let _ = ws2.expand(ws2.root_id());
 
             assert_eq!(ws1.flatten(), ws2.flatten());
+        }
+
+        // ── expand_with_entries ≡ expand over arbitrary trees ─────────────────
+        //
+        // B5 equivalence: `expand_with_entries(id, read_dir(path))` must equal `expand(id)` for
+        // any tree. The off-thread explorer install reads the directory on a background executor
+        // and feeds the entries to `expand_with_entries`; this must be observationally identical
+        // to the inline `expand` for the same directory.
+
+        #[test]
+        fn expand_with_entries_equivalent_to_expand(
+            names in prop::collection::vec("[a-z][a-z0-9]{0,5}", 0..10usize),
+        ) {
+            let fs = build_fs("/r", &names);
+            let mut sync_ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs.clone()), Box::new(NoIgnore));
+            let mut split_ws = Workspace::open(PathBuf::from("/r"), Arc::new(fs.clone()), Box::new(NoIgnore));
+
+            // Reference path: inline read.
+            sync_ws.expand(sync_ws.root_id()).unwrap();
+
+            // Off-thread path: caller reads, then installs.
+            let root_path = split_ws.get(split_ws.root_id()).unwrap().path.clone();
+            let entries = split_ws.provider().read_dir(&root_path).unwrap();
+            split_ws.expand_with_entries(split_ws.root_id(), entries).unwrap();
+
+            assert_eq!(
+                sync_ws.flatten(),
+                split_ws.flatten(),
+                "expand_with_entries(read_dir) must equal expand for any tree"
+            );
+            assert_eq!(
+                sync_ws.is_expanded(sync_ws.root_id()),
+                split_ws.is_expanded(split_ws.root_id()),
+            );
         }
 
         // ── flatten sort: dirs-first, then case-insensitive ───────────────────
@@ -2444,12 +2937,15 @@ mod proptests {
 
             let rows = ws.flatten();
             let root = ws.get(ws.root_id()).unwrap();
-            let expected_len = match &root.children {
-                Children::Loaded(ids) => ids.len(),
-                Children::Unloaded => 0,
+            let expected: Vec<String> = match &root.children {
+                Children::Loaded(ids) => ids
+                    .iter()
+                    .filter_map(|id| ws.get(*id).map(|n| n.name.clone()))
+                    .collect(),
+                Children::Unloaded => Vec::new(),
             };
-
-            assert_eq!(rows.len(), expected_len);
+            let got: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
+            assert_eq!(got, expected, "flatten must yield exactly the root's children, in order");
         }
 
         // ── nav in-range: down from last is None, up from first is None ───────
@@ -2537,8 +3033,8 @@ mod proptests {
             let first_id = rows[0].id;
             ws.rename_node(first_id, PathBuf::from("/r/renamed_node"));
 
-            // NodeId is still the same value after rename.
-            assert_eq!(first_id.0, first_id.0); // tautology as type-level proof
+            // The SAME NodeId resolves to the node after rename (id is rename-stable).
+            assert_eq!(ws.node_at_path(Path::new("/r/renamed_node")), Some(first_id));
             let node = ws.get(first_id).unwrap();
             assert_eq!(node.name, "renamed_node");
         }
@@ -2727,6 +3223,50 @@ mod proptests {
                 rows2,
                 "incremental apply_events must equal fresh rebuild (full tuple compare)"
             );
+        }
+
+        // ── Disk-seam child-name validation: never escapes the parent ─────────
+        //
+        // Spec A2 (defense-in-depth): `child_path` is the only place a raw `&str`
+        // becomes a disk path. However adversarial the name (any printable char,
+        // including `/`, `\`, `..`, NUL via the broader category below), either
+        //   (a) it is rejected with `FsError::InvalidPath`, or
+        //   (b) it resolves to a single child *directly under the parent* — its
+        //       `.parent()` equals the original parent path, so it never escapes.
+        #[test]
+        fn child_path_never_escapes_parent(name in "\\PC{0,40}") {
+            let fs = InMemoryFs::new();
+            fs.create_dir(Path::new("/r")).unwrap();
+            let mut ws = Workspace::open(
+                PathBuf::from("/r"),
+                Arc::new(fs),
+                Box::new(NoIgnore),
+            );
+            ws.expand(ws.root_id()).unwrap();
+            let root = ws.root_id();
+            let parent_path = ws.get(root).unwrap().path.clone();
+
+            match ws.child_path(root, &name) {
+                Ok(p) => {
+                    // The load-bearing security invariant: an accepted name always
+                    // resolves to a direct child of the parent, so it can never
+                    // escape the workspace root. (A legal single-component filename
+                    // may still *contain* the substring "..", e.g. "..foo" — that
+                    // does not traverse, hence we assert on the parent, not the text.)
+                    prop_assert_eq!(p.parent(), Some(parent_path.as_path()));
+                    prop_assert_eq!(
+                        Path::new(&name).components().count(),
+                        1,
+                        "accepted name must be a single component"
+                    );
+                    // And it is never the traversal component itself.
+                    prop_assert!(name != "." && name != "..");
+                }
+                Err(e) => {
+                    // Rejected ⇒ must be the typed, non-bypassable backstop.
+                    prop_assert!(matches!(e, FsError::InvalidPath(_)), "got {e:?}");
+                }
+            }
         }
     }
 }

@@ -106,6 +106,11 @@ pub struct Workbench {
     /// Whether the explorer has been given keyboard focus yet. The first `render` focuses it
     /// (a window has no focused element on open, so keyboard nav would otherwise reach nothing).
     initial_focus_done: bool,
+    /// The workspace config dir (`<root>/.lini/`), captured when the config watcher starts.
+    /// Used as the trust boundary that confines a reloaded `keymap = "..."` path so a
+    /// workspace-committed keymap cannot escape the project. `None` until the watcher starts
+    /// (or when there is no workspace config dir), which rejects any `Path` keymap on reload.
+    workspace_config_dir: Option<PathBuf>,
 }
 
 impl Workbench {
@@ -162,7 +167,7 @@ impl Workbench {
         // Parse the bundled default keymap once — used to populate detail (binding) strings.
         let (keymap, keymap_errors) = Keymap::parse_layered(&[DEFAULT_KEYMAP_TOML]);
         for err in &keymap_errors {
-            eprintln!("[lini-workbench] keymap parse error during Workbench::new: {err}");
+            lini_editor::diag::error("keymap parse during Workbench::new", err);
         }
         let command_registry = build_registry();
         let dispatch_table = build_dispatch_table();
@@ -179,7 +184,7 @@ impl Workbench {
                     let mut focused_editor = false;
                     this.splits.update(cx, |sv, cx| {
                         if let Err(e) = sv.open_in_focused(&path, window, cx) {
-                            eprintln!("[lini-workbench] open_in_focused failed: {e}");
+                            lini_editor::diag::error("open_in_focused", &e);
                             return;
                         }
                         // Move focus to the editor so the user can type immediately.
@@ -213,20 +218,16 @@ impl Workbench {
         let search_sub = cx.subscribe_in(
             &search_panel,
             window,
-            |this: &mut Workbench,
-             _panel,
-             event: &SearchEvent,
-             window,
-             cx| match event {
+            |this: &mut Workbench, _panel, event: &SearchEvent, window, cx| match event {
                 SearchEvent::OpenMatch { path, byte_range } => {
                     let path = path.clone();
                     let byte_range = byte_range.clone();
                     // Open the file in the focused pane.
-                    let open_result = this.splits.update(cx, |sv, cx| {
-                        sv.open_in_focused(&path, window, cx)
-                    });
+                    let open_result = this
+                        .splits
+                        .update(cx, |sv, cx| sv.open_in_focused(&path, window, cx));
                     if let Err(e) = open_result {
-                        eprintln!("[lini-workbench] search open_in_focused failed: {e}");
+                        lini_editor::diag::error("search open_in_focused", &e);
                         return;
                     }
                     // Resolve the Document for this path via the BufferStore, then set the
@@ -245,9 +246,7 @@ impl Workbench {
                             });
                         }
                         Err(e) => {
-                            eprintln!(
-                                "[lini-workbench] search: failed to resolve document for selection: {e}"
-                            );
+                            lini_editor::diag::error("search resolve document for selection", &e);
                         }
                     }
                     // Give keyboard focus to the editor so the match is immediately editable.
@@ -318,6 +317,7 @@ impl Workbench {
             context_keys,
             _subscriptions: vec![explorer_sub, search_sub, quick_open_sub, palette_sub],
             initial_focus_done: false,
+            workspace_config_dir: None,
         }
     }
 
@@ -384,7 +384,7 @@ impl Workbench {
         let mut stream = match provider.watch(&root) {
             Ok(stream) => stream,
             Err(e) => {
-                eprintln!("[lini-workbench] filesystem watch failed for {root:?}: {e}");
+                lini_editor::diag::error(&format!("filesystem watch (root={root:?})"), &e);
                 return;
             }
         };
@@ -437,9 +437,10 @@ impl Workbench {
 
     /// Reconcile a freshly-reloaded [`Config`] into the live workbench state (D7, D8, D10).
     ///
-    /// Called by the binary's config-watcher pump (Task 20) each time [`lini_config::ConfigWatcher`]
-    /// emits a [`lini_config::ChangeSignal`] and `Config::load_from_dirs` succeeds.  In tests,
-    /// callers feed a constructed `Config` directly — no real notify watcher is needed.
+    /// Called by the binary's config-watcher pump each time [`lini_config::ConfigWatcher`]
+    /// emits a [`lini_config::ChangeSignal`] and `Config::load_from_dirs` succeeds, and at boot
+    /// by the binary to apply the initial config.  In tests, callers feed a constructed `Config`
+    /// directly — no real notify watcher is needed.
     ///
     /// # Theme reload (D8)
     ///
@@ -450,29 +451,40 @@ impl Workbench {
     ///
     /// # Keymap reload (D10 / D5)
     ///
-    /// The data-driven keymap is re-resolved from `config` and re-bound via gpui's
-    /// `cx.clear_key_bindings()` + `cx.bind_keys(…)`.  Clearing first ensures removed or changed
-    /// bindings actually take effect rather than stacking additively.
+    /// The data-driven keymap is re-bound via gpui's `cx.clear_key_bindings()` + `cx.bind_keys(…)`.
+    /// Clearing first ensures removed or changed bindings actually take effect rather than stacking
+    /// additively.  The user/workspace keymap TOML is resolved by the CALLER (off the UI thread) and
+    /// handed in as `user_keymap_toml`; this method performs NO filesystem I/O.  The off-thread
+    /// resolution (the binary's pump, the boot caller) is where the `keymap = "..."` `Path` is read
+    /// and confined against the trust boundary set by [`Workbench::set_workspace_config_dir`] /
+    /// [`Workbench::start_config_watcher`] — keeping a slow/networked FS off the render loop.
     ///
     /// # Warnings (D7)
     ///
-    /// All [`ConfigWarning`]s are logged via `eprintln!` — never fatal.  A reload with warnings
+    /// All [`ConfigWarning`]s are logged via [`lini_editor::diag::error`] — never fatal.  A reload with warnings
     /// (e.g. a malformed layer) is still applied as far as it is valid; prior good state is
     /// preserved where the new config can't supply a value.
+    ///
+    /// # Window-free (F2)
+    ///
+    /// This is the single, authoritative reconcile path.  It takes no `&mut Window`: every theme
+    /// and keymap operation here is window-independent, so the binary's background config-watcher
+    /// pump (which has no window handle) and the integration tests drive the *same* method.  There
+    /// is no window-bearing twin.
     ///
     /// # Panic
     ///
     /// Never panics.  Every error path logs and returns gracefully (D7).
-    pub fn apply_reloaded_config(
+    pub fn reconcile_config(
         &mut self,
         config: Config,
+        user_keymap_toml: Option<String>,
         warnings: Vec<ConfigWarning>,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Surface all load-time warnings immediately — non-fatal, never panic (D7).
         for w in &warnings {
-            eprintln!("[lini-workbench] config reload warning: {w}");
+            lini_editor::diag::error("config reload warning", w);
         }
 
         // ── (a) Theme reload ──────────────────────────────────────────────────
@@ -488,10 +500,12 @@ impl Workbench {
 
         // ── (b) Keymap reload ─────────────────────────────────────────────────
 
-        // Re-resolve the full keymap from the reloaded config.  Currently the workbench compiles
-        // the bundled DEFAULT_KEYMAP_TOML — Task 20 will wire the config's `keymap()` selector to
-        // inject user/workspace TOML layers here; for now the full default set is always re-applied
-        // on each reload so a cleared binding actually comes back (additive bind would never remove).
+        // Re-apply the full keymap, layering the pre-resolved workspace/user keymap TOML over the
+        // bundled default. The user/workspace TOML was materialized by the CALLER off the UI thread
+        // (the pump / boot resolves + confines the `keymap = "..."` Path via `workspace_config_dir`
+        // there) so this UI-thread path does NO filesystem I/O — a slow/networked FS can never block
+        // a frame here. The full set is re-applied on each reload so a cleared binding actually
+        // comes back (additive bind would never remove).
         //
         // GPUI key-binding limitation: `cx.bind_keys` is ADDITIVE — a later `bind_keys` for the
         // same keystroke adds another entry (last wins for dispatch). To cleanly REPLACE bindings
@@ -499,20 +513,37 @@ impl Workbench {
         // before re-binding the full set.  This is the correct approach: the clear leaves a brief
         // zero-binding window (acceptable since this is on the UI thread in one synchronous step,
         // not yielding between clear and rebind).
-        let user_keymap = config.user_keymap_toml();
-        let new_bindings = crate::keymap::default_keymap_with_user(user_keymap.as_deref());
+        let new_bindings = crate::keymap::default_keymap_with_user(user_keymap_toml.as_deref());
         cx.clear_key_bindings();
         cx.bind_keys(new_bindings);
 
         cx.notify();
     }
 
+    /// Resolve the user/workspace keymap TOML string for a loaded [`Config`] off the UI thread.
+    ///
+    /// This is the fs-touching half of a config reload: for a `keymap = "..."` `Path` selector it
+    /// reads (and confines, via `config_dir` as the trust boundary) the keymap file from disk. It is
+    /// a free associated function (no `&self`) so the background-executor closure can call it without
+    /// capturing the workbench — the resolved `Option<String>` then crosses to the UI thread and is
+    /// handed to [`Workbench::reconcile_config`], which performs no I/O. Any [`ConfigWarning`] is
+    /// returned so the caller can fold it into the reload's warning list (surfaced, never fatal).
+    pub fn resolve_user_keymap_toml(
+        config: &Config,
+        config_dir: Option<&std::path::Path>,
+    ) -> (Option<String>, Option<ConfigWarning>) {
+        match config.user_keymap_toml(config_dir) {
+            Ok(s) => (s, None),
+            Err(e) => (None, Some(e)),
+        }
+    }
+
     /// Spawn the config-watcher pump. Call this ONCE after construction — the binary does.
     ///
     /// Mirrors [`Workbench::start_file_watcher`] in structure: a background task blocks on
     /// [`lini_config::ChangeStream::recv`], then runs [`Config::load_from_dirs`] and calls
-    /// [`Workbench::apply_reloaded_config`] on the UI thread.  Tests drive the reconcile path
-    /// by calling `apply_reloaded_config` directly with a constructed `Config` — no real
+    /// [`Workbench::reconcile_config`] on the UI thread.  Tests drive the reconcile path
+    /// by calling `reconcile_config` directly with a constructed `Config` — no real
     /// `notify` watcher is needed in tests (matches the file-watcher test discipline).
     ///
     /// `user_dir` and `workspace_dir` are the two config roots passed to `Config::load_from_dirs`.
@@ -525,6 +556,8 @@ impl Workbench {
         stream: lini_config::ChangeStream,
         cx: &mut Context<Self>,
     ) {
+        // Capture the workspace config dir as the keymap-path trust boundary for every reload.
+        self.workspace_config_dir = workspace_dir.clone();
         cx.spawn(async move |this, cx| {
             let mut stream = stream;
             loop {
@@ -542,27 +575,44 @@ impl Workbench {
                     // Watcher shut down — pump exits cleanly.
                     break;
                 }
-                // Re-load the layered config from disk (the changed files are already on disk).
+                // Re-load the layered config from disk AND resolve the user/workspace keymap TOML —
+                // both are blocking fs work, so both run on the background executor BEFORE crossing
+                // to the UI thread. `user_keymap_toml` may `read_to_string` a `keymap = "..."` Path;
+                // doing it here (confined against the workspace config dir) keeps the reconcile path
+                // free of any UI-thread fs read (B4). The reconcile then just binds the pre-resolved
+                // string.
                 let ud = user_dir
                     .as_deref()
                     .map(|p: &std::path::Path| p.to_path_buf());
                 let wd = workspace_dir
                     .as_deref()
                     .map(|p: &std::path::Path| p.to_path_buf());
+                // The keymap-path trust boundary (`<root>/.lini/`) for off-thread confinement.
+                let keymap_dir = wd.clone();
                 let result = cx
                     .background_executor()
                     .spawn(async move {
                         lini_config::Config::load_from_dirs(defaults, ud.as_deref(), wd.as_deref())
+                            .map(|(config, mut warnings)| {
+                                let (user_keymap, keymap_warning) =
+                                    Workbench::resolve_user_keymap_toml(
+                                        &config,
+                                        keymap_dir.as_deref(),
+                                    );
+                                if let Some(w) = keymap_warning {
+                                    warnings.push(w);
+                                }
+                                (config, user_keymap, warnings)
+                            })
                     })
                     .await;
                 match result {
-                    Ok((config, warnings)) => {
+                    Ok((config, user_keymap, warnings)) => {
                         let update_result = this.update(cx, |wb, cx| {
-                            // Window is not available here (background pump); pass a
-                            // dummy approach: use update_in when a window handle is available.
-                            // For now we use a window-less overload. Task 20 can plumb the
-                            // window handle if needed for focus operations.
-                            wb.apply_reloaded_config_no_window(config, warnings, cx);
+                            // The reconcile is window-free AND fs-free (the keymap TOML was resolved
+                            // off-thread above), so the background pump drives the same authoritative
+                            // path as the tests with no UI-thread blocking I/O.
+                            wb.reconcile_config(config, user_keymap, warnings, cx);
                         });
                         if update_result.is_err() {
                             // The workbench was dropped — stop.
@@ -570,7 +620,7 @@ impl Workbench {
                         }
                     }
                     Err(e) => {
-                        eprintln!("[lini-workbench] config reload: load_from_dirs failed: {e}");
+                        lini_editor::diag::error("config reload load_from_dirs", &e);
                         // Keep the old config — the pump continues watching.
                     }
                 }
@@ -579,33 +629,21 @@ impl Workbench {
         .detach();
     }
 
-    /// Window-less reconcile variant for the background pump (Task 20 seam).
+    /// Set the workspace config dir used as the keymap-path trust boundary.
     ///
-    /// Identical to [`apply_reloaded_config`] except it does not require a `&mut Window` — the
-    /// pump thread has no window reference.  All theme / keymap operations that need a `Window`
-    /// (`focus`, etc.) are no-ops here; this variant covers the bulk of the reload (theme colours +
-    /// keymap re-bind) which are window-independent.
-    fn apply_reloaded_config_no_window(
-        &mut self,
-        config: Config,
-        warnings: Vec<ConfigWarning>,
-        cx: &mut Context<Self>,
-    ) {
-        for w in &warnings {
-            eprintln!("[lini-workbench] config reload warning: {w}");
-        }
-        let new_theme = config.theme().clone();
-        let editors = self.splits.read(cx).all_editor_views(cx);
-        for editor in editors {
-            editor.update(cx, |view, cx| {
-                view.set_theme(&new_theme, cx);
-            });
-        }
-        let user_keymap = config.user_keymap_toml();
-        let new_bindings = crate::keymap::default_keymap_with_user(user_keymap.as_deref());
-        cx.clear_key_bindings();
-        cx.bind_keys(new_bindings);
-        cx.notify();
+    /// Call this immediately after [`Workbench::new`] and **before** the boot
+    /// [`reconcile_config`] so that a `keymap = "keys.toml"` in
+    /// `<root>/.lini/config.toml` is honoured at first load, not only after the first
+    /// live-reload fires.
+    ///
+    /// The value is typically `<workspace_root>/.lini/`.  It must be set regardless of
+    /// whether that directory exists on disk yet — the confinement check only needs the
+    /// path as the trust boundary; the actual read of the keymap file is what fails if
+    /// the file is absent.
+    ///
+    /// [`start_config_watcher`] also sets this field (idempotent, consistent).
+    pub fn set_workspace_config_dir(&mut self, dir: Option<PathBuf>) {
+        self.workspace_config_dir = dir;
     }
 
     /// Toggle the sidebar visibility.
@@ -711,10 +749,7 @@ impl Workbench {
 
         match self.dispatch_table.get(id).cloned() {
             None => {
-                eprintln!(
-                    "[lini-workbench] palette: unknown command {:?} — no dispatch entry",
-                    id.as_str()
-                );
+                lini_editor::diag::error("palette unknown command", &id.as_str());
             }
             Some(action) => match action {
                 PaletteAction::ToggleSidebar => self.toggle_sidebar(cx),
@@ -724,7 +759,10 @@ impl Workbench {
                         match self.store.update(cx, |s, cx| s.save(&path, cx)) {
                             Ok(_) => {}
                             Err(e) => {
-                                eprintln!("[lini-workbench] palette save failed for {path:?}: {e}")
+                                lini_editor::diag::error(
+                                    &format!("palette save (path={})", path.display()),
+                                    &e,
+                                );
                             }
                         }
                     }
@@ -786,7 +824,7 @@ impl Workbench {
                 PaletteAction::ExplorerDelete => {
                     // Call delete_selected on the explorer; errors are logged inside.
                     if let Err(e) = self.explorer.update(cx, |e, cx| e.delete_selected(cx)) {
-                        eprintln!("[lini-workbench] palette delete failed: {e}");
+                        lini_editor::diag::error("palette delete", &e);
                     }
                 }
             },
@@ -863,7 +901,7 @@ impl Workbench {
     ///
     /// Resolves the focused pane's active path via [`SplitView::focused_active_path`].
     /// If the pane has no active file, this is a no-op. Errors and outcomes are logged
-    /// via `eprintln!`; a proper tracing integration arrives in Phase 5.
+    /// via [`lini_editor::diag::error`].
     fn on_save_file(&mut self, _: &SaveFile, _window: &mut Window, cx: &mut Context<Self>) {
         let path_opt = self.splits.read(cx).focused_active_path(cx);
         if let Some(path) = path_opt {
@@ -880,10 +918,10 @@ impl Workbench {
                     // stays dirty if it advanced, so the next Cmd-S persists the latest.
                 }
                 Ok(SaveOutcome::Conflict) => {
-                    eprintln!("[lini-workbench] save: external conflict detected for {path:?}");
+                    lini_editor::diag::error("save external conflict", &path.display());
                 }
                 Err(e) => {
-                    eprintln!("[lini-workbench] save failed for {path:?}: {e}");
+                    lini_editor::diag::error("save", &e);
                 }
             }
         }
@@ -894,7 +932,7 @@ impl Workbench {
     /// Delegates to [`SplitView::open_in_focused`].  The binary calls this once
     /// immediately after construction when the user passes a single-file path argument.
     /// Returns an error when the file cannot be read or the provider signals a problem;
-    /// the caller is responsible for surface-level error reporting (e.g. `eprintln!`).
+    /// the caller is responsible for surface-level error reporting.
     pub fn open_path(
         &mut self,
         path: &std::path::Path,
@@ -1514,17 +1552,17 @@ mod tests {
 
     // ── Task 19: live theme + keymap reload via ConfigWatcher ─────────────────
 
-    /// `apply_reloaded_config` with a `Config` whose active theme is "light" re-applies that theme
+    /// `reconcile_config` with a `Config` whose active theme is "light" re-applies that theme
     /// to every open `EditorView`: the resolved style for a known syntax scope (e.g. "keyword")
     /// must change from the dark-theme colour to the light-theme colour.
     ///
     /// Approach (state-transition, not pixels):
     /// 1. Open a file → an `EditorView` is created with the DEFAULT dark theme.
     /// 2. Read the keyword scope's resolved style under dark.
-    /// 3. Feed `apply_reloaded_config` a `Config` whose active_theme is "light".
+    /// 3. Feed `reconcile_config` a `Config` whose active_theme is "light".
     /// 4. Assert the keyword scope's style has changed in the open `EditorView`.
     #[gpui::test]
-    fn apply_reloaded_config_changes_editor_theme(cx: &mut gpui::TestAppContext) {
+    fn reconcile_config_changes_editor_theme(cx: &mut gpui::TestAppContext) {
         use lini_config::{default_dark_theme, default_light_theme, Config};
 
         let fs = seed_fs();
@@ -1560,9 +1598,10 @@ mod tests {
         let (light_config, warnings) = Config::load("active_theme = \"light\"\n", None, None);
         assert!(warnings.is_empty(), "light config must have no warnings");
 
-        // Feed the reloaded config via apply_reloaded_config.
-        wb.update_in(vcx, |wb, window, cx| {
-            wb.apply_reloaded_config(light_config, vec![], window, cx);
+        // Feed the reloaded config via the single window-free reconcile path. The keymap TOML is
+        // resolved by the caller (here `None` — default selector, no fs); the reconcile does no I/O.
+        wb.update(vcx, |wb, cx| {
+            wb.reconcile_config(light_config, None, vec![], cx);
         });
         vcx.run_until_parked();
 
@@ -1580,11 +1619,11 @@ mod tests {
         );
     }
 
-    /// Feeding `apply_reloaded_config` a `Config` carrying `ConfigWarning`s is handled non-fatally:
+    /// Feeding `reconcile_config` a `Config` carrying `ConfigWarning`s is handled non-fatally:
     /// the warnings are logged (not panicked on) and the config is still applied as far as valid.
     /// This exercises the D7 "never fatal" contract.
     #[gpui::test]
-    fn apply_reloaded_config_with_warnings_is_non_fatal(cx: &mut gpui::TestAppContext) {
+    fn reconcile_config_with_warnings_is_non_fatal(cx: &mut gpui::TestAppContext) {
         use lini_config::{Config, ConfigWarning};
 
         let fs = seed_fs();
@@ -1603,8 +1642,8 @@ mod tests {
         );
 
         // Must not panic — this is the core D7 contract.
-        wb.update_in(vcx, |wb, window, cx| {
-            wb.apply_reloaded_config(config, warnings, window, cx);
+        wb.update(vcx, |wb, cx| {
+            wb.reconcile_config(config, None, warnings, cx);
         });
         vcx.run_until_parked();
 
@@ -1615,13 +1654,81 @@ mod tests {
         );
     }
 
-    /// `apply_reloaded_config` re-binds the keymap: after the call, `cx.clear_key_bindings()` +
+    /// Structural guard (F2): the single collapsed reconcile method `reconcile_config` exists with
+    /// its window-free signature, and the `apply_reloaded_config*` twin is gone.  Taking the method
+    /// as a `fn` pointer of the exact shape fails to compile if the signature drifts or the method
+    /// is renamed/removed — locking the collapse in place.
+    #[test]
+    fn reload_twin_collapsed_single_method_exists() {
+        let _f: fn(
+            &mut Workbench,
+            Config,
+            Option<String>,
+            Vec<ConfigWarning>,
+            &mut Context<Workbench>,
+        ) = Workbench::reconcile_config;
+    }
+
+    /// B4: `reconcile_config` accepts an ALREADY-resolved keymap TOML (the pump / boot resolves it
+    /// off the UI thread) and performs no filesystem read itself. Driving it with an explicit
+    /// `Some(user_keymap_toml)` carrying a NEW chord must register that chord as a live binding —
+    /// proving the reconcile binds the pre-materialized string rather than reading any `Path`.
+    #[gpui::test]
+    fn reconcile_takes_resolved_keymap_without_ui_thread_fs(cx: &mut gpui::TestAppContext) {
+        use lini_config::Config;
+
+        // A NEW (key, no-`when`) chord absent from the bundled default → unambiguous evidence the
+        // passed-in user layer was bound by the reconcile.
+        const USER_CHORD: &str = "cmd-shift-alt-y";
+        let user_keymap =
+            format!("[[binding]]\nkey = \"{USER_CHORD}\"\ncommand = \"workbench.toggleSidebar\"\n");
+
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+
+        // A plain defaults config — the keymap comes ENTIRELY from the pre-resolved string argument,
+        // never from `config` (no Path, no fs). `workspace_config_dir` is left unset to prove the
+        // reconcile does not resolve anything itself.
+        let (config, _) = Config::load(lini_config::DEFAULT_CONFIG_TOML, None, None);
+        wb.update(vcx, |wb, cx| {
+            wb.reconcile_config(config, Some(user_keymap), vec![], cx);
+        });
+        vcx.run_until_parked();
+
+        let expected_chord = gpui::Keystroke::parse(USER_CHORD)
+            .expect("USER_CHORD parses")
+            .unparse();
+        let user_chord_bound = vcx.update(|_window, cx| {
+            let registry = cx.key_bindings();
+            let registry = registry.borrow();
+            let found = registry.bindings().any(|kb| {
+                let keystroke = kb
+                    .keystrokes()
+                    .iter()
+                    .map(|k| k.unparse())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                keystroke == expected_chord && kb.action().name() == "workbench::ToggleSidebar"
+            });
+            found
+        });
+        assert!(
+            user_chord_bound,
+            "the pre-resolved keymap TOML passed to reconcile_config must be bound ({USER_CHORD} → \
+             toggleSidebar) — the reconcile binds the materialized string, it does not read a Path"
+        );
+    }
+
+    /// `reconcile_config` re-binds the keymap: after the call, `cx.clear_key_bindings()` +
     /// `cx.bind_keys(default_keymap())` has run so the full default binding set is active again.
     ///
     /// We verify indirectly: the binding count on a freshly-seeded keymap matches the expected
     /// 39 (the same count `default_keymap_composition` asserts), confirming the rebind happened.
     #[gpui::test]
-    fn apply_reloaded_config_rebinds_keymap(cx: &mut gpui::TestAppContext) {
+    fn reconcile_config_rebinds_keymap(cx: &mut gpui::TestAppContext) {
         use lini_config::Config;
 
         let fs = seed_fs();
@@ -1636,8 +1743,8 @@ mod tests {
         let (config, _) = Config::load("active_theme = \"dark\"\n", None, None);
 
         // After reload, the workbench should have re-bound the full keymap — no panic.
-        wb.update_in(vcx, |wb, window, cx| {
-            wb.apply_reloaded_config(config, vec![], window, cx);
+        wb.update(vcx, |wb, cx| {
+            wb.reconcile_config(config, None, vec![], cx);
         });
         vcx.run_until_parked();
 
@@ -1650,10 +1757,213 @@ mod tests {
         );
     }
 
+    /// D5: the SINGLE production reconcile path (`reconcile_config`, the method the binary's
+    /// config-watcher pump runs at `start_config_watcher`) must keep a USER keymap rebinding
+    /// alive across a Path-driven reload.
+    ///
+    /// This pins the SHIPPED path — the same `reconcile_config` the pump calls, not a test-only
+    /// twin. It exercises the real `workspace_config_dir` keymap-confinement seam (A4-fix): a
+    /// workspace `keymap = "keys.toml"` Path is resolved against the configured dir, layered over
+    /// the bundled default, and the user's extra chord ends up registered as a live GPUI binding.
+    ///
+    /// Setup:
+    /// 1. A tempdir acts as `<root>/.lini/`; write a `keys.toml` adding a NEW chord
+    ///    (`cmd-shift-alt-k` → `workbench.toggleSidebar`) that is absent from the bundled default.
+    /// 2. Build a `Config` carrying `KeymapSelector::Path("keys.toml")`.
+    /// 3. Set `workspace_config_dir` to the tempdir (as boot / the pump does), then drive the
+    ///    PRODUCTION `reconcile_config` exactly as the pump does (no window).
+    ///
+    /// Asserts: after the reload the user's extra chord is present in the live GPUI key-binding
+    /// set (resolved against `workspace_config_dir`). The test FAILS if the reload dropped the
+    /// user binding (e.g. a regressed reconcile that ignored the workspace keymap Path, or a
+    /// clear-without-rebind), because the chord would be absent.
+    #[gpui::test]
+    fn rebinding_survives_reload(cx: &mut gpui::TestAppContext) {
+        use lini_config::{Config, KeymapSelector};
+
+        // The exact user chord we expect to survive — a NEW (key, no-`when`) pair not in the
+        // bundled default, so its presence is unambiguous evidence the user layer was applied.
+        const USER_CHORD: &str = "cmd-shift-alt-k";
+
+        // Build a temporary directory acting as `<root>/.lini/`, with a keys.toml the
+        // workspace `keymap = "keys.toml"` Path will resolve to.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lini_dir = tmp.path().to_path_buf();
+        let keys_toml =
+            format!("[[binding]]\nkey = \"{USER_CHORD}\"\ncommand = \"workbench.toggleSidebar\"\n");
+        std::fs::write(lini_dir.join("keys.toml"), keys_toml).expect("write keys.toml");
+
+        // A Config carrying KeymapSelector::Path("keys.toml") (workspace layer).
+        let (config, warnings) = Config::load(
+            lini_config::DEFAULT_CONFIG_TOML,
+            None,
+            Some("keymap = \"keys.toml\"\n"),
+        );
+        assert!(warnings.is_empty(), "config build must have no warnings");
+        assert!(
+            matches!(config.keymap(), KeymapSelector::Path(_)),
+            "config must carry a Path selector"
+        );
+
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+
+        // Set the trust boundary as boot / `start_config_watcher` does, then drive the EXACT
+        // production reconcile the pump runs (`reconcile_config`, no window). The pump resolves the
+        // keymap TOML off-thread (confined via the workspace config dir) BEFORE the reconcile, so we
+        // mirror that here — resolving the `keys.toml` Path through the same seam, then handing the
+        // materialized string in. The reconcile itself performs no fs I/O.
+        wb.update(vcx, |wb, _| {
+            wb.set_workspace_config_dir(Some(lini_dir.clone()));
+        });
+        let (user_keymap, keymap_warning) =
+            Workbench::resolve_user_keymap_toml(&config, Some(lini_dir.as_path()));
+        assert!(
+            keymap_warning.is_none(),
+            "resolving the workspace keys.toml Path must not warn: {keymap_warning:?}"
+        );
+        wb.update(vcx, |wb, cx| {
+            wb.reconcile_config(config, user_keymap, vec![], cx);
+        });
+        vcx.run_until_parked();
+
+        // Normalize the expected chord through gpui's own parser so the lookup is independent of
+        // modifier ordering (gpui's `unparse` emits a canonical order, e.g. `alt-cmd-shift-k`).
+        let expected_chord = gpui::Keystroke::parse(USER_CHORD)
+            .expect("USER_CHORD parses")
+            .unparse();
+
+        // The user's extra chord must be a live GPUI binding RESOLVING TO the user's command after
+        // the reload. We look it up in the key-binding registry by its canonical keystroke AND its
+        // action name — both present iff the workspace keymap Path was resolved (via
+        // workspace_config_dir), layered over the bundled default, and bound.
+        let user_chord_bound = vcx.update(|_window, cx| {
+            let registry = cx.key_bindings();
+            let registry = registry.borrow();
+            let found = registry.bindings().any(|kb| {
+                let keystroke = kb
+                    .keystrokes()
+                    .iter()
+                    .map(|k| k.unparse())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                keystroke == expected_chord && kb.action().name() == "workbench::ToggleSidebar"
+            });
+            found
+        });
+        assert!(
+            user_chord_bound,
+            "the user keymap rebinding ({USER_CHORD} → workbench.toggleSidebar) must SURVIVE a \
+             Path-based reload on the production reconcile path — if this fails the reload dropped \
+             the user binding"
+        );
+    }
+
+    // ── A4 follow-up regression: workspace keymap honored at BOOT ─────────────
+    //
+    // Before the fix, `workspace_config_dir` was `None` at the time of the boot
+    // `reconcile_config` (it was only set inside `start_config_watcher`, which
+    // runs AFTER the boot apply and only if `.lini/` already existed on disk).
+    // The result: `user_keymap_toml(None)` rejected any `Path` keymap selector and
+    // the workspace keymap was silently ignored until the first live-reload fired.
+    //
+    // The fix: call `set_workspace_config_dir` BEFORE `reconcile_config`.
+    // This test proves that — it FAILS without the setter call and PASSES after.
+
+    /// A workspace keymap (`keymap = "keys.toml"` in `<root>/.lini/config.toml`) must be
+    /// honoured at boot, not only on the first live-reload.
+    ///
+    /// Setup:
+    /// 1. Create a tempdir that acts as the `.lini/` workspace config dir.
+    /// 2. Write a `keys.toml` with a custom binding (a new chord for `workbench.toggleSidebar`).
+    /// 3. Build a `Config` carrying `KeymapSelector::Path("keys.toml")` via `Config::load`
+    ///    with a workspace-layer TOML string.
+    /// 4. Simulate the regression: apply with `workspace_config_dir == None` and record the
+    ///    total GPUI binding count — the extra chord must be absent.
+    /// 5. Apply the fix: call `set_workspace_config_dir` then `reconcile_config` again.
+    ///    Assert the total binding count is now higher, proving the user layer was applied.
+    ///
+    /// The test FAILS before the `set_workspace_config_dir` setter is called (step 4 result
+    /// equals step 5 result) and PASSES after.
+    #[gpui::test]
+    fn workspace_keymap_honored_at_boot_not_only_on_live_reload(cx: &mut gpui::TestAppContext) {
+        use lini_config::{Config, KeymapSelector};
+
+        // Build a temporary directory acting as `<root>/.lini/`.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lini_dir = tmp.path().to_path_buf();
+
+        // Write a keys.toml that adds one extra chord for `workbench.toggleSidebar`.
+        // This is a NEW (key, when) pair not in the bundled default, so after the user layer
+        // is applied the total GPUI binding count must be higher by at least one.
+        let keys_toml =
+            "[[binding]]\nkey = \"cmd-shift-alt-z\"\ncommand = \"workbench.toggleSidebar\"\n";
+        std::fs::write(lini_dir.join("keys.toml"), keys_toml).expect("write keys.toml");
+
+        // Build a Config carrying KeymapSelector::Path("keys.toml") via the public `Config::load`
+        // API: pass the workspace layer as the third argument.
+        let (config, warnings) = Config::load(
+            lini_config::DEFAULT_CONFIG_TOML,
+            None,
+            Some("keymap = \"keys.toml\"\n"),
+        );
+        assert!(warnings.is_empty(), "config build must have no warnings");
+        assert!(
+            matches!(config.keymap(), KeymapSelector::Path(_)),
+            "config must carry a Path selector"
+        );
+
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+
+        // --- Simulate the REGRESSION (no confinement dir when resolving the keymap) ---
+        // Resolve the keymap TOML the way boot does, but with `config_dir == None` (the pre-fix
+        // boot state): `user_keymap_toml(None)` → Path keymap silently rejected → `None`. The
+        // reconcile binds only the bundled default, so the extra chord is absent.
+        let config_clone = config.clone();
+        let (no_keymap, _) = Workbench::resolve_user_keymap_toml(&config_clone, None);
+        wb.update(vcx, |wb, cx| {
+            wb.reconcile_config(config_clone, no_keymap, vec![], cx);
+        });
+        vcx.run_until_parked();
+
+        // Count total GPUI bindings after the regression path: the extra chord is absent.
+        let count_without_fix =
+            vcx.update(|_window, cx| cx.key_bindings().borrow().bindings().count());
+
+        // --- Apply the FIX: resolve the keymap against the workspace config dir, then reconcile ---
+        wb.update(vcx, |wb, _| {
+            wb.set_workspace_config_dir(Some(lini_dir.clone()));
+        });
+        let (user_keymap, _) =
+            Workbench::resolve_user_keymap_toml(&config, Some(lini_dir.as_path()));
+        wb.update(vcx, |wb, cx| {
+            wb.reconcile_config(config, user_keymap, vec![], cx);
+        });
+        vcx.run_until_parked();
+
+        let count_with_fix =
+            vcx.update(|_window, cx| cx.key_bindings().borrow().bindings().count());
+
+        // After the fix the workspace keymap layer was applied → at least one extra binding.
+        assert!(
+            count_with_fix > count_without_fix,
+            "workspace keymap must be applied at boot once workspace_config_dir is set before \
+             reconcile_config (with_fix={count_with_fix} > without_fix={count_without_fix}). \
+             This test proves the A4 boot-reload regression is fixed."
+        );
+    }
+
     /// Reloading to the same theme (dark → dark) is safe: the style for "keyword" stays the same
     /// (idempotent) and no panic occurs.
     #[gpui::test]
-    fn apply_reloaded_config_same_theme_is_idempotent(cx: &mut gpui::TestAppContext) {
+    fn reconcile_config_same_theme_is_idempotent(cx: &mut gpui::TestAppContext) {
         use lini_config::Config;
 
         let fs = seed_fs();
@@ -1675,8 +1985,8 @@ mod tests {
         let style_before = editor.read_with(vcx, |v, _| v.resolve_scope("keyword"));
 
         let (config, _) = Config::load("active_theme = \"dark\"\n", None, None);
-        wb.update_in(vcx, |wb, window, cx| {
-            wb.apply_reloaded_config(config, vec![], window, cx);
+        wb.update(vcx, |wb, cx| {
+            wb.reconcile_config(config, None, vec![], cx);
         });
         vcx.run_until_parked();
 

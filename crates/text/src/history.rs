@@ -3,6 +3,13 @@
 
 use crate::{ChangeSet, Origin, Selection};
 
+/// Maximum retained undo entries. Bounds memory on a long editing session; the
+/// oldest entry is dropped once the cap is reached (redo is unaffected). 10k
+/// distinct undo steps is far beyond any realistic single session, so dropping
+/// the oldest is invisible in practice while guaranteeing the stack cannot grow
+/// without bound.
+pub(crate) const MAX_UNDO_ENTRIES: usize = 10_000;
+
 /// One (possibly coalesced) history step, symmetric so undo and redo are both O(1) applies.
 struct Entry {
     inverse: ChangeSet,
@@ -76,6 +83,12 @@ impl History {
             selection_after,
             origin,
         });
+        // Bound the undo stack: drop the oldest entry once past the cap. Only the
+        // standalone-push path can grow the stack (the coalesce path returns early
+        // after replacing an entry), so this single check covers every growth site.
+        if self.undo.len() > MAX_UNDO_ENTRIES {
+            self.undo.remove(0);
+        }
     }
 
     /// Pop the top undo step, stash it for redo, and return its (inverse change, selection to restore).
@@ -92,5 +105,63 @@ impl History {
         let out = (entry.forward.clone(), entry.selection_after.clone());
         self.undo.push(entry);
         Some(out)
+    }
+
+    /// The number of recorded undo steps. Test-only window into the bounded stack.
+    #[cfg(test)]
+    pub(crate) fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    /// A trivial, self-consistent (forward, inverse) pair: insert `"x"` at offset 0
+    /// of an empty document, and its inverse (delete that one byte). Distinct entries
+    /// are guaranteed because we record with `Origin::Command`, which never coalesces.
+    fn noop_change_pair() -> (ChangeSet, ChangeSet) {
+        let forward = ChangeSet::replace(0, 0..0, "x").unwrap();
+        let inverse = ChangeSet::replace(1, 0..1, "").unwrap();
+        (forward, inverse)
+    }
+
+    #[test]
+    fn undo_history_is_capped() {
+        let mut h = History::default();
+        for _ in 0..(MAX_UNDO_ENTRIES + 50) {
+            let (fwd, inv) = noop_change_pair();
+            // Origin::Command never coalesces, so each record pushes a fresh entry.
+            h.record(
+                fwd,
+                inv,
+                Selection::cursor(0),
+                Selection::cursor(1),
+                Origin::Command,
+            );
+        }
+        assert_eq!(
+            h.undo_depth(),
+            MAX_UNDO_ENTRIES,
+            "undo stack must be bounded at the cap"
+        );
+    }
+
+    #[test]
+    fn under_cap_keeps_every_entry() {
+        let mut h = History::default();
+        for _ in 0..10 {
+            let (fwd, inv) = noop_change_pair();
+            h.record(
+                fwd,
+                inv,
+                Selection::cursor(0),
+                Selection::cursor(1),
+                Origin::Command,
+            );
+        }
+        assert_eq!(h.undo_depth(), 10, "below the cap nothing is dropped");
     }
 }

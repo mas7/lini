@@ -7,5 +7,8 @@ pub use position::{Bias, ByteOffset, CharOffset, Point, Utf16Offset};
 pub mod latency;
 pub use latency::{DurationNanos, LatencyHistogram};
 
+pub mod coldstart;
+pub use coldstart::ColdStart;
+
 pub mod style;
 pub use style::StyleId;

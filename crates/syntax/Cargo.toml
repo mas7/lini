@@ -4,6 +4,12 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+## Expose `symbols_truncated()` and the match-limit probe outside of `#[cfg(test)]`.
+## Useful for benchmarks and integration tests that need to observe truncation without
+## the test harness. Not enabled in production builds.
+perf-probe = []
+
 [lints]
 workspace = true
 

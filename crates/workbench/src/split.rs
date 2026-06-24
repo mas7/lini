@@ -236,9 +236,12 @@ impl Splits {
         );
         let new_id = PaneId(self.next_id);
         // Monotonic and never reset, so a freshly minted id can never collide with a
-        // present one (every present id is < next_id). Overflow after 2^32 splits panics
-        // in debug builds — practically unreachable in an interactive session.
-        self.next_id += 1;
+        // present one (every present id is < next_id). 2^32 splits in one interactive
+        // session is unreachable, so the `checked_add` failure is a documented invariant:
+        // we panic loudly rather than silently wrapping `next_id` back onto a live id.
+        #[allow(clippy::expect_used)]
+        let next = self.next_id.checked_add(1).expect("PaneId space exhausted");
+        self.next_id = next;
 
         let focused = self.focused;
         let replacement = SplitTree::Split {
@@ -598,7 +601,7 @@ impl SplitView {
 
     /// Collect every open [`Entity<EditorView>`] across ALL panes and ALL their tabs.
     ///
-    /// Used by [`crate::Workbench::apply_reloaded_config`] to push a new theme into every open
+    /// Used by [`crate::Workbench::reconcile_config`] to push a new theme into every open
     /// editor without needing to know the pane topology.  The order is left-to-right pane order
     /// (matching [`SplitView::pane_ids`]), tab-order within each pane — deterministic for tests.
     pub fn all_editor_views(&self, cx: &App) -> Vec<Entity<lini_editor::EditorView>> {
@@ -699,9 +702,8 @@ impl Render for SplitView {
 /// Log a non-fatal `WorkbenchError` from within `SplitView` methods.
 ///
 /// This avoids silently discarding errors while keeping the call sites readable.
-/// Production builds use `eprintln!`; a proper tracing integration arrives in Phase 5.
 fn log_workbench_error(context: &str, err: WorkbenchError) {
-    eprintln!("[lini-workbench] {context}: {err}");
+    lini_editor::diag::error(context, &err);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

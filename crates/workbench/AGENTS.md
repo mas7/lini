@@ -88,8 +88,15 @@ extension contribution registry (`lini-extension`, Phase 6).
   deferred to Phase 6 (D10). The `Panel` trait lives in `crates/workbench/src/panel.rs` and is the
   documented seam Phase 6 will replace.
 
-`EditorElement` and the internal projection helpers are crate-private. The `rows_realized` probe
-is not a release surface.
+`EditorElement` and the internal projection helpers are crate-private. The following perf probes are
+exposed ONLY under `#[cfg(any(test, feature = "perf-probe"))]` — none is a release surface:
+
+- `rows_realized()` / `rows_realized_reset()` — explorer row-realization gate (O(visible) hard CI assertion).
+- `overlay_realized()` / `overlay_realized_reset()` — fuzzy-overlay row-realization gate (O(visible) hard CI assertion).
+- `results_realized()` / `results_realized_reset()` — search-results row-realization gate (O(visible) hard CI assertion).
+- `picker_materialized()` / `picker_materialized_reset()` — counts owned-label materializations in the overlay picker per frame (R2 materialization probe, WS-C).
+- `corpus_materialized()` / `corpus_materialized_reset()` — counts candidate-corpus Arc re-allocations per keystroke in the fuzzy overlay (R2, WS-C).
+- `group_materialized()` / `group_materialized_reset()` — counts `FileGroup` materializations in the search panel per batch (R2, WS-C).
 
 ## Allowed dependencies
 
@@ -112,7 +119,8 @@ Currently wired (Phase 4 + Phase 5 additions):
 - `lini-commands` (L2 — Phase 5; the data-driven `Keymap` + `CommandRegistry` + `WhenClause`
   evaluator + `ContextKeys` that replaces the hardcoded `default_keymap()` — D5/D6; pre-reserved
   in xtask, no Constitution edit — D1)
-- `lini-text` (L1 — `Transaction`, `Origin`; dev-dependency only, used in buffer-store tests)
+- `lini-text` (L1 — `Transaction`, `Origin`; production dependency used in `BufferStore` and split-pane
+  wiring; also a dev-dependency so integration tests under `tests/` can import it directly)
 - `gpui` (the GPU framework; pinned at workspace rev)
 - `gpui_platform` (platform abstractions; pinned at workspace rev)
 
@@ -130,7 +138,12 @@ Permitted-but-not-yet-added (arrives in later phases):
   `rows_realized()` is a hard CI assertion, analogous to `lines_shaped()`.
 - **Off-thread IO:** all disk reads, directory walks, and saves run on `cx.background_executor()`.
   The UI thread applies only the result (diff to tree, `mark_saved` call). Never `std::fs::*`
-  on the UI thread.
+  on the UI thread. The interactive explorer expand (`ExpandRow` / `Enter` / single click on a
+  directory) reads the directory off-thread and installs the pre-read entries via
+  `Workspace::expand_with_entries` under an epoch guard — the tree-populating `read_dir` runs on
+  the background executor, not the UI thread. (The synchronous `Workspace::expand` remains for the
+  non-interactive, non-frame-blocking callers: the open-time root expand, the `reveal` ancestor
+  walk, and the watcher self-heal re-expand.)
 - **Watcher diff on UI thread:** `notify` events cross to the UI thread, are debounced, and the
   pure `diff(tree, events) -> (tree, row_delta)` from `lini-fs` is applied on the UI thread.
   Explorer-initiated mutations are reconciled against resulting watch events by stable `NodeId`
@@ -160,16 +173,31 @@ Permitted-but-not-yet-added (arrives in later phases):
 **Off-thread directory read with supersession (D6):**
 
 ```rust
-let epoch = self.next_epoch();
+let epoch = self.expand_epoch.advance();
+let provider = self.workspace.provider();
 cx.spawn(async move |this, cx| {
-    let result = cx.background_executor().spawn(async move {
-        provider.read_dir(&path)
-    }).await;
-    this.update(&mut cx, |view, cx| view.install_if_current(result, epoch, cx))
+    // The ONLY read_dir in the expand path — it runs on the background executor and
+    // RETURNS the entries (never std::fs on the UI thread).
+    let read = cx.background_executor()
+        .spawn(async move { provider.read_dir(&dir_path) })
+        .await;
+    this.update(cx, |view, cx| {
+        if !view.expand_epoch.install_if_current(epoch) { return; }
+        if let Ok(entries) = read {
+            // Pure, in-memory tree mutation on the UI thread — NO disk read here.
+            let _ = view.workspace.expand_with_entries(id, entries);
+            view.rebuild_rows();
+            cx.notify();
+        }
+    })
 })
 ```
 
-Mirror `editor::EditorSyntax` for the spawn/supersede/notify cycle.
+`Workspace::expand` (the synchronous read+mutate) is kept for non-interactive callers
+(open-time root expand, `reveal` ancestor walk, watcher self-heal). The interactive
+expand path (`ExpandRow` / `Enter` / single click on a directory) reads off-thread and
+installs the pre-read entries via `Workspace::expand_with_entries`, so NO `read_dir`
+runs on the UI thread. Mirror `editor::EditorSyntax` for the spawn/supersede/notify cycle.
 
 **BufferStore dedup:**
 

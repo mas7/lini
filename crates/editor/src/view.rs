@@ -112,7 +112,7 @@ impl EditorView {
         let syntax = language.and_then(|l| match EditorSyntax::new(l, &theme) {
             Ok(s) => Some(s),
             Err(e) => {
-                eprintln!("lini: syntax disabled: {e}");
+                crate::diag::error("syntax disabled", &e);
                 None
             }
         });
@@ -253,8 +253,7 @@ impl EditorView {
                         // Apply the degrade under the same supersession check: if a newer edit
                         // has already arrived, discard this stale degrade decision.
                         if let Some(s) = view.syntax.as_mut() {
-                            if s.current_generation() == started {
-                                s.degrade();
+                            if s.degrade_if_current(started) {
                                 cx.notify();
                             }
                         }
@@ -302,9 +301,9 @@ impl EditorView {
                         let after = doc.snapshot();
                         applied = Some((change, before, after));
                     }
-                    Err(e) => eprintln!("lini: edit rejected: {e}"),
+                    Err(e) => crate::diag::error("edit rejected", &e),
                 },
-                Err(e) => eprintln!("lini: failed to build transaction: {e}"),
+                Err(e) => crate::diag::error("build transaction", &e),
             }
             cx.notify();
         });
@@ -599,7 +598,7 @@ impl EditorView {
     /// In plain-text mode (`syntax` is `None`) only the theme `Rc` is swapped; the repaint
     /// picks up the new background/foreground colours from the element's render pass.
     ///
-    /// Called by [`crate::Workbench::apply_reloaded_config`] (Task 19) for every open
+    /// Called by `lini_workbench::Workbench::reconcile_config` (Task 19) for every open
     /// [`EditorView`] when the config watcher fires and the reload resolves a different active theme.
     pub fn set_theme(&mut self, theme: &Theme, cx: &mut Context<Self>) {
         // Replace the Rc so the element's next render uses the new palette.
@@ -659,9 +658,13 @@ impl Render for EditorView {
         // captured in the closure so the element (which outlives `render`) owns the cache without
         // requiring the element to borrow the view.
         let theme = Rc::clone(&self.theme);
+        // B6: hand the element an `Rc<[TokenRun]>` per row (O(1) refcount clone of the cached
+        // slice) rather than a fresh `Vec<TokenRun>` that copies every run on every frame.
         let syntax_runs: Option<crate::element::SyntaxRuns> =
             self.syntax.as_ref().and_then(|s| s.cache()).map(|cache| {
-                Rc::new(move |row: usize| cache.runs(row).to_vec()) as crate::element::SyntaxRuns
+                Rc::new(move |row: usize| {
+                    std::rc::Rc::<[lini_syntax::TokenRun]>::from(cache.runs(row))
+                }) as crate::element::SyntaxRuns
             });
 
         // Mouse handler: focus the editor and translate clicks/drags into caret + selection changes.

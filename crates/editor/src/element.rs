@@ -20,9 +20,12 @@ use gpui::{
 };
 
 /// A cheaply-cloned closure that maps a document row index to its token runs for this frame.
-/// Wrapping in `Rc<dyn Fn>` avoids a per-row heap allocation while keeping the element type-erased.
+///
+/// Returns `Rc<[TokenRun]>` — an O(1) refcount clone of the per-row slice from the token cache —
+/// rather than an owned `Vec<TokenRun>` materialized per row per frame (B6). The element borrows
+/// the inner slice via `Deref`; `build_text_runs` accepts `&[TokenRun]` unchanged.
 /// The type alias prevents `clippy::type_complexity` on the field and parameter.
-pub type SyntaxRuns = std::rc::Rc<dyn Fn(usize) -> Vec<lini_syntax::TokenRun>>;
+pub type SyntaxRuns = std::rc::Rc<dyn Fn(usize) -> std::rc::Rc<[lini_syntax::TokenRun]>>;
 
 // Deterministic "lines shaped" probe: incremented once per line shaped in `prepaint`. The
 // virtualization gate asserts this is `<= visible_rows + margin` regardless of document size,
@@ -55,11 +58,54 @@ fn note_line_shaped() {
 #[inline]
 fn note_line_shaped() {}
 
+// Deterministic "bytes shaped" probe (R2 work-counting): summed length of every line handed to
+// `shape_line` this frame. The gate asserts `bytes_shaped <= visible_rows * MAX_SHAPED_BYTES`, so
+// a single pathological line can never blow the per-frame work budget (degraded shaping, C2, caps
+// each row's contribution). Same `cfg`/thread-local shape as `LINES_SHAPED`. Compiled out of release.
+#[cfg(any(test, feature = "perf-probe"))]
+thread_local! {
+    static BYTES_SHAPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the bytes-shaped probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn bytes_shaped_reset() {
+    BYTES_SHAPED.with(|c| c.set(0));
+}
+
+/// Read the bytes-shaped probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn bytes_shaped() -> usize {
+    BYTES_SHAPED.with(std::cell::Cell::get)
+}
+
+/// Add `n` to the bytes-shaped probe. No-op when compiled out.
+#[cfg(any(test, feature = "perf-probe"))]
+#[inline]
+fn note_bytes_shaped(n: usize) {
+    BYTES_SHAPED.with(|c| c.set(c.get() + n));
+}
+#[cfg(not(any(test, feature = "perf-probe")))]
+#[inline]
+fn note_bytes_shaped(_n: usize) {}
+
 /// The font size in logical pixels for the (single, uniform) editor text run. A named const per
 /// AGENTS.md "No magic values".
 const FONT_SIZE_PX: f32 = 14.0;
 /// The line height as a multiple of the font size.
 const LINE_HEIGHT_FACTOR: f32 = 1.4;
+/// The per-row shaped-byte cap for the degraded-shaping path (R1, master spec §5.4). Set equal to
+/// `syntax::degraded::MAX_LINE_BYTES` (32 KiB): past this, `prepaint` shapes only a bounded prefix
+/// and disables soft-wrap/bidi for that row (C2). It also bounds the per-row contribution to the
+/// `bytes_shaped` work probe (C1), so `bytes_shaped <= visible_rows * MAX_SHAPED_BYTES` holds.
+pub(crate) const MAX_SHAPED_BYTES: usize = 32 * 1024;
+// Drift guard: MAX_SHAPED_BYTES must equal lini_syntax::MAX_LINE_BYTES or the degraded-shaping
+// threshold and the highlighting gate will silently diverge. This assert fails at compile time if
+// either constant is changed without updating the other.
+const _: () = assert!(
+    MAX_SHAPED_BYTES == lini_syntax::MAX_LINE_BYTES,
+    "MAX_SHAPED_BYTES (editor) and MAX_LINE_BYTES (syntax) must be equal"
+);
 
 /// The line height in logical pixels: `FONT_SIZE_PX * LINE_HEIGHT_FACTOR`.
 /// Exposed so `view.rs` can use the same value for scroll calculations without duplicating the constant.
@@ -331,12 +377,22 @@ impl Element for EditorElement {
             } else {
                 std::borrow::Cow::Owned(snap.line(row).chunks().collect())
             };
-            let line = strip_line_break(raw.as_ref());
-            let token_runs = self
+            let full_line = strip_line_break(raw.as_ref());
+            // R1 degraded shaping (master spec §5.4): a visible line past MAX_SHAPED_BYTES is shaped
+            // only up to a bounded, char-boundary-snapped prefix so the platform shaper never sees a
+            // pathological line. Soft-wrap/bidi are not enabled for any row yet, so that half is a
+            // no-op today; the prefix clamp is the active half. Caret/selection below clamp via
+            // x_for_index on the shaped (prefix) line, so a head past the prefix paints at the edge.
+            let line = if full_line.len() > MAX_SHAPED_BYTES {
+                &full_line[..floor_char_boundary(full_line, MAX_SHAPED_BYTES)]
+            } else {
+                full_line
+            };
+            let token_runs: std::rc::Rc<[lini_syntax::TokenRun]> = self
                 .syntax_runs
                 .as_ref()
                 .map(|f| f(row))
-                .unwrap_or_default();
+                .unwrap_or_else(|| std::rc::Rc::from([]));
             let runs = build_text_runs(&token_runs, line, &self.theme, &font);
             let shaped_line = window.text_system().shape_line(
                 gpui::SharedString::from(line),
@@ -346,6 +402,7 @@ impl Element for EditorElement {
             );
             shaped.push(shaped_line);
             note_line_shaped();
+            note_bytes_shaped(line.len());
         }
         // Compute the caret position for the primary selection head (task 8, spec §9).
         // `caret_cell` maps the byte offset → (row, col); we suppress rendering when the row
@@ -575,6 +632,11 @@ pub(crate) fn build_text_runs(
     }
     let mut runs = Vec::with_capacity(token_runs.len() + 1);
     let mut used = 0usize;
+    // B6: per-row Hsla memo — a line has a handful of distinct StyleIds, so a small inline scan
+    // avoids re-running the Rgba→Hsla conversion for repeated styles on the same row. Each
+    // conversion is one floating-point division + an HSL transform; skipping it for repeated
+    // styles (the common case in syntax-highlighted code) is a net win even at small row counts.
+    let mut hsla_memo: Vec<(lini_core::StyleId, Hsla)> = Vec::new();
     for tr in token_runs {
         if used >= line.len() {
             break;
@@ -613,7 +675,16 @@ pub(crate) fn build_text_runs(
             } else {
                 None
             };
-            (run_font, rgba_to_hsla(s.color), run_underline)
+            // Resolve Rgba→Hsla via the per-row memo (B6): look up by StyleId first; only call
+            // `rgba_to_hsla` on a cache miss (a new distinct style on this row).
+            let color = if let Some(&(_, h)) = hsla_memo.iter().find(|(k, _)| *k == tr.style) {
+                h
+            } else {
+                let h = rgba_to_hsla(s.color);
+                hsla_memo.push((tr.style, h));
+                h
+            };
+            (run_font, color, run_underline)
         };
         runs.push(TextRun {
             len,
@@ -643,10 +714,7 @@ pub(crate) fn build_text_runs(
 /// `Display` (gpui's `paint` returns `anyhow::Error`, which is `Display`) so this module needs no
 /// direct `anyhow` dependency.
 fn log_paint_error(_e: &impl std::fmt::Display) {
-    // Phase 2 has no logging stack; eprintln keeps it visible without a crash. Replaced by the
-    // workbench logger later. (No `unwrap`/`expect` on the draw path — AGENTS.md error rule.)
-    #[cfg(not(test))]
-    eprintln!("editor: line paint failed (frame line skipped): {_e}");
+    crate::diag::error("line paint", _e);
 }
 
 #[cfg(test)]
@@ -756,6 +824,110 @@ mod tests {
         assert!(huge >= 1, "a non-empty doc shapes at least one line");
     }
 
+    fn bytes_shaped_for_doc(cx: &mut TestAppContext, lines: usize) -> usize {
+        let text = "x\n".repeat(lines);
+        let doc = cx.new(|_cx| Document::from_str(&text));
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| gpui::Empty);
+        let space = size(
+            AvailableSpace::Definite(px(800.0)),
+            AvailableSpace::Definite(px(280.0)),
+        );
+        bytes_shaped_reset();
+        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_window, _cx| {
+            EditorElement::new(
+                doc.clone(),
+                0.0,
+                std::rc::Rc::new(std::cell::Cell::new(1.0)),
+                None,
+                std::rc::Rc::new(lini_config::default_dark_theme()),
+                None,
+                None,
+            )
+        });
+        bytes_shaped()
+    }
+
+    #[gpui::test]
+    fn bytes_shaped_is_bounded_by_visible_rows_times_cap(cx: &mut TestAppContext) {
+        let small = bytes_shaped_for_doc(cx, 50);
+        let huge = bytes_shaped_for_doc(cx, 5_000);
+        assert_eq!(
+            small, huge,
+            "bytes shaped must be independent of doc size (got {small} vs {huge})"
+        );
+        let visible = 16usize; // ~15 rows + a partial edge
+        assert!(
+            huge <= visible * MAX_SHAPED_BYTES,
+            "bytes_shaped {huge} exceeds the visible_rows*cap bound {}",
+            visible * MAX_SHAPED_BYTES
+        );
+    }
+
+    // R1 degraded shaping (master spec §5.4, C2): a single visible line longer than
+    // MAX_SHAPED_BYTES must be shaped only up to a char-boundary-snapped prefix, so the per-frame
+    // shaped-byte count stays bounded AND the real draw path (caret projected past the prefix →
+    // x_for_index on the shaped prefix line) never panics. The caret is placed past the prefix on
+    // purpose; if either the prefix clamp or the x_for_index clamp regresses, this draw panics.
+    #[gpui::test]
+    fn over_cap_line_shapes_bounded_prefix(cx: &mut TestAppContext) {
+        let text = "x".repeat(MAX_SHAPED_BYTES + 10_000);
+        let doc = cx.new(|_cx| {
+            let mut d = Document::from_str(&text);
+            d.set_selection(lini_text::Selection::cursor(MAX_SHAPED_BYTES + 5_000));
+            d
+        });
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| gpui::Empty);
+        let space = size(
+            AvailableSpace::Definite(px(800.0)),
+            AvailableSpace::Definite(px(280.0)),
+        );
+        bytes_shaped_reset();
+        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_w, _cx| {
+            EditorElement::new(
+                doc.clone(),
+                0.0,
+                std::rc::Rc::new(std::cell::Cell::new(1.0)),
+                None,
+                std::rc::Rc::new(lini_config::default_dark_theme()),
+                None,
+                None,
+            )
+        });
+        assert!(
+            bytes_shaped() <= MAX_SHAPED_BYTES,
+            "over-cap line shaped {} bytes — degraded prefix not applied",
+            bytes_shaped()
+        );
+    }
+
+    // Pin the real `floor_char_boundary` clamp that the prepaint path uses on over-cap lines
+    // (R1 degraded shaping, master spec §5.4): the shaped prefix returned by
+    // `floor_char_boundary(s, MAX_SHAPED_BYTES)` must (1) not exceed MAX_SHAPED_BYTES,
+    // (2) land on a valid char boundary, and (3) be safely sliceable — exactly what the
+    // production path does at `element.rs` to obtain the prefix fed to `shape_line`.
+    // This test would FAIL if `floor_char_boundary` returned a mid-codepoint index (the
+    // `while !is_char_boundary` loop is the only thing preventing panic on slicing).
+    #[test]
+    fn floor_char_boundary_clamps_selection_prefix_to_valid_boundary() {
+        // Build a multi-byte-codepoint string that crosses the MAX_SHAPED_BYTES cap.
+        // '€' is 3 bytes (U+20AC); padding with 5 000 extra bytes ensures the boundary
+        // can only be correct if the backward-scan loop fires.
+        let euro_count = (MAX_SHAPED_BYTES + 5_000) / '€'.len_utf8() + 1;
+        let s = "€".repeat(euro_count);
+        let end = super::floor_char_boundary(&s, MAX_SHAPED_BYTES);
+
+        assert!(
+            end <= MAX_SHAPED_BYTES,
+            "floor_char_boundary returned {end} which exceeds MAX_SHAPED_BYTES ({MAX_SHAPED_BYTES})"
+        );
+        assert!(
+            s.is_char_boundary(end),
+            "floor_char_boundary returned {end} which is not a char boundary"
+        );
+        // The production slice — this panics if either invariant above is violated.
+        let _prefix = &s[..end];
+    }
+
     // GPU-free gate (task 9): confirm that `selection_spans_for_row` is called for each visible row
     // and returns correct results. Per-row span gathering drives the paint loop; deep clipping and
     // multi-range proptests live in `projection` (task 3). Pixel coverage is not headlessly assertable.
@@ -795,6 +967,23 @@ mod tests {
     }
 
     // ── Phase 3: build_text_runs unit tests ──────────────────────────────────
+
+    /// B6: the syntax-run provider hands the element an `Rc<[TokenRun]>` (cheap refcount clone
+    /// of the cached per-row slice), not an owned `Vec<TokenRun>` materialized per row per frame.
+    /// Verifies the `SyntaxRuns` type alias and its call convention at the type level.
+    #[test]
+    fn syntax_runs_provider_returns_shared_slice() {
+        let runs: std::rc::Rc<[lini_syntax::TokenRun]> =
+            std::rc::Rc::from(vec![lini_syntax::TokenRun {
+                style: lini_core::StyleId::DEFAULT,
+                len: 3,
+            }]);
+        let f: SyntaxRuns = std::rc::Rc::new(move |_row: usize| runs.clone());
+        let result = f(0);
+        assert_eq!(result.len(), 1, "provider must yield the one run we stored");
+        assert_eq!(result[0].len, 3);
+        assert_eq!(result[0].style, lini_core::StyleId::DEFAULT);
+    }
 
     /// A colored line (keyword run + two default runs) must produce multiple TextRuns whose lengths
     /// tile the whole line exactly. This is the multi-run shaping contract.

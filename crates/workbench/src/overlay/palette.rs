@@ -30,7 +30,6 @@
 
 use lini_commands::{CommandId, CommandRegistry, ContextKeys, Keymap};
 
-use crate::async_query::QueryEpoch;
 use crate::overlay::{FuzzyOverlay, PickerEvent, PickerItem};
 use gpui::{AppContext, Context, Entity, EventEmitter};
 
@@ -52,10 +51,6 @@ pub struct CommandPalette {
     /// The inner fuzzy picker, generic over `CommandId`.
     overlay: Entity<FuzzyOverlay<CommandId>>,
 
-    /// Outer epoch guard for the item-list rebuild (D3). Distinct from the overlay's
-    /// per-query epoch: this guards the `list_for_palette` + keybinding-resolve step.
-    item_epoch: QueryEpoch,
-
     /// Whether the palette is currently visible.
     open: bool,
 }
@@ -66,7 +61,6 @@ impl CommandPalette {
         let overlay = cx.new(FuzzyOverlay::<CommandId>::new);
         Self {
             overlay,
-            item_epoch: QueryEpoch::new(),
             open: false,
         }
     }
@@ -109,8 +103,6 @@ impl CommandPalette {
     /// into the overlay. Filtered by `context_keys` (D6).
     ///
     /// Pure computation on the main thread (the command list is small — 20 or so items).
-    /// The epoch guard prevents a stale install if `open_with_context` is called twice
-    /// in quick succession (though in practice the item list is computed synchronously here).
     fn refresh_items(
         &mut self,
         registry: &CommandRegistry,
@@ -118,8 +110,6 @@ impl CommandPalette {
         context_keys: &ContextKeys,
         cx: &mut Context<Self>,
     ) {
-        let _epoch = self.item_epoch.advance();
-
         // Build the reverse-lookup table: CommandId → canonical keystroke string.
         // We collect the LAST binding per command (last-layer-wins, same as Keymap::resolve).
         let mut key_for: std::collections::HashMap<&str, String> = std::collections::HashMap::new();

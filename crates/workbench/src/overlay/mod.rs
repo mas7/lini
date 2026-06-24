@@ -32,7 +32,10 @@
 //! `overlay_realized()` / `overlay_realized_reset()` (gated by
 //! `#[cfg(any(test, feature = "perf-probe"))]`) count shaped rows per frame —
 //! the CI O(visible) assertion (D11), mirroring `rows_realized` and
-//! `results_realized`.
+//! `results_realized`. `picker_materialized()` /
+//! `picker_materialized_reset()` count owned-label materializations, asserting
+//! the picker borrows the corpus and clones a `SharedString` only for the
+//! visible window (the HIGH-2 O(visible) gate).
 
 pub mod element;
 pub mod palette;
@@ -41,16 +44,54 @@ pub mod quick_open;
 
 pub use element::OverlayElement;
 #[cfg(any(test, feature = "perf-probe"))]
-pub use element::{overlay_realized, overlay_realized_reset};
+pub use element::{
+    overlay_realized, overlay_realized_reset, picker_materialized, picker_materialized_reset,
+};
+// corpus_materialized / corpus_materialized_reset are defined in this module (below) and
+// re-exported by lib.rs via `pub use overlay::{corpus_materialized, corpus_materialized_reset, …}`.
 pub use projection::{
     floor_char_boundary, row_top, visible_rows, Viewport, VisibleRows, FONT_SIZE_PX, ROW_HEIGHT_PX,
 };
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{Context, EventEmitter, IntoElement, Render, Window};
 use lini_search::{Candidate, FuzzyMatcher, Scored};
+
+// ── perf-probe: corpus_materialized counter (R2) ──────────────────────────
+//
+// Incremented once per FULL `Vec<Candidate>` corpus rebuild (only in `set_items`). A
+// per-keystroke `dispatch_filter` must NOT increment it — it only bumps an `Arc<[Candidate]>`
+// refcount. The gate asserts O(1) per keystroke (the overlay/mod.rs:236 MEDIUM fix).
+// Compiled out of release.
+#[cfg(any(test, feature = "perf-probe"))]
+thread_local! {
+    static CORPUS_MATERIALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the corpus-materialization probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn corpus_materialized_reset() {
+    CORPUS_MATERIALIZED.with(|c| c.set(0));
+}
+
+/// Read the corpus-materialization probe (test / `perf-probe` only).
+#[cfg(any(test, feature = "perf-probe"))]
+pub fn corpus_materialized() -> usize {
+    CORPUS_MATERIALIZED.with(std::cell::Cell::get)
+}
+
+/// Increment the corpus-materialization probe. No-op when compiled out.
+#[cfg(any(test, feature = "perf-probe"))]
+#[inline]
+fn note_corpus_materialized() {
+    CORPUS_MATERIALIZED.with(|c| c.set(c.get() + 1));
+}
+#[cfg(not(any(test, feature = "perf-probe")))]
+#[inline]
+fn note_corpus_materialized() {}
 
 use crate::async_query::QueryEpoch;
 
@@ -101,13 +142,16 @@ pub struct FuzzyOverlay<K: Clone + 'static> {
     query: String,
 
     /// The full candidate list set by the host. `candidate_id` in a `Scored`
-    /// entry maps back to the index into this `Vec`.
-    items: Vec<PickerItem<K>>,
+    /// entry maps back to the index into this slice. Stored as a shared
+    /// `Rc<[PickerItem<K>]>` so `render` hands the element a borrowable handle
+    /// (cheap pointer clone) rather than cloning the corpus every frame (HIGH-2).
+    items: Rc<[PickerItem<K>]>,
 
     /// The parallel `Candidate` list derived from `items` (one per item, in
     /// the same order). Pre-built so `set_query` doesn't rebuild it on every
-    /// keystroke — only `set_items` triggers a rebuild.
-    candidates: Vec<Candidate>,
+    /// keystroke — only `set_items` triggers a rebuild. Stored as `Arc<[Candidate]>`
+    /// so `dispatch_filter` pays only an O(1) refcount bump, never a deep clone.
+    candidates: Arc<[Candidate]>,
 
     /// The current filtered + ranked result, produced by `FuzzyMatcher`. An
     /// empty query yields all items in input order (matcher contract). Each
@@ -127,6 +171,18 @@ pub struct FuzzyOverlay<K: Clone + 'static> {
     /// top `y` (logical px) here so the click handler can map a window `y`
     /// back to a row index.
     content_top: Rc<Cell<f32>>,
+
+    /// The current scroll offset in fractional rows.
+    ///
+    /// **Deferred (Task 16):** overlay scroll-following is not yet wired.  In production this field
+    /// is always `0.0` — `set_scroll_top_rows` is never called by the live `Render` path (which
+    /// passes a hardcoded `0.0` to `OverlayElement::new`).  `click_at_y`'s scroll term is therefore
+    /// currently always `0`, and clicks map correctly at scroll=0.
+    ///
+    /// `set_scroll_top_rows` is the seam the future scroll-event wiring (Task 16) will use; it is
+    /// validated today by `click_at_y_honors_nonzero_scroll_offset` so the formula is correct and
+    /// the accessor is demonstrably not dead scaffolding.
+    scroll_top_rows: f32,
 }
 
 impl<K: Clone + 'static> FuzzyOverlay<K> {
@@ -136,12 +192,13 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
     pub fn new(_cx: &mut Context<Self>) -> Self {
         Self {
             query: String::new(),
-            items: Vec::new(),
-            candidates: Vec::new(),
+            items: Rc::from(Vec::new()),
+            candidates: Arc::from(Vec::new()),
             scored: Vec::new(),
             selected: 0,
             query_epoch: QueryEpoch::new(),
             content_top: Rc::new(Cell::new(0.0)),
+            scroll_top_rows: 0.0,
         }
     }
 
@@ -151,7 +208,7 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
     /// Called by the host when the file list / symbol list / command list
     /// changes. For large corpora the filter re-run is dispatched off-thread.
     pub fn set_items(&mut self, items: Vec<PickerItem<K>>, cx: &mut Context<Self>) {
-        self.candidates = items
+        let candidates: Vec<Candidate> = items
             .iter()
             .enumerate()
             .map(|(i, it)| Candidate {
@@ -159,7 +216,9 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
                 text: it.label.clone(),
             })
             .collect();
-        self.items = items;
+        note_corpus_materialized();
+        self.candidates = candidates.into(); // Vec<Candidate> → Arc<[Candidate]>, built once
+        self.items = Rc::from(items);
         self.selected = 0;
         // Re-run the current query against the new corpus.
         self.dispatch_filter(cx);
@@ -211,13 +270,18 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
     ///
     /// The host wires this to `on_mouse_down` so a click directly activates the
     /// picked row (see D10b, Task 15 click→row spec).
+    ///
+    /// The row index accounts for the current `scroll_top_rows` offset: a click
+    /// at viewport row 0 maps to item `floor(scroll_top_rows)`, not always item 0.
     pub fn click_at_y(&mut self, y: f32, cx: &mut Context<Self>) -> bool {
         let top = self.content_top.get();
         let rel = y - top;
         if rel < 0.0 {
             return false;
         }
-        let row_idx = (rel / projection::ROW_HEIGHT_PX) as usize;
+        // Add scroll_top_rows so a click at the SAME physical y maps to the
+        // correct item when the list has been scrolled down.
+        let row_idx = (rel / projection::ROW_HEIGHT_PX + self.scroll_top_rows) as usize;
         if row_idx >= self.scored.len() {
             return false;
         }
@@ -233,7 +297,7 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
     fn dispatch_filter(&mut self, cx: &mut Context<Self>) {
         let epoch = self.query_epoch.advance();
         let token = self.query_epoch.debounce_token();
-        let candidates = self.candidates.clone();
+        let candidates = Arc::clone(&self.candidates); // O(1) refcount bump — never a deep clone
         let query = self.query.clone();
 
         cx.spawn(async move |this, cx| {
@@ -301,8 +365,35 @@ impl<K: Clone + 'static> FuzzyOverlay<K> {
         Rc::clone(&self.content_top)
     }
 
-    /// Build the `(label, detail)` row list the element paints, ordered by
-    /// the current `scored` result. Called in `render`.
+    /// Set the scroll offset (fractional rows) so that `click_at_y` maps click
+    /// positions correctly when the picker list has been scrolled.
+    pub fn set_scroll_top_rows(&mut self, rows: f32) {
+        self.scroll_top_rows = rows;
+    }
+
+    /// The current scroll offset in fractional rows (read-only access for tests).
+    pub fn scroll_top_rows(&self) -> f32 {
+        self.scroll_top_rows
+    }
+
+    /// The shared corpus + scored display order the element borrows from.
+    ///
+    /// Returns a cheap `Rc` clone of the candidate corpus and a freshly built
+    /// `Rc<[u32]>` of `candidate_id`s in `scored` order. The element indexes
+    /// `order[row]` → `items[id]` and materializes a `SharedString` only for
+    /// the VISIBLE window — so no owned label clone of the whole corpus happens
+    /// per frame (HIGH-2 fix). Building the order is `O(scored)` (just `u32`
+    /// indices), not `O(corpus * label_len)`; the per-frame materialization is
+    /// `O(visible)` and lives in the element's `shape_row`.
+    pub fn display(&self) -> (Rc<[PickerItem<K>]>, Rc<[u32]>) {
+        let order: Rc<[u32]> = self.scored.iter().map(|s| s.candidate_id).collect();
+        (Rc::clone(&self.items), order)
+    }
+
+    /// Materialize the displayed `(label, detail)` rows in scored order — for
+    /// TEST inspection only. The production paint path NEVER calls this; it uses
+    /// the borrowing [`display`](Self::display) handle instead.
+    #[cfg(test)]
     pub fn display_rows(&self) -> Vec<(String, Option<String>)> {
         self.scored
             .iter()
@@ -322,12 +413,21 @@ impl<K: Clone + 'static> Render for FuzzyOverlay<K> {
         use gpui::ParentElement;
         // The element is wrapped in a `div` host so the host can embed the picker
         // inside a modal or panel. `OverlayElement` does the actual drawing.
-        let rows = Rc::new(self.display_rows());
+        //
+        // Pass the SHARED corpus handle + the scored order (two cheap `Rc`
+        // clones), NOT a freshly-built `Vec` of owned label strings — the
+        // element borrows labels and materializes only the visible window
+        // (HIGH-2 fix).
+        let (items, order) = self.display();
         let content_top = Rc::clone(&self.content_top);
         let selected = self.selected;
         gpui::div().child(OverlayElement::<K>::new(
-            rows,
-            0.0, // scroll_top_rows wired per-scroll-event (Task 16)
+            items,
+            order,
+            // Hardcoded 0.0: overlay scroll-following is deferred (Task 16). When Task 16
+            // wires the scroll-event handler, it will call `set_scroll_top_rows` and thread
+            // `self.scroll_top_rows` here instead.
+            0.0,
             selected,
             content_top,
         ))
@@ -590,6 +690,105 @@ mod tests {
         assert_eq!(ev[0], 2, "y=22.5 must map to the SECOND row (key 2)");
     }
 
+    // ── click_at_y honors non-zero scroll offset ─────────────────────────
+
+    /// A click at the same physical `y` must map to a different row when the
+    /// picker has been scrolled. With `content_top = 100.0` and
+    /// `scroll_top_rows = 2`, a click at `y = 100.0 + 0.5 * ROW_HEIGHT_PX`
+    /// lands at viewport-row 0.5 → absolute row `floor(0.5 + 2.0)` = 2.
+    #[gpui::test]
+    async fn click_at_y_honors_nonzero_scroll_offset(cx: &mut TestAppContext) {
+        let events: std::rc::Rc<std::cell::RefCell<Vec<u32>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+
+        let overlay = cx.new(|cx| {
+            let mut o = FuzzyOverlay::<u32>::new(cx);
+            o.set_items(
+                items(&[
+                    ("item0", None, 0),
+                    ("item1", None, 1),
+                    ("item2", None, 2),
+                    ("item3", None, 3),
+                ]),
+                cx,
+            );
+            // Simulate the list having been scrolled down 2 rows.
+            o.set_scroll_top_rows(2.0);
+            // Simulate the element having been painted at y=100 (non-zero).
+            o.content_top_cell().set(100.0);
+            o
+        });
+        cx.run_until_parked();
+
+        let events_clone = std::rc::Rc::clone(&events);
+        let overlay_for_sub = overlay.clone();
+        cx.update(|app| {
+            app.subscribe(&overlay_for_sub, move |_, ev, _app| {
+                let PickerEvent::Activate(k) = ev;
+                events_clone.borrow_mut().push(*k);
+            })
+            .detach();
+        });
+
+        // Click at y = 100.0 + 0.5 * ROW_HEIGHT_PX:
+        //   rel = 0.5 * ROW_HEIGHT_PX
+        //   row_idx = floor(rel / ROW_HEIGHT_PX + scroll_top_rows) = floor(0.5 + 2.0) = 2
+        //   → activates item at scored index 2, which is key 2.
+        let y = 100.0 + 0.5 * projection::ROW_HEIGHT_PX;
+        overlay.update(cx, |o, cx| {
+            let activated = o.click_at_y(y, cx);
+            assert!(activated, "click within the list must return true");
+        });
+        cx.run_until_parked();
+
+        let ev = events.borrow();
+        assert_eq!(ev.len(), 1, "exactly one activate event");
+        assert_eq!(
+            ev[0], 2,
+            "click with non-zero scroll must map to item 2 (scroll_top_rows=2)"
+        );
+
+        // A click above content_top (y < 100) must return false.
+        overlay.update(cx, |o, cx| {
+            let activated = o.click_at_y(99.0, cx);
+            assert!(!activated, "click above content_top must return false");
+        });
+    }
+
+    // ── C4: corpus-materialization probe (Arc<[Candidate]> gate) ─────────
+
+    /// `set_items` converts the candidate list into an `Arc<[Candidate]>`, so
+    /// `dispatch_filter` can clone the handle in O(1) without copying the corpus.
+    /// The corpus-materialization probe counts `set_items` calls, not Arc clones —
+    /// this test verifies the count stays zero across keystrokes (no re-materialization
+    /// on each query change).  The type (`Arc<[Candidate]>`) itself prevents a Vec
+    /// deep-clone; the probe asserts the probe-count invariant is respected.
+    #[gpui::test]
+    async fn keystrokes_do_not_materialize_the_corpus(cx: &mut TestAppContext) {
+        use crate::overlay::{corpus_materialized, corpus_materialized_reset};
+
+        let overlay = cx.new(|cx| {
+            let mut o = FuzzyOverlay::<u32>::new(cx);
+            let big: Vec<(&str, Option<&str>, u32)> =
+                (0..5000).map(|i| ("candidate", None, i as u32)).collect();
+            o.set_items(items(&big), cx);
+            o
+        });
+        cx.run_until_parked();
+
+        corpus_materialized_reset();
+        for q in ["c", "ca", "can", "cand"] {
+            overlay.update(cx, |o, cx| o.set_query(q, cx));
+            cx.run_until_parked();
+        }
+        // Four keystrokes over a 5000-item corpus → zero full-corpus clones (Arc bumps only).
+        assert_eq!(
+            corpus_materialized(),
+            0,
+            "per-keystroke dispatch must not deep-clone the 5000-item corpus"
+        );
+    }
+
     // ── O(visible) gate: 20 visible rows from 5000 candidates ────────────
 
     /// The overlay-realized gate (D11): shaping 20 visible rows over 5000 scored
@@ -605,18 +804,23 @@ mod tests {
 
         fn realized_for_n(cx: &mut TestAppContext, n: usize) -> usize {
             let (_view, vcx) = cx.add_window_view(|_window, _cx| gpui::Empty);
-            let rows: Vec<(String, Option<String>)> =
-                (0..n).map(|i| (format!("item-{i}"), None)).collect();
+            let items: Rc<[PickerItem<u32>]> = (0..n)
+                .map(|i| PickerItem {
+                    label: format!("item-{i}"),
+                    detail: None,
+                    key: i as u32,
+                })
+                .collect();
+            let order: Rc<[u32]> = (0..n as u32).collect();
             // Viewport: 440px / 22px = 20 visible rows.
             let space = size(
                 AvailableSpace::Definite(px(400.0)),
                 AvailableSpace::Definite(px(440.0)),
             );
             overlay_realized_reset();
-            let rows_rc = Rc::new(rows);
             let ct = Rc::new(Cell::new(0.0_f32));
             vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_w, _cx| {
-                OverlayElement::<u32>::new(rows_rc.clone(), 0.0, 0, ct.clone())
+                OverlayElement::<u32>::new(items.clone(), order.clone(), 0.0, 0, ct.clone())
             });
             overlay_realized()
         }

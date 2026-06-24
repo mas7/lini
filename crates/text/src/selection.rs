@@ -71,14 +71,14 @@ impl Selection {
 
     /// Build from ranges, normalizing: sort by start, merge overlaps, clamp the primary index.
     ///
-    /// # Panics
-    ///
-    /// Panics if `ranges` is empty — a selection must have at least one range.
+    /// An empty `ranges` slice is normalized to a single caret at offset 0 rather than
+    /// panicking — a selection always has at least one range, and a caller that passes an
+    /// empty vec (a bug at a higher layer) degrades safely to the origin caret instead of
+    /// aborting the UI.
     pub fn new(mut ranges: Vec<SelectionRange>, primary: usize) -> Self {
-        assert!(
-            !ranges.is_empty(),
-            "a selection must have at least one range"
-        );
+        if ranges.is_empty() {
+            return Self::cursor(0);
+        }
         ranges.sort_by_key(|r| r.min());
         let mut merged: Vec<SelectionRange> = Vec::new();
         for r in ranges {
@@ -168,6 +168,13 @@ mod tests {
         let mapped = sel.map(&c);
         assert_eq!(mapped.primary().anchor, 2); // Left: stays before "XY"
         assert_eq!(mapped.primary().head, 6); // Right: 4 + 2
+    }
+
+    #[test]
+    fn new_empty_falls_back_to_origin_caret() {
+        // An empty range vec must degrade to a single caret at 0, not panic.
+        let sel = Selection::new(Vec::new(), 0);
+        assert_eq!(sel, Selection::cursor(0));
     }
 
     #[test]

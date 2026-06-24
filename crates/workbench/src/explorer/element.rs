@@ -341,8 +341,7 @@ impl Element for ExplorerElement {
 /// `anyhow::Error`) so this module needs no direct `anyhow` dependency. A dropped row is
 /// preferable to a crash (AGENTS.md error rule — no `unwrap`/`expect` on the draw path).
 fn log_paint_error(_e: &impl std::fmt::Display) {
-    #[cfg(not(test))]
-    eprintln!("explorer: row paint failed (frame row skipped): {_e}");
+    lini_editor::diag::error("explorer row paint", _e);
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
@@ -386,10 +385,11 @@ mod tests {
     /// actual `prepaint` shaping honors this; this asserts the projection invariant the counter
     /// encodes.
     fn visible_count(rows: usize) -> usize {
+        let rh = crate::virtualization::ROW_HEIGHT_PX;
         let vp = Viewport {
             scroll_top_rows: 0.0,
-            height: 220.0,
-            row_height: 22.0,
+            height: rh * 10.0,
+            row_height: rh,
             width: 300.0,
         };
         let vr = crate::explorer::projection::visible_rows(&vp, rows);
@@ -398,7 +398,7 @@ mod tests {
 
     #[test]
     fn rows_realized_is_independent_of_tree_size() {
-        // 220px / 22px = 10 rows visible; both a 50-row and a 5_000-row tree shape ~10 rows.
+        // ROW_HEIGHT_PX * 10 px tall; both a 50-row and a 5_000-row tree shape ~10 rows.
         let small = visible_count(50);
         let huge = visible_count(5_000);
         assert_eq!(small, huge, "visible count must not grow with tree size");
@@ -414,10 +414,11 @@ mod tests {
     /// O(visible) realization regardless of tree size.
     fn realized_for_rows(cx: &mut TestAppContext, rows: Vec<VisibleRow>) -> usize {
         let (_view, vcx) = cx.add_window_view(|_window, _cx| gpui::Empty);
-        // Fixed viewport: 220px tall at 22px row height = 10 visible rows.
+        // Fixed viewport: ROW_HEIGHT_PX * 10 tall = 10 visible rows.
+        let rh = crate::virtualization::ROW_HEIGHT_PX;
         let space = size(
             AvailableSpace::Definite(px(300.0)),
-            AvailableSpace::Definite(px(220.0)),
+            AvailableSpace::Definite(px(rh * 10.0)),
         );
         rows_realized_reset();
         let rows_rc = std::rc::Rc::new(rows);
