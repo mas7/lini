@@ -1418,32 +1418,45 @@ mod tests {
         assert!(visible, "a.rs must appear in rows after reveal");
     }
 
-    /// `reveal` on a path that is NOT under the workspace root silently does nothing
-    /// — `node_at_path` returns `None` and `selected` is unchanged.
+    /// `reveal` on a path that is NOT under the workspace root is a structural no-op:
+    /// `node_at_path` returns `None`, `selected` is set to `None` inside `reveal`, and
+    /// `rebuild_rows` then resets it to the first visible row (since `None` is never
+    /// `sel_present`).  The row cache must be unchanged (same rows, non-empty).
     #[gpui::test]
     fn reveal_path_not_under_root_is_noop(cx: &mut gpui::TestAppContext) {
         let ws = mutation_workspace();
         let view = cx.new(|cx| ExplorerView::new(ws, cx));
 
-        // Record the selection before.
-        let sel_before = view.read_with(cx, |v, _| v.selected());
+        // Capture the first row id and the full row list before reveal.
+        let (first_row_id, rows_before) = view.read_with(cx, |v, _| {
+            let rows = v.rows();
+            let first = rows.first().map(|r| r.id);
+            let names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
+            (first, names)
+        });
 
-        // Reveal a path outside /root.
+        // Reveal a path outside /root — workspace root is /root, so /elsewhere/… is foreign.
         view.update(cx, |v, cx| {
             v.reveal(Path::new("/elsewhere/some/file.txt"), cx);
         });
 
-        // Selection must be unchanged (or None if node_at_path returned None).
         let sel_after = view.read_with(cx, |v, _| v.selected());
-        // The reveal finds no node → selected becomes None (rebuild_rows resets it to first).
-        // Either way the view must not panic and the row cache must still be non-empty.
-        assert!(
-            view.read_with(cx, |v, _| !v.rows().is_empty()),
-            "row cache must remain non-empty after a no-op reveal"
+
+        // The real contract: `node_at_path` returns None → `rebuild_rows` clamps `selected`
+        // to the first visible row (not None, not some arbitrary other node).
+        assert_eq!(
+            sel_after, first_row_id,
+            "after revealing an off-root path, selection must be reset to the first row \
+             (rebuild_rows clamps None → first visible row)"
         );
-        // sel_after should be either unchanged or the first row (clamped by rebuild_rows).
-        // The important invariant is: no panic and the tree is still usable.
-        let _ = (sel_before, sel_after);
+
+        // Row list must be structurally unchanged.
+        let rows_after: Vec<String> =
+            view.read_with(cx, |v, _| v.rows().iter().map(|r| r.name.clone()).collect());
+        assert_eq!(
+            rows_after, rows_before,
+            "row cache must be identical after a no-op reveal (no tree mutations)"
+        );
     }
 
     /// `clamp_scroll` keeps `scroll_top_rows` in `[0, max(0, rows − viewport)]`.

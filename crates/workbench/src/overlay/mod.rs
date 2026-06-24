@@ -172,10 +172,16 @@ pub struct FuzzyOverlay<K: Clone + 'static> {
     /// back to a row index.
     content_top: Rc<Cell<f32>>,
 
-    /// The current scroll offset in fractional rows.  Written by the host's
-    /// scroll handler and threaded into `click_at_y` so a click's row index
-    /// accounts for how far the list has been scrolled (a click at the same
-    /// physical `y` maps to a different item when the list is scrolled down).
+    /// The current scroll offset in fractional rows.
+    ///
+    /// **Deferred (Task 16):** overlay scroll-following is not yet wired.  In production this field
+    /// is always `0.0` — `set_scroll_top_rows` is never called by the live `Render` path (which
+    /// passes a hardcoded `0.0` to `OverlayElement::new`).  `click_at_y`'s scroll term is therefore
+    /// currently always `0`, and clicks map correctly at scroll=0.
+    ///
+    /// `set_scroll_top_rows` is the seam the future scroll-event wiring (Task 16) will use; it is
+    /// validated today by `click_at_y_honors_nonzero_scroll_offset` so the formula is correct and
+    /// the accessor is demonstrably not dead scaffolding.
     scroll_top_rows: f32,
 }
 
@@ -418,7 +424,10 @@ impl<K: Clone + 'static> Render for FuzzyOverlay<K> {
         gpui::div().child(OverlayElement::<K>::new(
             items,
             order,
-            0.0, // scroll_top_rows wired per-scroll-event (Task 16)
+            // Hardcoded 0.0: overlay scroll-following is deferred (Task 16). When Task 16
+            // wires the scroll-event handler, it will call `set_scroll_top_rows` and thread
+            // `self.scroll_top_rows` here instead.
+            0.0,
             selected,
             content_top,
         ))
