@@ -331,7 +331,13 @@ mod prop {
     use proptest::prelude::*;
 
     /// Known manifest top-level field names, included at wrong types to drive `TypeMismatch` paths.
-    const KNOWN_TOP: &[&str] = &["id", "version", "activationEvents", "capabilities", "contributes"];
+    const KNOWN_TOP: &[&str] = &[
+        "id",
+        "version",
+        "activationEvents",
+        "capabilities",
+        "contributes",
+    ];
     /// Known `contributes.*` field names used to drive the contribution-list degrade paths.
     const KNOWN_CONTRIB: &[&str] = &[
         "commands",
@@ -380,9 +386,7 @@ mod prop {
                         inner,
                         0..8,
                     )
-                    .prop_map(|m| {
-                        serde_json::Value::Object(m.into_iter().collect())
-                    }),
+                    .prop_map(|m| { serde_json::Value::Object(m.into_iter().collect()) }),
                 ]
             },
         )
