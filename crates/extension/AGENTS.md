@@ -41,8 +41,14 @@ not listed stays private.
   in H4.)** Parses the manifest's raw `activation_events` (degrades on unknown/malformed, never
   panics) and matches a runtime trigger to the extensions it lazily activates (once-only); the
   wasmtime instantiation it gates lives in a later workstream task.
-- **Capability** (`capability`): `Capability`, `GrantSet` (default-deny), `GrantWarning`.
-- **Limits** (`limits`): `Limits`, `MAX_ACTIVATION_DEADLINE`, `MAX_GUEST_MEMORY_BYTES`.
+- **Capability** (`capability`): `Capability`, `GrantSet` (default-deny). **(SHIPPED in H5.)**
+  `Capability::parse_all` is the seam from the manifest's raw `capabilities` (degrades on unknown,
+  never panics); `GrantSet::check`/`check_fs_read` name the refused WIT `import` + needed capability
+  in a `CapabilityDenied`. The default (empty) set permits nothing; `editor:write` subsumes a read
+  use but `editor:read` never grants write; a wildcard `fs:read` glob is flagged via `has_wildcard`.
+- **Limits** (`limits`): `StoreLimitsSpec`, `MAX_ACTIVATION_DEADLINE`, `MAX_GUEST_MEMORY_BYTES`.
+  **(SHIPPED in H5.)** Pure, clock-free values; workstream S5 maps `StoreLimitsSpec` onto wasmtime's
+  `StoreLimitsBuilder` + epoch deadline.
 - **Host seam** (`host`): the service traits `HostEditor`, `HostWorkspace`, `HostStatusBar`,
   `HostNotify` (defined here, implemented in `workbench`), and the wasmtime host driver.
 
