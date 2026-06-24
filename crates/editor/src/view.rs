@@ -253,8 +253,7 @@ impl EditorView {
                         // Apply the degrade under the same supersession check: if a newer edit
                         // has already arrived, discard this stale degrade decision.
                         if let Some(s) = view.syntax.as_mut() {
-                            if s.current_generation() == started {
-                                s.degrade();
+                            if s.degrade_if_current(started) {
                                 cx.notify();
                             }
                         }
