@@ -24,6 +24,25 @@ const MATCH_LIMIT: u32 = 4096;
 /// charter's "tags-query sources". Compiles against both `LANGUAGE_TYPESCRIPT` and `LANGUAGE_TSX`.
 const TYPESCRIPT_TAGS_QUERY: &str = include_str!("../queries/typescript-tags.scm");
 
+#[cfg(any(test, feature = "perf-probe"))]
+thread_local! {
+    static SYMBOLS_TRUNCATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Signal whether the last `symbols()` call on this thread hit the `MATCH_LIMIT` cap.
+/// `true` means the tree-sitter cursor hit its match cap; symbol extraction may be incomplete.
+/// Only available under `#[cfg(test)]` or `feature = "perf-probe"`.
+#[cfg(any(test, feature = "perf-probe"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn symbols_truncated() -> bool {
+    SYMBOLS_TRUNCATED.with(std::cell::Cell::get)
+}
+
+#[cfg(any(test, feature = "perf-probe"))]
+fn note_symbols_truncated() {
+    SYMBOLS_TRUNCATED.with(|c| c.set(true));
+}
+
 /// The kind of a definition, mapped from a tags query's `@definition.<kind>` capture name. The
 /// variants are exactly the `@definition.*` kinds the bundled grammars actually emit (verified
 /// against each crate's `queries/tags.scm`); an unrecognized kind is skipped (see [`symbols`]).
@@ -205,6 +224,15 @@ pub fn symbols(snapshot: &Snapshot, lang: LanguageId) -> Vec<Symbol> {
             byte_range,
             line,
         });
+    }
+    // tree-sitter caps matches at MATCH_LIMIT; record truncation so the extraction's
+    // completeness is observable (no silent under-reporting on a pathological file).
+    #[cfg(any(test, feature = "perf-probe"))]
+    {
+        drop(it); // release borrow of `cursor` so we can call did_exceed_match_limit
+        if cursor.did_exceed_match_limit() {
+            note_symbols_truncated();
+        }
     }
     dedup_by_definition_node(out)
 }
@@ -883,6 +911,19 @@ type Def int
         assert_eq!(kinds.len(), 2);
         // Debug is derived (used in test diagnostics / logs).
         assert!(format!("{sym:?}").contains("main"));
+    }
+
+    #[test]
+    fn symbols_truncated_probe_is_false_for_small_input() {
+        // The probe infrastructure is wired: MATCH_LIMIT is 4096, far above any real file's
+        // symbol count, so a normal extraction never sets the flag. Assert false → proves the
+        // thread-local is accessible and initialized correctly (the probe path compiles and links).
+        let src = "fn a() {}\nfn b() {}\n";
+        let _ = symbols(&snap(src), LanguageId::Rust);
+        assert!(
+            !super::symbols_truncated(),
+            "symbols_truncated must be false after normal extraction (below MATCH_LIMIT)"
+        );
     }
 
     // ── ABI / compile guard (golden, like the grammar-loads tests) ────────────

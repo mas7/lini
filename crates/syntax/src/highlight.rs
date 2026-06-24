@@ -464,4 +464,22 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn highlight_handles_multibyte_identifiers() {
+        // A string literal containing multi-byte chars: the run byte-lengths must tile
+        // the row's full glyph byte length without splitting a codepoint.
+        let src = "fn café() { let π = \"naïve ☕\"; }\n";
+        let snap = Buffer::new(src).snapshot();
+        let tree = reparse(&snap, None, LanguageId::Rust, &|| false).unwrap();
+        let (lang, query_src) = grammar(LanguageId::Rust);
+        let query = tree_sitter::Query::new(&lang, query_src).unwrap();
+        let names: Vec<&str> = query.capture_names().to_vec();
+        let map = HighlightMap::build(&names, capture_resolver(&names));
+        let cache = highlight(&tree, &snap, 0..src.len(), &query, &map);
+        // Row 0's runs must sum to the row's byte length (minus the trailing '\n').
+        let row0_bytes = src.find('\n').unwrap();
+        let sum: usize = cache.runs(0).iter().map(|r| r.len as usize).sum();
+        assert_eq!(sum, row0_bytes, "runs must tile the full multi-byte row");
+    }
 }
