@@ -50,7 +50,14 @@ not listed stays private.
   **(SHIPPED in H5.)** Pure, clock-free values; workstream S5 maps `StoreLimitsSpec` onto wasmtime's
   `StoreLimitsBuilder` + epoch deadline.
 - **Host seam** (`host`): the service traits `HostEditor`, `HostWorkspace`, `HostStatusBar`,
-  `HostNotify` (defined here, implemented in `workbench`), and the wasmtime host driver.
+  `HostNotify` (defined here, implemented in `workbench`), the host value types `HostRange`,
+  `HostEdit`, `HostLevel`, the capability-gated `HostState` (its `guarded_*` methods enforce the
+  default-deny `GrantSet` BEFORE any host resource is touched, plus the `limiter()` `ResourceLimiter`
+  hook over the `StoreLimitsSpec` memory cap), and `build_engine()` (the hardened wasmtime `Engine`:
+  epoch-interruption + component-model; async runs via the crate's `async` feature). **(Host CORE
+  SHIPPED in S5.)** The thin wasmtime glue — the `bindgen!` host bindings over `wit/lini.wit`, the
+  `component::Linker`, and the `ExtensionImports for HostState` shims — is DEFERRED to the X
+  integration task, where the wasm round-trip exercises and covers it.
 
 Each module currently ships a documented placeholder so the crate compiles; its owning workstream
 task replaces the placeholder with the real surface and updates this section in the same change

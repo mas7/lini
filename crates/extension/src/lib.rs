@@ -31,6 +31,10 @@ pub mod registry;
 pub use activation::{ActivationEvent, ActivationSet, ActivationTrigger};
 pub use capability::{Capability, GrantSet};
 pub use error::{CapabilityDenied, HostError, ManifestError, ManifestWarning, RegistryError};
+pub use host::{
+    build_engine, HostEdit, HostEditor, HostLevel, HostNotify, HostRange, HostState, HostStatusBar,
+    HostWorkspace,
+};
 pub use limits::{StoreLimitsSpec, MAX_ACTIVATION_DEADLINE, MAX_GUEST_MEMORY_BYTES};
 pub use manifest::{
     Alignment, CommandContribution, Contributions, KeybindingContribution, LanguageContribution,
