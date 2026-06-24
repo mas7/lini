@@ -423,7 +423,10 @@ impl ExplorerView {
         for ancestor in ancestors.iter().take(ancestors.len().saturating_sub(1)) {
             if let Some(id) = self.workspace.node_at_path(ancestor) {
                 if let Err(e) = self.workspace.expand(id) {
-                    lini_editor::diag::error("explorer reveal expand", &e);
+                    lini_editor::diag::error(
+                        &format!("explorer reveal expand (ancestor={ancestor:?})"),
+                        &e,
+                    );
                 }
             }
         }

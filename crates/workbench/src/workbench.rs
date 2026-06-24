@@ -384,7 +384,7 @@ impl Workbench {
         let mut stream = match provider.watch(&root) {
             Ok(stream) => stream,
             Err(e) => {
-                lini_editor::diag::error("filesystem watch", &e);
+                lini_editor::diag::error(&format!("filesystem watch (root={root:?})"), &e);
                 return;
             }
         };
@@ -724,7 +724,10 @@ impl Workbench {
                         match self.store.update(cx, |s, cx| s.save(&path, cx)) {
                             Ok(_) => {}
                             Err(e) => {
-                                lini_editor::diag::error("palette save", &e);
+                                lini_editor::diag::error(
+                                    &format!("palette save (path={})", path.display()),
+                                    &e,
+                                );
                             }
                         }
                     }
