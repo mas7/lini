@@ -40,3 +40,4 @@ pub use manifest::{
     Alignment, CommandContribution, Contributions, KeybindingContribution, LanguageContribution,
     Manifest, SettingsContribution, StatusBarItemContribution, ThemeContribution,
 };
+pub use registry::{PrecedenceTier, Registry};

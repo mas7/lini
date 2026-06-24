@@ -90,14 +90,20 @@ pub enum ManifestWarning {
 /// A fatal error ingesting a manifest into the contribution registry.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RegistryError {
-    /// Two extensions in the same precedence tier claimed the same contribution id.
-    ///
-    /// Across tiers the higher tier wins (no error); within a tier a collision is unresolvable and
-    /// must be reported to the user rather than silently dropping one contributor.
-    #[error("duplicate contribution id `{id}` within one precedence tier")]
-    DuplicateId {
-        /// The colliding fully-qualified contribution id.
+    /// Two extensions in the same precedence tier claimed the same contribution id. Across tiers the
+    /// higher tier wins (no error); within a tier a collision is unresolvable and must be surfaced.
+    #[error(
+        "duplicate contribution id `{id}` at precedence tier `{tier}` (claimed by `{a}` and `{b}`)"
+    )]
+    DuplicateAtTier {
+        /// The colliding contribution id.
         id: String,
+        /// The precedence tier name the collision occurred at.
+        tier: &'static str,
+        /// One colliding source extension id.
+        a: String,
+        /// The other colliding source extension id.
+        b: String,
     },
 }
 
@@ -124,8 +130,11 @@ mod tests {
         };
         assert!(m.to_string().contains("expected"));
 
-        let r = RegistryError::DuplicateId {
+        let r = RegistryError::DuplicateAtTier {
             id: "lini.word-count".to_string(),
+            tier: "default",
+            a: "ext-a".to_string(),
+            b: "ext-b".to_string(),
         };
         assert!(r.to_string().contains("word-count"));
     }
@@ -173,8 +182,11 @@ mod tests {
 
     #[test]
     fn registry_error_duplicate_id() {
-        let e = RegistryError::DuplicateId {
+        let e = RegistryError::DuplicateAtTier {
             id: "lini.word-count".to_string(),
+            tier: "default",
+            a: "ext-a".to_string(),
+            b: "ext-b".to_string(),
         };
         assert!(e.to_string().contains("word-count"));
         assert!(e.to_string().contains("precedence tier"));

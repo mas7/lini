@@ -36,7 +36,13 @@ not listed stays private.
   guest trap is a *value*, never an abort. **(Stub shipped this task; variants grow with H2/H4/H6.)**
 - **Manifest** (`manifest`): `Manifest`, `Contributions`, and the per-contribution descriptors;
   `Manifest::parse(&str) -> Result<(Manifest, Vec<ManifestWarning>), ManifestError>`.
-- **Registry** (`registry`): `Registry`, `PrecedenceTier`.
+- **Registry** (`registry`): `Registry`, `PrecedenceTier`. **(SHIPPED in H7.)** Ingests manifests
+  and dedups colliding contribution ids by precedence TIER (`Fallback < Default < Extend <
+  Override`): a strictly-higher tier wins, a strictly-lower ingest is a silent no-op, and a same-tier
+  id collision is a fatal `RegistryError::DuplicateAtTier` (it names both colliding source extensions
+  and the tier). The typed queries (`commands()`/`keybindings()`/`themes()`/`languages()`/
+  `settings()`/`status_bar_items()`) return the winning contributions in id-sorted, deterministic
+  order (each kind is a `BTreeMap` keyed by id; the keybinding key is the composite `key@command`).
 - **Activation** (`activation`): `ActivationEvent`, `ActivationTrigger`, `ActivationSet`. **(SHIPPED
   in H4.)** Parses the manifest's raw `activation_events` (degrades on unknown/malformed, never
   panics) and matches a runtime trigger to the extensions it lazily activates (once-only); the
