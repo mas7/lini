@@ -463,6 +463,12 @@ fn map_notify_event(event: notify::Event) -> Vec<WatchEvent> {
             })
             .collect(),
         EventKind::Modify(notify::event::ModifyKind::Name(notify::event::RenameMode::Both)) => {
+            // notify delivers `RenameMode::Both` as a single event with two paths:
+            // paths[0] = source (old name), paths[1] = destination (new name).
+            // We expose this as one WatchEvent::Renamed { from: paths[0], to: paths[1] }.
+            // The outer `.path` field of WatchEvent is also set to paths[0] (the source)
+            // for consistency with other event variants — callers that only read `.path`
+            // see the pre-rename location.
             if event.paths.len() >= 2 {
                 vec![WatchEvent {
                     path: event.paths[0].clone(),
