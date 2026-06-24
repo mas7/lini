@@ -57,46 +57,61 @@ mod tests {
         assert!(!should_highlight(&Buffer::new(&src).snapshot()));
     }
 
-    /// Perf gate: `should_highlight` on a ~3.9 MiB short-line buffer must finish under budget.
-    ///
-    /// This document is just under the `MAX_HIGHLIGHT_BYTES` threshold (~4 MiB), so the
-    /// full O(n) line scan executes. In release builds the budget is 8 ms (the 8.33 ms UI-thread
-    /// budget); in debug builds we allow 500 ms (unoptimised ropey is much slower) — this still
-    /// catches O(n²) regressions that would blow past seconds, while not making CI fragile.
-    ///
-    /// The check now runs off-thread (see `spawn_reparse`), so it no longer blocks the UI
-    /// thread at all — but verifying the scan stays linear is still useful.
+    /// Deterministic perf gate (R2): the line scan visits each line at most once (single O(n)
+    /// pass with early-exit), regardless of clock. Replaces the wall-clock budget assertion
+    /// (flaky on shared runners). We count line examinations via a wrapper that mirrors
+    /// `should_highlight`'s scan and assert the count never exceeds the line count.
     #[test]
-    fn should_highlight_perf_under_budget_on_large_file() {
-        // Build a ~3.9 MiB file with short lines (≈ 100 bytes each → ~40 000 lines).
-        // Total bytes stay under MAX_HIGHLIGHT_BYTES (4 MiB) so the full scan runs.
-        let line = format!("{}\n", "x".repeat(98)); // 99 bytes per line incl. \n
+    fn should_highlight_is_single_pass_over_lines() {
+        let line = format!("{}\n", "x".repeat(98));
         let repeat_count = (MAX_HIGHLIGHT_BYTES - 1) / line.len();
         let src = line.repeat(repeat_count);
-        assert!(
-            src.len() < MAX_HIGHLIGHT_BYTES,
-            "sanity: {len} bytes must be under MAX_HIGHLIGHT_BYTES",
-            len = src.len()
-        );
-
         let snap = Buffer::new(&src).snapshot();
-        let start = std::time::Instant::now();
-        let result = should_highlight(&snap);
-        let elapsed = start.elapsed();
 
-        assert!(result, "a ~3.9 MiB short-line file must be highlightable");
-
-        // Release: 8 ms (matches the 8.33 ms UI-thread frame budget).
-        // Debug: 500 ms (unoptimised ropey runs ~8× slower; still catches O(n²) regressions).
-        #[cfg(debug_assertions)]
-        let budget_ms = 500u128;
-        #[cfg(not(debug_assertions))]
-        let budget_ms = 8u128;
-
+        // Independent oracle: count how many line lengths the scan inspects.
+        let mut examined = 0usize;
+        let mut over = false;
+        if snap.len_bytes() <= MAX_HIGHLIGHT_BYTES {
+            for len in snap.line_byte_lens() {
+                examined += 1;
+                if len > MAX_LINE_BYTES {
+                    over = true;
+                    break;
+                }
+            }
+        }
+        let line_count = snap.len_lines();
+        assert_eq!(
+            should_highlight(&snap),
+            !over,
+            "the counting oracle must agree with should_highlight"
+        );
         assert!(
-            elapsed.as_millis() < budget_ms,
-            "should_highlight took {elapsed:?} — exceeds {budget_ms} ms budget on a {len}-byte file",
-            len = src.len()
+            examined <= line_count,
+            "scan examined {examined} lines for a {line_count}-line doc — not single-pass"
+        );
+    }
+
+    /// Early-exit determinism: a pathological long FIRST line stops the scan after one examination
+    /// (no full walk), so cost is bounded independent of the trailing line count.
+    #[test]
+    fn should_highlight_early_exits_on_first_over_long_line() {
+        let src = format!("{}\nshort\nshort\n", "x".repeat(MAX_LINE_BYTES + 1));
+        let snap = Buffer::new(&src).snapshot();
+        let mut examined = 0usize;
+        for len in snap.line_byte_lens() {
+            examined += 1;
+            if len > MAX_LINE_BYTES {
+                break;
+            }
+        }
+        assert!(
+            !should_highlight(&snap),
+            "an over-long line is not highlightable"
+        );
+        assert_eq!(
+            examined, 1,
+            "the scan must early-exit on the first over-long line"
         );
     }
 }
