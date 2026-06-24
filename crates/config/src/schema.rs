@@ -94,6 +94,11 @@ impl Config {
     /// honor user-layer absolute paths it passes the user config dir instead. Passing `None`
     /// rejects every `Path` (no trusted root → nothing is read).
     ///
+    /// Note: a symlink *inside* `config_dir` that points to a target outside it is still followed —
+    /// confinement is checked against the lexical joined path, not the canonicalized one.  True
+    /// hermetic confinement (e.g. preventing symlink escapes) would require `canonicalize`, which
+    /// is intentionally omitted here; the fs follow-and-trust seam treats symlinks as intentional.
+    ///
     /// # Logging
     ///
     /// Failures (I/O errors or serialization edge cases) are logged to `stderr` with the prefix

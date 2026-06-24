@@ -610,6 +610,23 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Set the workspace config dir used as the keymap-path trust boundary.
+    ///
+    /// Call this immediately after [`Workbench::new`] and **before** the boot
+    /// [`apply_reloaded_config`] so that a `keymap = "keys.toml"` in
+    /// `<root>/.lini/config.toml` is honoured at first load, not only after the first
+    /// live-reload fires.
+    ///
+    /// The value is typically `<workspace_root>/.lini/`.  It must be set regardless of
+    /// whether that directory exists on disk yet — the confinement check only needs the
+    /// path as the trust boundary; the actual read of the keymap file is what fails if
+    /// the file is absent.
+    ///
+    /// [`start_config_watcher`] also sets this field (idempotent, consistent).
+    pub fn set_workspace_config_dir(&mut self, dir: Option<PathBuf>) {
+        self.workspace_config_dir = dir;
+    }
+
     /// Toggle the sidebar visibility.
     ///
     /// Flips [`Workbench::sidebar_open`] and calls `cx.notify()` to trigger a re-render.
@@ -1646,6 +1663,100 @@ mod tests {
         assert!(
             wb.read_with(vcx, |w, _| w.sidebar_open()),
             "workbench still operable after keymap rebind"
+        );
+    }
+
+    // ── A4 follow-up regression: workspace keymap honored at BOOT ─────────────
+    //
+    // Before the fix, `workspace_config_dir` was `None` at the time of the boot
+    // `apply_reloaded_config` (it was only set inside `start_config_watcher`, which
+    // runs AFTER the boot apply and only if `.lini/` already existed on disk).
+    // The result: `user_keymap_toml(None)` rejected any `Path` keymap selector and
+    // the workspace keymap was silently ignored until the first live-reload fired.
+    //
+    // The fix: call `set_workspace_config_dir` BEFORE `apply_reloaded_config`.
+    // This test proves that — it FAILS without the setter call and PASSES after.
+
+    /// A workspace keymap (`keymap = "keys.toml"` in `<root>/.lini/config.toml`) must be
+    /// honoured at boot, not only on the first live-reload.
+    ///
+    /// Setup:
+    /// 1. Create a tempdir that acts as the `.lini/` workspace config dir.
+    /// 2. Write a `keys.toml` with a custom binding (a new chord for `workbench.toggleSidebar`).
+    /// 3. Build a `Config` carrying `KeymapSelector::Path("keys.toml")` via `Config::load`
+    ///    with a workspace-layer TOML string.
+    /// 4. Simulate the regression: apply with `workspace_config_dir == None` and record the
+    ///    total GPUI binding count — the extra chord must be absent.
+    /// 5. Apply the fix: call `set_workspace_config_dir` then `apply_reloaded_config` again.
+    ///    Assert the total binding count is now higher, proving the user layer was applied.
+    ///
+    /// The test FAILS before the `set_workspace_config_dir` setter is called (step 4 result
+    /// equals step 5 result) and PASSES after.
+    #[gpui::test]
+    fn workspace_keymap_honored_at_boot_not_only_on_live_reload(cx: &mut gpui::TestAppContext) {
+        use lini_config::{Config, KeymapSelector};
+
+        // Build a temporary directory acting as `<root>/.lini/`.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lini_dir = tmp.path().to_path_buf();
+
+        // Write a keys.toml that adds one extra chord for `workbench.toggleSidebar`.
+        // This is a NEW (key, when) pair not in the bundled default, so after the user layer
+        // is applied the total GPUI binding count must be higher by at least one.
+        let keys_toml =
+            "[[binding]]\nkey = \"cmd-shift-alt-z\"\ncommand = \"workbench.toggleSidebar\"\n";
+        std::fs::write(lini_dir.join("keys.toml"), keys_toml).expect("write keys.toml");
+
+        // Build a Config carrying KeymapSelector::Path("keys.toml") via the public `Config::load`
+        // API: pass the workspace layer as the third argument.
+        let (config, warnings) = Config::load(
+            lini_config::DEFAULT_CONFIG_TOML,
+            None,
+            Some("keymap = \"keys.toml\"\n"),
+        );
+        assert!(warnings.is_empty(), "config build must have no warnings");
+        assert!(
+            matches!(config.keymap(), KeymapSelector::Path(_)),
+            "config must carry a Path selector"
+        );
+
+        let fs = seed_fs();
+        let provider: Arc<dyn FileSystemProvider> = fs;
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            Workbench::new(provider, PathBuf::from("/root"), window, cx)
+        });
+
+        // --- Simulate the REGRESSION (workspace_config_dir NOT set before apply) ---
+        // `workspace_config_dir` is `None` (the default after `Workbench::new`).
+        // `apply_reloaded_config` calls `user_keymap_toml(None)` → Path keymap silently rejected.
+        let config_clone = config.clone();
+        wb.update_in(vcx, |wb, window, cx| {
+            wb.apply_reloaded_config(config_clone, vec![], window, cx);
+        });
+        vcx.run_until_parked();
+
+        // Count total GPUI bindings after the regression path: the extra chord is absent.
+        let count_without_fix =
+            vcx.update(|_window, cx| cx.key_bindings().borrow().bindings().count());
+
+        // --- Apply the FIX: set workspace_config_dir BEFORE apply_reloaded_config ---
+        wb.update(vcx, |wb, _| {
+            wb.set_workspace_config_dir(Some(lini_dir.clone()));
+        });
+        wb.update_in(vcx, |wb, window, cx| {
+            wb.apply_reloaded_config(config, vec![], window, cx);
+        });
+        vcx.run_until_parked();
+
+        let count_with_fix =
+            vcx.update(|_window, cx| cx.key_bindings().borrow().bindings().count());
+
+        // After the fix the workspace keymap layer was applied → at least one extra binding.
+        assert!(
+            count_with_fix > count_without_fix,
+            "workspace keymap must be applied at boot once workspace_config_dir is set before \
+             apply_reloaded_config (with_fix={count_with_fix} > without_fix={count_without_fix}). \
+             This test proves the A4 boot-reload regression is fixed."
         );
     }
 

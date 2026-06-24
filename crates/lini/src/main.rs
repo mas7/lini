@@ -191,6 +191,13 @@ fn main() {
                     cx.new(|cx| {
                         let mut wb = Workbench::new(provider.clone(), root.clone(), window, cx);
 
+                        // Populate the workspace config dir BEFORE the boot apply so that a
+                        // `keymap = "keys.toml"` in `<root>/.lini/config.toml` is honoured on
+                        // first load, not only after the first live-reload fires (regression fix:
+                        // A4 follow-up).  The dir is `<root>/.lini/` regardless of whether it
+                        // exists yet — the confinement check only needs the path.
+                        wb.set_workspace_config_dir(workspace_dir.clone());
+
                         // Apply the boot config immediately so the first render uses the configured
                         // theme.  Re-uses the Task-19 reconcile path — one authoritative apply
                         // code path for both boot and live hot-reload.
