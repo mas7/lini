@@ -21,6 +21,11 @@ jobs:
           fetch-depth: 0
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
         run: rustup show
+      - name: Add wasm32-wasip2 target
+        # Phase 6: the word-count host integration test loads a real component built from
+        # extensions/word-count/. rust-toolchain.toml also declares this target; `rustup show`
+        # above honours it, but add it explicitly so the step is self-documenting and order-safe.
+        run: rustup target add wasm32-wasip2
       - name: Cache cargo
         # rust-cache keys on Cargo.lock + Cargo.toml; the gpui git-dep is part of the lock, so the
         # heavy gpui dep tree is cached after the first (slow) run.
@@ -57,6 +62,11 @@ jobs:
         # --locked enforces the committed Cargo.lock: CI fails if any dependency would float, which is
         # what keeps the grammars (and all deps) pinned as the "one locked unit" the workspace requires.
         run: cargo build --workspace --locked
+      - name: Build wasm fixtures
+        # Compiles extensions/word-count/ to a wasm32-wasip2 component at
+        # extensions/word-count/target/wasm32-wasip2/release/word_count.wasm, which
+        # crates/extension/tests/host_integration.rs loads. Kept tiny so build time is bounded.
+        run: cargo xtask build-fixtures
       - name: Test
         # gpui::test annotated smokes run headlessly via gpui_platform's headless test context
         # (no display required). The deterministic projection/gate tests (prepaint_shapes_only_visible_rows)
