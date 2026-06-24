@@ -82,8 +82,9 @@ pub(crate) fn load_user_themes(
         return;
     };
     let Some(themes_table) = themes_value.as_table() else {
-        // The [themes] key exists but is not a table — silently ignore (the schema layer will
-        // warn about it via UnknownKey / TypeMismatch).
+        // The [themes] key exists but is not a TOML table — skip the entire themes block.
+        // The schema validator catches structural type errors via TypeMismatch; we do not
+        // double-warn here.
         return;
     };
     for (name, value) in themes_table {
