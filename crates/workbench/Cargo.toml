@@ -19,6 +19,7 @@ lini-commands = { path = "../commands" }
 lini-extension = { path = "../extension" }
 gpui          = { workspace = true }
 gpui_platform = { workspace = true }
+regex         = { workspace = true }
 thiserror     = { workspace = true }
 
 [features]
