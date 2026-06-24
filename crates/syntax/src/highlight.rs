@@ -213,15 +213,31 @@ fn fill_runs(caps: &[(usize, usize, StyleId)], line_len: usize) -> Vec<TokenRun>
     runs
 }
 
+/// The maximum byte length of any recognised line break (`\r\n` = 2 bytes).
+const MAX_LINE_BREAK_BYTES: usize = 2;
+
 /// The line's glyph byte length (its byte span minus a single trailing line break).
+///
+/// Probes ONLY the final [`MAX_LINE_BREAK_BYTES`] bytes of the row rather than collecting the whole
+/// (possibly 32 KiB) line into a `String`. The break is at most `\r\n` (2 bytes); reading a
+/// 2-byte tail is sufficient to detect all single-`\n` and `\r\n` terminators.
 fn strip_break_len(text: &Snapshot, row: usize, span_len: usize) -> usize {
-    let line = text.line(row);
-    let raw: String = line.chunks().collect();
-    let stripped = raw
+    if span_len == 0 {
+        return 0;
+    }
+    let line_start = text.point_to_byte(lini_core::Point { row, col: 0 });
+    let line_end = line_start + span_len;
+    // Read only the last ≤ MAX_LINE_BREAK_BYTES of the row — no full-row allocation.
+    let tail_start = line_end
+        .saturating_sub(MAX_LINE_BREAK_BYTES)
+        .max(line_start);
+    let tail: String = text.byte_slice(tail_start..line_end).chunks().collect();
+    let stripped = tail
         .strip_suffix('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .unwrap_or(&raw);
-    stripped.len().min(span_len)
+        .unwrap_or(&tail);
+    let break_len = tail.len() - stripped.len();
+    span_len.saturating_sub(break_len)
 }
 
 /// A `tree_sitter::TextProvider` over a `Snapshot`'s rope. Returns the node's bytes for predicate
@@ -463,6 +479,18 @@ mod tests {
                 "at least one styled run must exist"
             );
         }
+    }
+
+    /// B6: `strip_break_len` must compute the glyph length from a bounded byte tail (≤ 2 bytes),
+    /// never by collecting the whole (possibly 32 KiB) row into a `String`. Assert correctness on
+    /// the cases that matter: `\n`, `\r\n`, and a row with no trailing break.
+    #[test]
+    fn strip_break_len_matches_full_row_oracle() {
+        // "hello\n" (6 bytes, row 0), "world\r\n" (7 bytes, row 1), "no_break" (8 bytes, row 2)
+        let snap = Buffer::new("hello\nworld\r\nno_break").snapshot();
+        assert_eq!(strip_break_len(&snap, 0, 6), 5); // "hello\n" → glyph len 5
+        assert_eq!(strip_break_len(&snap, 1, 7), 5); // "world\r\n" → glyph len 5
+        assert_eq!(strip_break_len(&snap, 2, 8), 8); // "no_break" (no break) → 8
     }
 
     #[test]
