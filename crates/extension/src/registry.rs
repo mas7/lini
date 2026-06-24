@@ -348,3 +348,51 @@ mod tests {
         assert_eq!(bars[0].id, "full.bar");
     }
 }
+
+#[cfg(test)]
+mod prop {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::manifest::Manifest;
+    use proptest::prelude::*;
+    use std::collections::BTreeMap;
+
+    fn tier(i: u8) -> PrecedenceTier {
+        match i % 4 {
+            0 => PrecedenceTier::Fallback,
+            1 => PrecedenceTier::Default,
+            2 => PrecedenceTier::Extend,
+            _ => PrecedenceTier::Override,
+        }
+    }
+
+    proptest! {
+        // For a stream of (cmd_id, tier) ingests with DISTINCT (id,tier) pairs, the winning title
+        // for each id equals the highest-tier entry's title — matching an independent fold oracle.
+        #[test]
+        fn highest_tier_wins_per_id(entries in proptest::collection::vec((0u8..4, 0u8..6), 0..30)) {
+            // Deduplicate to distinct (id,tier) so no same-tier collision occurs.
+            let mut seen = std::collections::BTreeSet::new();
+            let entries: Vec<(u8, u8)> = entries.into_iter()
+                .filter(|(t, id)| seen.insert((*t, *id)))
+                .collect();
+
+            let mut reg = Registry::new();
+            let mut oracle: BTreeMap<u8, (PrecedenceTier, String)> = BTreeMap::new();
+            for (ti, id) in &entries {
+                let title = format!("ext{ti}");
+                let src = format!(
+                    r#"{{"id":"e{ti}{id}","version":"1.0.0","contributes":{{"commands":[{{"id":"c{id}","title":"{title}"}}]}}}}"#
+                );
+                let m = Manifest::parse(&src).unwrap().0;
+                reg.ingest(&m, tier(*ti)).unwrap();
+                let e = oracle.entry(*id).or_insert((PrecedenceTier::Fallback, String::new()));
+                if tier(*ti) >= e.0 { *e = (tier(*ti), title); }
+            }
+            for c in reg.commands() {
+                let id: u8 = c.id.trim_start_matches('c').parse().unwrap();
+                prop_assert_eq!(&c.title, &oracle[&id].1);
+            }
+        }
+    }
+}
