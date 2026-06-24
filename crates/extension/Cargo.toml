@@ -19,9 +19,17 @@ thiserror = { workspace = true }
 # the host runtime lands (workstream S5+) — cargo does not warn on a declared-but-unused manifest dep.
 wasmtime = { workspace = true }
 wit-bindgen = { workspace = true }
+# WASI preview-2 host implementation, pinned in lockstep with the wasmtime locked unit. The
+# `wasm32-wasip2` guest component imports the `wasi:cli`/`wasi:io` instances (pulled in by the Rust
+# std/panic runtime even though `word-count` only calls `lini:ext`), so the runtime linker must wire
+# WASI for the component to instantiate. `p2`-only (no p1/p3), default-features off to stay lean.
+wasmtime-wasi = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# Drives the async wasmtime host (`instantiate_async`/`call_*_async`) from a plain `#[test]` in
+# `tests/host_integration.rs` — no GPUI, no tokio (the crate is L3/GPU-free).
+pollster = { workspace = true }
 # Parses + resolves `wit/lini.wit` in `tests/wit_compat.rs` so the frozen world stays loadable, not
 # just text-matched. wasmtime 46.0.0's `wit-parser` re-export is feature-gated off in our build, so
 # we depend on the matching wit-parser directly. Pinned with `=` to wasmtime 46.0.0's transitive

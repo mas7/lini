@@ -32,8 +32,9 @@ pub use activation::{ActivationEvent, ActivationSet, ActivationTrigger};
 pub use capability::{Capability, GrantSet};
 pub use error::{CapabilityDenied, HostError, ManifestError, ManifestWarning, RegistryError};
 pub use host::{
-    build_engine, HostEdit, HostEditor, HostLevel, HostNotify, HostRange, HostState, HostStatusBar,
-    HostWorkspace,
+    build_engine, build_linker, DenialLog, ExtensionHost, ExtensionHostBuilder, HostEdit,
+    HostEditor, HostLevel, HostNotify, HostRange, HostState, HostStatusBar, HostWorkspace,
+    Instance, LoadedComponent,
 };
 pub use limits::{StoreLimitsSpec, MAX_ACTIVATION_DEADLINE, MAX_GUEST_MEMORY_BYTES};
 pub use manifest::{

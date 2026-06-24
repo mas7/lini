@@ -61,9 +61,18 @@ not listed stays private.
   default-deny `GrantSet` BEFORE any host resource is touched, plus the `limiter()` `ResourceLimiter`
   hook over the `StoreLimitsSpec` memory cap), and `build_engine()` (the hardened wasmtime `Engine`:
   epoch-interruption + component-model; async runs via the crate's `async` feature). **(Host CORE
-  SHIPPED in S5.)** The thin wasmtime glue — the `bindgen!` host bindings over `wit/lini.wit`, the
-  `component::Linker`, and the `ExtensionImports for HostState` shims — is DEFERRED to the X
-  integration task, where the wasm round-trip exercises and covers it.
+  SHIPPED in S5.)** The thin wasmtime runtime — the `bindgen!` host bindings over `wit/lini.wit`
+  (world struct `Extension`, world-import trait `ExtensionImports`, guest calls
+  `call_activate`/`call_on_change`/`call_on_command`), `build_linker` (the `component::Linker`,
+  wiring WASI preview-2 + the capability-gated `ExtensionImports for HostState` shims), and the
+  `ExtensionHost`/`Instance`/`LoadedComponent` async lifecycle — **SHIPPED in the X integration task**,
+  where the `word-count` wasm round-trip (activate → `read-text` → `set-status-item`) exercises and
+  covers it. `read-file` returns the WIT `io-error::denied` **error arm** (not a trap) on a default-deny
+  denial, recording the refused capability in a shared denial-audit log
+  (`ExtensionHost::capability_denials`); every denial on an infallible import (`read-text` etc.) traps
+  the instance instead. The epoch deadline is armed far out per store (`set_epoch_deadline(u64::MAX)` +
+  `epoch_deadline_trap`) so a normal call never spuriously trips it; X8 drives a small budget + manual
+  `Engine::increment_epoch` ticks (the `Engine` is exposed clonable via `ExtensionHost::engine`).
 
 Each module currently ships a documented placeholder so the crate compiles; its owning workstream
 task replaces the placeholder with the real surface and updates this section in the same change
@@ -84,10 +93,14 @@ External crates:
 - `serde` (with `derive`) — typed deserialization of the `manifest.json` schema.
 - `serde_json` — JSON parsing for `manifest.json`.
 - `thiserror` — structured error enums (the library error convention).
-- `wasmtime` + `wit-bindgen` — the component-model host runtime + guest-binding generator. **Pinned
-  EXACT as ONE locked unit** in `[workspace.dependencies]` (`wasmtime = "=46.0.0"`,
-  `wit-bindgen = "=0.58.0"`): they share the WIT/component-model ABI, so neither floats independently
-  via `cargo update`. Declared now, exercised from the host runtime task (S5) onward.
+- `wasmtime` + `wit-bindgen` + `wasmtime-wasi` — the component-model host runtime + guest-binding
+  generator + WASI preview-2 host. **Pinned EXACT as ONE locked unit** in `[workspace.dependencies]`
+  (`wasmtime = "=46.0.0"`, `wasmtime-wasi = "=46.0.0"` with `default-features = false, features =
+  ["p2"]`, `wit-bindgen = "=0.58.0"`): they share the WIT/component-model ABI, so none floats
+  independently via `cargo update`. `wasmtime-wasi` is required because the `wasm32-wasip2` guest
+  component imports the `wasi:cli`/`wasi:io` instances (pulled in by the Rust std/panic runtime even
+  though `word-count` only calls `lini:ext`), so the runtime linker must wire WASI to instantiate it;
+  the guest is granted zero ambient authority (a sealed `WasiCtx`: no preopens, no inherited stdio).
 
 Dev-only:
 
