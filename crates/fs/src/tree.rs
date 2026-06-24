@@ -293,8 +293,22 @@ impl Workspace {
     }
 
     /// Allocate a new node in the arena and return its [`NodeId`].
+    ///
+    /// # Arena growth bound
+    ///
+    /// [`NodeId`] is a `u32` index into the append-only `arena` (tombstoned slots
+    /// are never reclaimed, so the arena only grows). The cast below is guarded:
+    /// allocating a `u32::MAX`-th node panics rather than silently wrapping a
+    /// `NodeId` back to an in-use slot. That bound (4.29 billion nodes) is far
+    /// beyond any real project, so the panic is a documented unreachable invariant,
+    /// not a user-input path.
     fn alloc(&mut self, node: Node) -> NodeId {
-        let id = NodeId(self.arena.len() as u32);
+        // INVARIANT: arena length never reaches u32::MAX (4.29B nodes) — see doc above.
+        // The `expect` is a documented unreachable invariant, not a user-input path.
+        #[allow(clippy::expect_used)]
+        let raw = u32::try_from(self.arena.len())
+            .expect("fs arena exceeded u32::MAX nodes — workspace far beyond any real project");
+        let id = NodeId(raw);
         self.arena.push(Some(node));
         id
     }
@@ -396,7 +410,13 @@ impl Workspace {
                     FileKind::Dir => Children::Unloaded,
                     FileKind::File => Children::Loaded(Vec::new()),
                 };
-                let next_id = NodeId(self.arena.len() as u32);
+                // INVARIANT: arena length never reaches u32::MAX — see `alloc`'s doc.
+                // Predicts the id `alloc` will assign; both sites share the same guard.
+                #[allow(clippy::expect_used)]
+                let raw = u32::try_from(self.arena.len()).expect(
+                    "fs arena exceeded u32::MAX nodes — workspace far beyond any real project",
+                );
+                let next_id = NodeId(raw);
                 let child = Node {
                     id: next_id,
                     parent: Some(id),
@@ -684,7 +704,12 @@ impl Workspace {
             FileKind::File => Children::Loaded(Vec::new()),
         };
 
-        let next_id = NodeId(self.arena.len() as u32);
+        // INVARIANT: arena length never reaches u32::MAX — see `alloc`'s doc.
+        // Predicts the id `alloc` will assign; both sites share the same guard.
+        #[allow(clippy::expect_used)]
+        let raw = u32::try_from(self.arena.len())
+            .expect("fs arena exceeded u32::MAX nodes — workspace far beyond any real project");
+        let next_id = NodeId(raw);
         let child = Node {
             id: next_id,
             parent: Some(parent_id),
@@ -762,27 +787,34 @@ impl Workspace {
         rows
     }
 
-    /// Recursive helper for `flatten`.
+    /// Iterative helper for `flatten`: walks the subtree rooted at `id` with an
+    /// explicit worklist (pre-order) so a deeply nested tree cannot overflow the
+    /// call stack. Mirrors the worklist pattern in [`Workspace::remove_subtree`].
     fn flatten_node(&self, id: NodeId, depth: u32, rows: &mut Vec<VisibleRow>) {
-        let node = match self.get(id) {
-            Some(n) => n,
-            None => return,
-        };
+        let mut stack: Vec<(NodeId, u32)> = vec![(id, depth)];
+        while let Some((cur, d)) = stack.pop() {
+            let node = match self.get(cur) {
+                Some(n) => n,
+                None => continue,
+            };
 
-        let is_expanded = self.expanded.contains(&id);
+            let is_expanded = self.expanded.contains(&cur);
 
-        rows.push(VisibleRow {
-            id,
-            depth,
-            name: node.name.clone(),
-            kind: node.kind,
-            expanded: is_expanded,
-        });
+            rows.push(VisibleRow {
+                id: cur,
+                depth: d,
+                name: node.name.clone(),
+                kind: node.kind,
+                expanded: is_expanded,
+            });
 
-        if is_expanded {
-            if let Children::Loaded(ref child_ids) = node.children {
-                for &cid in child_ids {
-                    self.flatten_node(cid, depth + 1, rows);
+            if is_expanded {
+                if let Children::Loaded(ref child_ids) = node.children {
+                    // Push children in reverse so they pop in declaration order
+                    // (pre-order, matching the previous recursive output exactly).
+                    for &cid in child_ids.iter().rev() {
+                        stack.push((cid, d + 1));
+                    }
                 }
             }
         }
@@ -1546,6 +1578,57 @@ mod tests {
         assert_eq!(b_row.depth, 1);
         let c_row = rows.iter().find(|r| r.name == "c.txt").unwrap();
         assert_eq!(c_row.depth, 2);
+    }
+
+    /// Build a fully-expanded chain of `depth` nested directories
+    /// (`/root/d0/d1/.../d{depth-1}`) and return the open, expanded workspace.
+    fn seed_deep_chain(depth: usize) -> Workspace {
+        let fs = InMemoryFs::new();
+        fs.create_dir(Path::new("/root")).unwrap();
+        let mut path = PathBuf::from("/root");
+        for i in 0..depth {
+            path.push(format!("d{i}"));
+            fs.create_dir(&path).unwrap();
+        }
+        let mut ws = Workspace::open(PathBuf::from("/root"), Arc::new(fs), Box::new(NoIgnore));
+        // Expand the whole chain so every directory is visible in `flatten`.
+        ws.expand(ws.root_id()).unwrap();
+        let mut cur = ws.root_id();
+        for _ in 0..depth {
+            let next = match ws.get(cur).unwrap().children.clone() {
+                Children::Loaded(ids) if !ids.is_empty() => ids[0],
+                _ => break,
+            };
+            ws.expand(next).unwrap();
+            cur = next;
+        }
+        ws
+    }
+
+    #[test]
+    fn flatten_handles_deep_chain_without_recursion_overflow() {
+        // A long expanded directory chain must not overflow the stack: the
+        // iterative worklist walks it on the heap. We run `flatten` on a thread
+        // with a deliberately small (128 KiB) stack — the previous recursive
+        // `flatten_node` overflowed it at this depth, while the iterative version
+        // completes because its worklist lives on the heap. The small stack keeps
+        // the chain length modest (the in-memory provider's `read_dir` scan makes
+        // the expand-loop setup O(depth²); the walk itself is O(depth)).
+        let depth = 2_000;
+        let ws = seed_deep_chain(depth);
+
+        let handle = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || ws.flatten())
+            .expect("spawn flatten thread");
+        let rows = handle.join().expect("flatten must not overflow the stack");
+
+        assert_eq!(rows.len(), depth);
+        // Depth increases monotonically by 1 down the chain (pre-order, top-down).
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.depth as usize, i, "row {i} has wrong depth");
+            assert_eq!(row.name, format!("d{i}"));
+        }
     }
 
     // ── GitignoreMatcher integration test ─────────────────────────────────────

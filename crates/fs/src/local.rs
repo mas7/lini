@@ -421,8 +421,18 @@ impl FileSystemProvider for LocalFs {
 
 /// Resolve the [`FileKind`] for an arbitrary path, following symlinks.
 ///
-/// On symlink-resolution failure (broken symlink or permission error) the
-/// entry is treated as [`FileKind::File`] — the safe default.
+/// Policy (the disk seam's symlink contract — an intentional, documented
+/// invariant, not an implicit one): [`fs::metadata`] follows symlinks, so a
+/// symlink to a directory is reported as [`FileKind::Dir`] and a symlink to a
+/// file as [`FileKind::File`]. On any resolution failure (broken link,
+/// permission error) we fall back to [`FileKind::File`] — the safe default that
+/// never expands a non-directory.
+///
+/// Confining traversal across a symlink whose target points *outside* the
+/// workspace root is deliberately out of scope for v1: no out-of-tree expansion
+/// happens here (the explorer only expands nodes already inside the arena), so
+/// the follow-and-trust behavior is the intended seam contract and a sandbox is
+/// a tracked future concern rather than a silent assumption.
 fn resolve_kind(path: &Path) -> FileKind {
     // `fs::metadata` follows symlinks; `fs::symlink_metadata` does not.
     // We always want the resolved kind.
