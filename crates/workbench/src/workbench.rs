@@ -106,6 +106,11 @@ pub struct Workbench {
     /// Whether the explorer has been given keyboard focus yet. The first `render` focuses it
     /// (a window has no focused element on open, so keyboard nav would otherwise reach nothing).
     initial_focus_done: bool,
+    /// The workspace config dir (`<root>/.lini/`), captured when the config watcher starts.
+    /// Used as the trust boundary that confines a reloaded `keymap = "..."` path so a
+    /// workspace-committed keymap cannot escape the project. `None` until the watcher starts
+    /// (or when there is no workspace config dir), which rejects any `Path` keymap on reload.
+    workspace_config_dir: Option<PathBuf>,
 }
 
 impl Workbench {
@@ -312,6 +317,7 @@ impl Workbench {
             context_keys,
             _subscriptions: vec![explorer_sub, search_sub, quick_open_sub, palette_sub],
             initial_focus_done: false,
+            workspace_config_dir: None,
         }
     }
 
@@ -493,7 +499,7 @@ impl Workbench {
         // before re-binding the full set.  This is the correct approach: the clear leaves a brief
         // zero-binding window (acceptable since this is on the UI thread in one synchronous step,
         // not yielding between clear and rebind).
-        let user_keymap = config.user_keymap_toml();
+        let user_keymap = config.user_keymap_toml(self.workspace_config_dir.as_deref());
         let new_bindings = crate::keymap::default_keymap_with_user(user_keymap.as_deref());
         cx.clear_key_bindings();
         cx.bind_keys(new_bindings);
@@ -519,6 +525,8 @@ impl Workbench {
         stream: lini_config::ChangeStream,
         cx: &mut Context<Self>,
     ) {
+        // Capture the workspace config dir as the keymap-path trust boundary for every reload.
+        self.workspace_config_dir = workspace_dir.clone();
         cx.spawn(async move |this, cx| {
             let mut stream = stream;
             loop {
@@ -595,7 +603,7 @@ impl Workbench {
                 view.set_theme(&new_theme, cx);
             });
         }
-        let user_keymap = config.user_keymap_toml();
+        let user_keymap = config.user_keymap_toml(self.workspace_config_dir.as_deref());
         let new_bindings = crate::keymap::default_keymap_with_user(user_keymap.as_deref());
         cx.clear_key_bindings();
         cx.bind_keys(new_bindings);

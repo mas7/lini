@@ -236,9 +236,12 @@ impl Splits {
         );
         let new_id = PaneId(self.next_id);
         // Monotonic and never reset, so a freshly minted id can never collide with a
-        // present one (every present id is < next_id). Overflow after 2^32 splits panics
-        // in debug builds — practically unreachable in an interactive session.
-        self.next_id += 1;
+        // present one (every present id is < next_id). 2^32 splits in one interactive
+        // session is unreachable, so the `checked_add` failure is a documented invariant:
+        // we panic loudly rather than silently wrapping `next_id` back onto a live id.
+        #[allow(clippy::expect_used)]
+        let next = self.next_id.checked_add(1).expect("PaneId space exhausted");
+        self.next_id = next;
 
         let focused = self.focused;
         let replacement = SplitTree::Split {

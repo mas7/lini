@@ -16,7 +16,8 @@
 //!    Any [`lini_config::ConfigWarning`]s are printed to stderr — non-fatal, never abort boot.
 //!    A hard [`lini_config::ConfigError`] (e.g. an unreadable-but-present file) is printed and
 //!    the binary falls back to a clean default config — never a panic.
-//! 4. `Config::user_keymap_toml()` resolves the `keymap` selector to an optional user TOML string.
+//! 4. `Config::user_keymap_toml(config_dir)` resolves the `keymap` selector to an optional user TOML
+//!    string, confining a `Path` keymap to the workspace config dir (untrusted-input guard).
 //!    `cx.bind_keys(default_keymap_with_user(…))` registers the layered keymap ONCE at boot:
 //!    bundled default first, user layer second (last-layer-wins so a user binding overrides).
 //! 5. `Workbench::new` mounts the full IDE shell; `apply_reloaded_config` immediately applies
@@ -139,10 +140,13 @@ fn main() {
     let config = load_config(user_dir.as_ref(), workspace_dir.as_ref());
 
     // Derive the user keymap TOML from the loaded config before entering the GPUI run loop.
-    // `Config::user_keymap_toml()` resolves `KeymapSelector::Default` → `None` (bundled only),
-    // `Inline(table)` → serialized TOML, `Path(p)` → file contents.  The `Option<String>` is
-    // moved into the closure — the closure owns it, so `.as_deref()` borrows it safely inside.
-    let user_keymap_toml: Option<String> = config.user_keymap_toml();
+    // `Config::user_keymap_toml(config_dir)` resolves `KeymapSelector::Default` → `None` (bundled
+    // only), `Inline(table)` → serialized TOML, `Path(p)` → file contents — but a `Path` is
+    // confined to `config_dir` first. We pass the workspace config dir (`<root>/.lini/`) as the
+    // trust boundary so a workspace-committed `keymap = "..."` cannot escape the project to read
+    // an arbitrary file. The `Option<String>` is moved into the closure (it owns it; `.as_deref()`
+    // borrows it safely inside).
+    let user_keymap_toml: Option<String> = config.user_keymap_toml(workspace_dir.as_deref());
 
     application().run(move |cx: &mut App| {
         // Register the full composed keymap exactly once, before any window opens.
