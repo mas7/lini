@@ -63,7 +63,9 @@ pub use search::{
     SearchResultsElement,
 };
 pub use split::{splits_keymap, Axis, PaneId, SplitView};
-pub use status_bar::{StatusItem, StatusModel};
+pub use status_bar::{
+    StatusBarElement, StatusBarView, StatusItem, StatusModel, STATUS_BAR_HEIGHT_PX,
+};
 pub use workbench::Workbench;
 
 #[cfg(any(test, feature = "perf-probe"))]

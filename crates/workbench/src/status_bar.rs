@@ -329,6 +329,116 @@ mod element_tests {
     }
 }
 
+// ── StatusBarView ────────────────────────────────────────────────────────────────
+
+use gpui::{div, prelude::*, Context, Entity, Render};
+
+/// Height of the status bar in logical px.
+pub const STATUS_BAR_HEIGHT_PX: f32 = 24.0;
+
+/// The status-bar view: owns the [`StatusModel`] entity and renders [`StatusBarElement`].
+///
+/// The workbench wires `update_cursor`/`set_language` from the focused editor's selection +
+/// active document, and the host's `HostStatusBar` impl (workstream S) calls `set_item`. All
+/// three write through the single `model` entity, so the rendered bar is always consistent.
+pub struct StatusBarView {
+    model: Entity<StatusModel>,
+}
+
+impl StatusBarView {
+    /// Build a status-bar view over a fresh, empty model.
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            model: cx.new(|_| StatusModel::new()),
+        }
+    }
+
+    /// The backing model entity (the host sink + cursor updates share it).
+    pub fn model(&self) -> &Entity<StatusModel> {
+        &self.model
+    }
+
+    /// Update the cursor segment from the active editor's primary selection head (0-based).
+    pub fn update_cursor(&self, head: lini_core::Point, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, _| m.set_cursor(head));
+        cx.notify();
+    }
+
+    /// Clear the cursor (no editor focused).
+    pub fn clear_cursor(&self, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, _| m.clear_cursor());
+        cx.notify();
+    }
+
+    /// Set the active-language label.
+    pub fn set_language(&self, language: Option<String>, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, _| m.set_language(language));
+        cx.notify();
+    }
+
+    /// The host-mediated contributed-item sink (`set-status-item`, §3.3).
+    pub fn set_item(&self, id: impl Into<String>, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, _| m.set_item(id, text));
+        cx.notify();
+    }
+
+    /// Remove a contributed item by id.
+    pub fn remove_item(&self, id: &str, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, _| m.remove_item(id));
+        cx.notify();
+    }
+}
+
+impl Render for StatusBarView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let model = std::rc::Rc::new(self.model.read(cx).clone());
+        div()
+            .id("status-bar")
+            .h(Pixels::from(STATUS_BAR_HEIGHT_PX))
+            .w_full()
+            .px(Pixels::from(8.0))
+            .child(StatusBarElement::new(model))
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use gpui::TestAppContext;
+    use lini_core::Point;
+
+    #[gpui::test]
+    fn view_reflects_cursor_language_and_contributed_items(cx: &mut TestAppContext) {
+        let (view, vcx) = cx.add_window_view(|_w, c| StatusBarView::new(c));
+
+        // Active editor reports a cursor at (row 7, col 2) and language Rust.
+        view.update(vcx, |v, cx| {
+            v.update_cursor(Point { row: 7, col: 2 }, cx);
+            v.set_language(Some("Rust".into()), cx);
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, cx| {
+            let m = v.model().read(cx);
+            assert_eq!(m.cursor_text().as_deref(), Some("Ln 8, Col 3"));
+            assert_eq!(m.language(), Some("Rust"));
+        });
+
+        // The host-mediated `set-status-item` sink writes through the same model entity.
+        view.update(vcx, |v, cx| v.set_item("word-count.count", "5 words", cx));
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, cx| {
+            assert_eq!(
+                v.model().read(cx).items(),
+                &[StatusItem {
+                    id: "word-count.count".into(),
+                    text: "5 words".into()
+                }]
+            );
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
