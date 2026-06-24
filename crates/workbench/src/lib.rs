@@ -52,7 +52,7 @@ pub use explorer::{
     ExplorerOpError, ExplorerView, NameError, Viewport, VisibleRows, FONT_SIZE_PX,
     INDENT_PER_DEPTH_PX, MAX_NAME_LEN, ROW_HEIGHT_PX,
 };
-pub use find::{FindError, FindState};
+pub use find::{FindError, FindEvent, FindState, FindView};
 pub use keymap::{default_keymap, default_keymap_with_user};
 pub use overlay::palette::CommandPalette;
 pub use overlay::quick_open::{
