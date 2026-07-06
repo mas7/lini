@@ -175,11 +175,19 @@ impl Buffer {
     /// is a grapheme boundary (as produced by the grapheme primitives); it is therefore a char
     /// boundary, so `rope.char` is safe.
     fn word_class_at(&self, byte: usize) -> Option<CharClass> {
+        Some(classify(self.base_char_at(byte)?))
+    }
+
+    /// The *base* scalar of the grapheme cluster starting at grapheme-boundary `byte`, or `None`
+    /// if `byte` is at (or past) the document end. Trailing combining marks / ZWJ joiners are not
+    /// returned — only the base char, so subword logic classifies a whole cluster by one scalar and
+    /// never lands between a base char and its mark. Precondition: `byte` is a grapheme boundary.
+    fn base_char_at(&self, byte: usize) -> Option<char> {
         let rope = self.rope();
         if byte >= rope.len_bytes() {
             return None;
         }
-        Some(classify(rope.char(rope.byte_to_char(byte))))
+        Some(rope.char(rope.byte_to_char(byte)))
     }
 
     /// End of the next word to the right: skip whitespace, then consume one run of a single
@@ -233,6 +241,76 @@ impl Buffer {
         }
         at
     }
+
+    /// Subword boundary: a *refinement* of [`Buffer::next_word_boundary`]. It stops everywhere word
+    /// motion stops (word-class change: whitespace/word/punctuation) and *additionally* breaks at
+    /// camelCase humps (lower/digit → Upper), letter↔digit transitions, and before each `_`. Total;
+    /// clamps to `len_bytes()`; lands on a grapheme-cluster boundary.
+    ///
+    /// Walks grapheme clusters via [`Buffer::next_grapheme_boundary`] over bounded rope windows and
+    /// classifies each cluster by its base scalar — it never materialises the document (cf.
+    /// `next_word_boundary`), and cannot strand a caret between a base char and its combining mark.
+    pub fn next_subword_boundary(&self, byte: usize) -> usize {
+        let len = self.len_bytes();
+        let mut at = self.clip_to_grapheme(byte.min(len));
+        // Skip leading whitespace / underscore clusters (a subword never starts on them).
+        while matches!(self.base_char_at(at), Some(c) if c.is_whitespace() || c == '_') {
+            at = self.next_grapheme_boundary(at);
+        }
+        let Some(mut prev) = self.base_char_at(at) else {
+            return len;
+        };
+        at = self.next_grapheme_boundary(at);
+        // Consume one subword: stop at a word-class change or an interior subword break.
+        while let Some(next) = self.base_char_at(at) {
+            if classify(prev) != classify(next) || subword_break(prev, next) {
+                break;
+            }
+            prev = next;
+            at = self.next_grapheme_boundary(at);
+        }
+        at
+    }
+
+    /// Start of the previous subword to the left (symmetric to [`Buffer::next_subword_boundary`]).
+    /// Total; clamps to 0; lands on a grapheme-cluster boundary. Walks clusters via
+    /// [`Buffer::prev_grapheme_boundary`] over bounded rope windows — no whole-document allocation.
+    pub fn prev_subword_boundary(&self, byte: usize) -> usize {
+        let mut at = self.clip_to_grapheme(byte.min(self.len_bytes()));
+        // Skip trailing whitespace / underscore clusters (scanning left).
+        while at > 0 {
+            let prev = self.prev_grapheme_boundary(at);
+            if matches!(self.base_char_at(prev), Some(c) if c.is_whitespace() || c == '_') {
+                at = prev;
+            } else {
+                break;
+            }
+        }
+        // `at` is the right edge of the subword run; walk left to its start, stopping at a
+        // word-class change or an interior subword break.
+        loop {
+            let cur = self.prev_grapheme_boundary(at); // start of the cluster left of `at`
+            if cur == 0 {
+                return 0;
+            }
+            let left = self.prev_grapheme_boundary(cur); // the cluster left of `cur`
+            match (self.base_char_at(left), self.base_char_at(cur)) {
+                (Some(l), Some(r)) if classify(l) == classify(r) && !subword_break(l, r) => {
+                    at = cur;
+                }
+                _ => return cur,
+            }
+        }
+    }
+}
+
+/// A subword break exists between `prev` and `next` at a camel hump (lower/digit → Upper), a
+/// letter↔digit transition, or before an underscore.
+fn subword_break(prev: char, next: char) -> bool {
+    (prev.is_lowercase() || prev.is_numeric()) && next.is_uppercase()
+        || prev.is_alphabetic() && next.is_numeric()
+        || prev.is_numeric() && next.is_alphabetic()
+        || next == '_'
 }
 
 #[cfg(test)]
@@ -393,6 +471,17 @@ mod tests {
         assert_eq!(b.next_word_boundary(16), 18);
     }
 
+    #[test]
+    fn subword_boundaries_camel_and_snake() {
+        let b = Buffer::new("fooBar_bazQux");
+        // from 0: stop at the camel hump before 'B' (byte 3)
+        assert_eq!(b.next_subword_boundary(0), 3);
+        // from 3: "Bar" then the underscore breaks → 6 (before '_')
+        assert_eq!(b.next_subword_boundary(3), 6);
+        // prev from 13 (end) → start of "Qux" = 10
+        assert_eq!(b.prev_subword_boundary(13), 10);
+    }
+
     proptest! {
         #[test]
         fn word_boundary_is_total_no_panic(
@@ -409,6 +498,26 @@ mod tests {
                 // Never land mid-grapheme: the result must be a grapheme-cluster boundary
                 // (idempotent under `clip_to_grapheme`). This catches carets stranded between a
                 // base char and its combining mark / ZWJ joiner.
+                prop_assert_eq!(b.clip_to_grapheme(n), n, "next mid-grapheme at {}", p);
+                prop_assert_eq!(b.clip_to_grapheme(v), v, "prev mid-grapheme at {}", p);
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn subword_boundary_is_total(
+            doc in "[a-zA-Z0-9_ .,;😀é\u{0301}\u{200d}\u{0915}\u{093E}\r\n]{0,40}",
+            probe in 0usize..90,
+        ) {
+            let b = Buffer::new(&doc);
+            let len = b.len_bytes();
+            for &p in &[probe, len, len.saturating_add(9)] {
+                let n = b.next_subword_boundary(p);
+                let v = b.prev_subword_boundary(p);
+                prop_assert!(n <= len);
+                prop_assert!(v <= len);
+                // Never land mid-grapheme: subword probes must also snap to grapheme boundaries.
                 prop_assert_eq!(b.clip_to_grapheme(n), n, "next mid-grapheme at {}", p);
                 prop_assert_eq!(b.clip_to_grapheme(v), v, "prev mid-grapheme at {}", p);
             }
@@ -460,6 +569,90 @@ mod tests {
             i -= 1;
         }
         bounds[i]
+    }
+
+    /// Base scalar of the grapheme cluster starting at grapheme-boundary byte `b`.
+    fn base_of(doc: &str, b: usize) -> char {
+        doc[b..].chars().next().expect("grapheme has a base char")
+    }
+
+    /// Reference `next_subword_boundary`: skip leading whitespace/underscore clusters, then consume
+    /// clusters until the base-scalar word-class changes or an interior subword break appears.
+    fn oracle_next_subword(doc: &str, byte: usize) -> usize {
+        let bounds = word_bounds(doc);
+        let last = bounds.len() - 1; // index of `doc.len()`
+        let p = byte.min(doc.len());
+        let mut k = bounds.iter().rposition(|&x| x <= p).expect("0 <= p");
+        while k < last {
+            let c = base_of(doc, bounds[k]);
+            if c.is_whitespace() || c == '_' {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        if k == last {
+            return doc.len();
+        }
+        let mut j = k + 1;
+        while j < last {
+            let l = base_of(doc, bounds[j - 1]);
+            let r = base_of(doc, bounds[j]);
+            if super::classify(l) != super::classify(r) || super::subword_break(l, r) {
+                break;
+            }
+            j += 1;
+        }
+        bounds[j]
+    }
+
+    /// Reference `prev_subword_boundary` (symmetric to [`oracle_next_subword`]).
+    fn oracle_prev_subword(doc: &str, byte: usize) -> usize {
+        let bounds = word_bounds(doc);
+        let p = byte.min(doc.len());
+        let mut k = bounds.iter().rposition(|&x| x <= p).expect("0 <= p");
+        while k > 0 {
+            let c = base_of(doc, bounds[k - 1]);
+            if c.is_whitespace() || c == '_' {
+                k -= 1;
+            } else {
+                break;
+            }
+        }
+        if k == 0 {
+            return 0;
+        }
+        while k > 1 {
+            let l = base_of(doc, bounds[k - 2]);
+            let r = base_of(doc, bounds[k - 1]);
+            if super::classify(l) != super::classify(r) || super::subword_break(l, r) {
+                break;
+            }
+            k -= 1;
+        }
+        bounds[k - 1]
+    }
+
+    proptest! {
+        /// Oracle-based correctness: subword motion must match a grapheme-cluster reference that
+        /// classifies each cluster by its base scalar. The alphabet includes a combining mark
+        /// (U+0301), a ZWJ joiner (U+200D), and an Alphabetic *spacing* mark (U+093E) so both a
+        /// whitespace/punctuation walk-through and a mid-grapheme landing would fail here.
+        #[test]
+        fn subword_boundary_matches_oracle(
+            doc in "[a-zA-Z0-9_ .,;😀é\u{0301}\u{200d}\u{0915}\u{093E}\r\n]{0,40}",
+            probe in 0usize..90,
+        ) {
+            let b = Buffer::new(&doc);
+            for &p in &[probe, doc.len(), doc.len().saturating_add(5)] {
+                prop_assert_eq!(
+                    b.next_subword_boundary(p), oracle_next_subword(&doc, p), "next at {}", p
+                );
+                prop_assert_eq!(
+                    b.prev_subword_boundary(p), oracle_prev_subword(&doc, p), "prev at {}", p
+                );
+            }
+        }
     }
 
     proptest! {
