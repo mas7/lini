@@ -9,9 +9,9 @@ use std::rc::Rc;
 use crate::document::Document;
 use crate::element::EditorElement;
 use crate::input::{
-    Backspace, DeleteForward, DocEnd, DocStart, InsertNewline, LineEnd, LineStart, MoveDown,
-    MoveLeft, MoveRight, MoveUp, PageDown, PageUp, Redo, SelectDown, SelectLeft, SelectRight,
-    SelectUp, Undo, WordLeft, WordRight,
+    Backspace, Copy, Cut, DeleteForward, DocEnd, DocStart, InsertNewline, LineEnd, LineStart,
+    MoveDown, MoveLeft, MoveRight, MoveUp, PageDown, PageUp, Paste, Redo, SelectAll, SelectDown,
+    SelectLeft, SelectRight, SelectUp, Undo, WordLeft, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -570,6 +570,54 @@ impl EditorView {
         }
     }
 
+    /// Copy the current selection (or the caret's whole line) to the app clipboard.
+    fn on_copy(&mut self, _: &Copy, _w: &mut Window, cx: &mut Context<Self>) {
+        let doc = self.document.read(cx);
+        let p = crate::input::copy_payload(doc.buffer_ref(), doc.selection());
+        let meta = if p.whole_line {
+            "line".to_string()
+        } else {
+            String::new()
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string_with_metadata(p.text, meta));
+    }
+
+    /// Cut the current selection (or the caret's whole line): copy to clipboard, then delete.
+    fn on_cut(&mut self, _: &Cut, _w: &mut Window, cx: &mut Context<Self>) {
+        let (p, meta) = {
+            let doc = self.document.read(cx);
+            let p = crate::input::copy_payload(doc.buffer_ref(), doc.selection());
+            let m = if p.whole_line {
+                "line".to_string()
+            } else {
+                String::new()
+            };
+            (p, m)
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string_with_metadata(p.text, meta));
+        self.edit_with(|buf, sel| crate::input::cut(buf, sel).map(|(_, tx)| tx), cx);
+    }
+
+    /// Paste clipboard text over the primary range (whole-line payloads insert at line start).
+    fn on_paste(&mut self, _: &Paste, _w: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let Some(text) = item.text() else {
+            return;
+        };
+        let whole_line = item.metadata().map(|m| m == "line").unwrap_or(false);
+        self.edit_with(
+            move |buf, sel| crate::input::paste(buf, sel, &text, whole_line),
+            cx,
+        );
+    }
+
+    /// Select the entire document.
+    fn on_select_all(&mut self, _: &SelectAll, _w: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(|buf, _sel| crate::input::select_all(buf), cx);
+    }
+
     /// Catch-all for printable characters that are not bound to an action.
     fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         // Only handle printable characters (key_char is Some for printable, None for e.g. ctrl-z).
@@ -767,6 +815,10 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_page_up))
             .on_action(cx.listener(Self::on_page_down))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_cut))
+            .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_select_all))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(EditorElement::new(
@@ -1650,5 +1702,43 @@ mod tests {
         // View is still usable: resolve_scope in plain-text mode returns the default style.
         let style = view.read_with(vcx, |v, _| v.resolve_scope("keyword"));
         let _ = style; // just confirm it doesn't panic
+    }
+
+    #[gpui::test]
+    fn clipboard_copy_paste_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("hello world"));
+        doc.update(cx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange { anchor: 0, head: 5 }],
+                0,
+            ))
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-c");
+        vcx.run_until_parked();
+        // move caret to end and paste
+        doc.update(vcx, |d, _| d.set_selection(Selection::cursor(11)));
+        vcx.simulate_keystrokes("cmd-v");
+        vcx.run_until_parked();
+        assert_eq!(
+            doc.read_with(vcx, |d, _| d.snapshot().text()),
+            "hello worldhello"
+        );
+    }
+
+    #[gpui::test]
+    fn select_all_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("abc"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-a");
+        vcx.run_until_parked();
+        let r = doc.read_with(vcx, |d, _| d.selection().primary());
+        assert_eq!((r.anchor, r.head), (0, 3));
     }
 }

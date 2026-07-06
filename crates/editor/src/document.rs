@@ -134,6 +134,41 @@ impl Document {
         self.saved_version = version;
     }
 
+    /// The clipboard payload for the current selection (whole-line when the caret is collapsed).
+    ///
+    /// Read-only. Used by the workbench to service the palette `editor.copy` command; the keyboard
+    /// path (⌘C) goes through the view's `on_copy` handler instead.
+    pub fn copy_payload(&self) -> crate::input::ClipboardPayload {
+        crate::input::copy_payload(&self.buffer, self.buffer.selection())
+    }
+
+    /// Cut the current selection (or caret line): apply the deletion and return the clipboard payload.
+    ///
+    /// The caller writes the returned payload to the app clipboard. Serves the palette `editor.cut`
+    /// command; the keyboard path (⌘X) goes through the view's `on_cut` handler.
+    pub fn cut(&mut self) -> Result<crate::input::ClipboardPayload, TextError> {
+        let (payload, tx) = crate::input::cut(&self.buffer, self.buffer.selection())?;
+        self.buffer.apply(tx)?;
+        Ok(payload)
+    }
+
+    /// Paste `text` over the current selection (a `whole_line` payload inserts at the caret's line start).
+    ///
+    /// Serves the palette `editor.paste` command; the keyboard path (⌘V) goes through the view's
+    /// `on_paste` handler.
+    pub fn paste(&mut self, text: &str, whole_line: bool) -> Result<(), TextError> {
+        let tx = crate::input::paste(&self.buffer, self.buffer.selection(), text, whole_line)?;
+        self.buffer.apply(tx)?;
+        Ok(())
+    }
+
+    /// Select the entire document. Serves the palette `editor.selectAll` command; the keyboard path
+    /// (⌘A) goes through the view's `on_select_all` handler.
+    pub fn select_all(&mut self) {
+        let sel = crate::input::select_all(&self.buffer);
+        self.buffer.set_selection(sel);
+    }
+
     /// A reference to the underlying buffer — used by `input` to call grapheme-motion methods.
     pub(crate) fn buffer_ref(&self) -> &Buffer {
         &self.buffer

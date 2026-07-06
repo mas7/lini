@@ -913,6 +913,75 @@ impl Workbench {
                         }
                     }
                 }
+                PaletteAction::EditorCopy => {
+                    if let Some(path) = self.splits.read(cx).focused_active_path(cx) {
+                        if let Ok(doc) = self.store.update(cx, |s, cx| s.open(&path, cx)) {
+                            let payload = doc.read(cx).copy_payload();
+                            let meta = if payload.whole_line {
+                                "line".to_string()
+                            } else {
+                                String::new()
+                            };
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string_with_metadata(
+                                payload.text,
+                                meta,
+                            ));
+                        }
+                    }
+                }
+                PaletteAction::EditorCut => {
+                    if let Some(path) = self.splits.read(cx).focused_active_path(cx) {
+                        if let Ok(doc) = self.store.update(cx, |s, cx| s.open(&path, cx)) {
+                            let out = doc.update(cx, |d, cx| match d.cut() {
+                                Ok(payload) => {
+                                    cx.notify();
+                                    let meta = if payload.whole_line {
+                                        "line".to_string()
+                                    } else {
+                                        String::new()
+                                    };
+                                    Some((payload.text, meta))
+                                }
+                                Err(e) => {
+                                    lini_editor::diag::error("palette cut", &e);
+                                    None
+                                }
+                            });
+                            if let Some((text, meta)) = out {
+                                cx.write_to_clipboard(
+                                    gpui::ClipboardItem::new_string_with_metadata(text, meta),
+                                );
+                            }
+                        }
+                    }
+                }
+                PaletteAction::EditorPaste => {
+                    let Some(item) = cx.read_from_clipboard() else {
+                        return;
+                    };
+                    let Some(text) = item.text() else {
+                        return;
+                    };
+                    let whole_line = item.metadata().map(|m| m == "line").unwrap_or(false);
+                    if let Some(path) = self.splits.read(cx).focused_active_path(cx) {
+                        if let Ok(doc) = self.store.update(cx, |s, cx| s.open(&path, cx)) {
+                            doc.update(cx, |d, cx| match d.paste(&text, whole_line) {
+                                Ok(()) => cx.notify(),
+                                Err(e) => lini_editor::diag::error("palette paste", &e),
+                            });
+                        }
+                    }
+                }
+                PaletteAction::EditorSelectAll => {
+                    if let Some(path) = self.splits.read(cx).focused_active_path(cx) {
+                        if let Ok(doc) = self.store.update(cx, |s, cx| s.open(&path, cx)) {
+                            doc.update(cx, |d, cx| {
+                                d.select_all();
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
                 PaletteAction::ExplorerDelete => {
                     // Call delete_selected on the explorer; errors are logged inside.
                     if let Err(e) = self.explorer.update(cx, |e, cx| e.delete_selected(cx)) {

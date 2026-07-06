@@ -56,7 +56,7 @@ mod tests {
         let reg = builtin_registry();
         let theme_names: Vec<&str> = reg.themes().iter().map(|t| t.name.as_str()).collect();
         assert_eq!(theme_names, vec!["dark", "light"]);
-        assert_eq!(reg.commands().len(), 16, "all 16 built-in commands present");
+        assert_eq!(reg.commands().len(), 20, "all 20 built-in commands present");
         assert_eq!(
             reg.commands()[0].id,
             "workbench.saveFile",

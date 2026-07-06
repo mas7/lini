@@ -57,6 +57,14 @@ pub const CMD_CLOSE_ACTIVE_TAB: &str = "pane.closeActiveTab";
 pub const CMD_EDITOR_UNDO: &str = "editor.undo";
 /// `editor.redo` — redo the last undone edit (⌘⇧Z), gated on `editorFocused`.
 pub const CMD_EDITOR_REDO: &str = "editor.redo";
+/// `editor.cut` — cut the selection (or caret line) to the clipboard (⌘X), gated on `editorFocused`.
+pub const CMD_EDITOR_CUT: &str = "editor.cut";
+/// `editor.copy` — copy the selection (or caret line) to the clipboard (⌘C), gated on `editorFocused`.
+pub const CMD_EDITOR_COPY: &str = "editor.copy";
+/// `editor.paste` — paste clipboard text over the selection (⌘V), gated on `editorFocused`.
+pub const CMD_EDITOR_PASTE: &str = "editor.paste";
+/// `editor.selectAll` — select the entire document (⌘A), gated on `editorFocused`.
+pub const CMD_EDITOR_SELECT_ALL: &str = "editor.selectAll";
 /// `explorer.delete` — delete the selected entry in the explorer (Delete / Backspace).
 pub const CMD_EXPLORER_DELETE: &str = "explorer.delete";
 /// `pane.openFind` — open the buffer-local find bar (⌘F), gated on `editorFocused`.
@@ -129,6 +137,14 @@ pub enum PaletteAction {
     EditorUndo,
     /// Redo the last undone edit in the focused editor.
     EditorRedo,
+    /// Cut the selection (or caret line) from the focused editor to the clipboard.
+    EditorCut,
+    /// Copy the selection (or caret line) from the focused editor to the clipboard.
+    EditorCopy,
+    /// Paste clipboard text over the selection in the focused editor.
+    EditorPaste,
+    /// Select the entire document in the focused editor.
+    EditorSelectAll,
     /// Delete the selected entry in the explorer.
     ExplorerDelete,
     /// Open the buffer-local find bar over the focused pane's active editor.
@@ -179,6 +195,10 @@ pub fn build_dispatch_table() -> DispatchTable {
     ins(CMD_CLOSE_ACTIVE_TAB, PaletteAction::CloseActiveTab);
     ins(CMD_EDITOR_UNDO, PaletteAction::EditorUndo);
     ins(CMD_EDITOR_REDO, PaletteAction::EditorRedo);
+    ins(CMD_EDITOR_CUT, PaletteAction::EditorCut);
+    ins(CMD_EDITOR_COPY, PaletteAction::EditorCopy);
+    ins(CMD_EDITOR_PASTE, PaletteAction::EditorPaste);
+    ins(CMD_EDITOR_SELECT_ALL, PaletteAction::EditorSelectAll);
     ins(CMD_EXPLORER_DELETE, PaletteAction::ExplorerDelete);
     ins(CMD_OPEN_FIND, PaletteAction::OpenFind);
     ins(CMD_FIND_NEXT, PaletteAction::FindNext);
@@ -225,6 +245,10 @@ mod tests {
                 ("pane.closeActiveTab", "Close Tab", false),
                 ("editor.undo", "Undo", true),
                 ("editor.redo", "Redo", true),
+                ("editor.cut", "Cut", true),
+                ("editor.copy", "Copy", true),
+                ("editor.paste", "Paste", true),
+                ("editor.selectAll", "Select All", true),
                 ("explorer.delete", "Delete Selected", false),
                 ("pane.openFind", "Find in File", true),
                 ("pane.findNext", "Find Next", true),
@@ -298,7 +322,23 @@ mod tests {
             !visible.contains(&CMD_EDITOR_REDO),
             "editor.redo must be hidden when editorFocused=false"
         );
-        // copy/paste/selectAll are not registered (no clipboard layer) — verify the basics.
+        // cut/copy/paste/selectAll are also editor-gated — hidden without editor focus.
+        assert!(
+            !visible.contains(&CMD_EDITOR_CUT),
+            "editor.cut must be hidden when editorFocused=false"
+        );
+        assert!(
+            !visible.contains(&CMD_EDITOR_COPY),
+            "editor.copy must be hidden when editorFocused=false"
+        );
+        assert!(
+            !visible.contains(&CMD_EDITOR_PASTE),
+            "editor.paste must be hidden when editorFocused=false"
+        );
+        assert!(
+            !visible.contains(&CMD_EDITOR_SELECT_ALL),
+            "editor.selectAll must be hidden when editorFocused=false"
+        );
     }
 
     /// With `editorFocused=true`, all editor-gated commands must appear.

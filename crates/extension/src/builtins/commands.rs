@@ -76,6 +76,26 @@ pub fn command_contributions() -> Vec<CommandContribution> {
             when: Some("editorFocused".to_string()),
         },
         CommandContribution {
+            id: "editor.cut".to_string(),
+            title: "Cut".to_string(),
+            when: Some("editorFocused".to_string()),
+        },
+        CommandContribution {
+            id: "editor.copy".to_string(),
+            title: "Copy".to_string(),
+            when: Some("editorFocused".to_string()),
+        },
+        CommandContribution {
+            id: "editor.paste".to_string(),
+            title: "Paste".to_string(),
+            when: Some("editorFocused".to_string()),
+        },
+        CommandContribution {
+            id: "editor.selectAll".to_string(),
+            title: "Select All".to_string(),
+            when: Some("editorFocused".to_string()),
+        },
+        CommandContribution {
             id: "explorer.delete".to_string(),
             title: "Delete Selected".to_string(),
             when: None,
@@ -122,6 +142,10 @@ mod tests {
         ("pane.closeActiveTab", "Close Tab", None),
         ("editor.undo", "Undo", Some("editorFocused")),
         ("editor.redo", "Redo", Some("editorFocused")),
+        ("editor.cut", "Cut", Some("editorFocused")),
+        ("editor.copy", "Copy", Some("editorFocused")),
+        ("editor.paste", "Paste", Some("editorFocused")),
+        ("editor.selectAll", "Select All", Some("editorFocused")),
         ("explorer.delete", "Delete Selected", None),
         ("pane.openFind", "Find in File", Some("editorFocused")),
         ("pane.findNext", "Find Next", Some("findFocused")),
