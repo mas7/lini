@@ -158,6 +158,11 @@ pub struct ClipboardPayload {
 }
 
 /// Compute the clipboard payload: joined non-empty ranges, or the caret's whole line when collapsed.
+///
+/// Phase-1 asymmetry (reconcile when the multi-cursor core lands — see the cursor-selection
+/// workstream): this joins the text of ALL non-empty ranges, but [`cut`] and [`paste`] act on
+/// `sel.primary()` only. Harmless today (no command yet produces a multi-range selection); with
+/// real multi-cursor, either restrict this to the primary range or make cut/paste act per-range.
 pub fn copy_payload(buf: &Buffer, sel: &Selection) -> ClipboardPayload {
     let snap = buf.snapshot();
     let any = sel.ranges().iter().any(|r| r.min() != r.max());
@@ -800,6 +805,12 @@ mod tests {
             let sel = Selection::new(vec![SelectionRange { anchor: lo, head: hi }], 0);
             let p = copy_payload(&buf, &sel);
             if !p.whole_line { prop_assert_eq!(p.text.len(), hi - lo); }
+            // Real round-trip: pasting the payload into an empty buffer through the
+            // Buffer::apply chokepoint reproduces exactly the copied text.
+            let mut dst = Buffer::new("");
+            let tx = paste(&dst, &Selection::cursor(0), &p.text, p.whole_line).unwrap();
+            dst.apply(tx).unwrap();
+            prop_assert_eq!(dst.text(), p.text);
         }
     }
 
