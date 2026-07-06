@@ -227,10 +227,15 @@ fn strip_break_len(text: &Snapshot, row: usize, span_len: usize) -> usize {
     }
     let line_start = text.point_to_byte(lini_core::Point { row, col: 0 });
     let line_end = line_start + span_len;
-    // Read only the last ≤ MAX_LINE_BREAK_BYTES of the row — no full-row allocation.
-    let tail_start = line_end
+    // Read only the last ≤ MAX_LINE_BREAK_BYTES of the row — no full-row allocation. A fixed byte
+    // offset can land INSIDE a trailing multibyte codepoint (e.g. a line ending in a 3-byte `─`),
+    // and `byte_slice` panics on a range that splits a codepoint. Snap the tail start DOWN to a char
+    // boundary first (`byte -> char -> byte` rounds down); this reads at most one extra char (≤ 4
+    // bytes). `line_end` is already a char boundary (a line span ends at a line start or EOF).
+    let raw_tail_start = line_end
         .saturating_sub(MAX_LINE_BREAK_BYTES)
         .max(line_start);
+    let tail_start = text.char_to_byte(text.byte_to_char(raw_tail_start));
     let tail: String = text.byte_slice(tail_start..line_end).chunks().collect();
     let stripped = tail
         .strip_suffix('\n')
@@ -491,6 +496,20 @@ mod tests {
         assert_eq!(strip_break_len(&snap, 0, 6), 5); // "hello\n" → glyph len 5
         assert_eq!(strip_break_len(&snap, 1, 7), 5); // "world\r\n" → glyph len 5
         assert_eq!(strip_break_len(&snap, 2, 8), 8); // "no_break" (no break) → 8
+    }
+
+    /// Regression: the trailing-break probe must not split a codepoint. `strip_break_len` reads only
+    /// the last ≤ 2 bytes of the row, but a fixed byte offset can land INSIDE a trailing multibyte
+    /// char (e.g. a line ending in a 3-byte `─` box-drawing glyph). That made `byte_slice` abort on
+    /// the non-unwinding paint path (observed live: `byte_slice(): ... range 11486..11488`). The
+    /// tail start is now snapped DOWN to a char boundary. Every row below has its last ≤ 2 bytes
+    /// inside a multibyte char: row 0 `─`+`\n`, row 1 `é`+`\n`, row 2 `─` at EOF (no break).
+    #[test]
+    fn strip_break_len_multibyte_tail_does_not_split_codepoint() {
+        let snap = Buffer::new("a─\ncafé\nb─").snapshot();
+        assert_eq!(strip_break_len(&snap, 0, 5), 4); // "a─\n" → strip \n → "a─" = 4 bytes
+        assert_eq!(strip_break_len(&snap, 1, 6), 5); // "café\n" → strip \n → "café" = 5 bytes
+        assert_eq!(strip_break_len(&snap, 2, 4), 4); // "b─" (EOF, no break, mid-char tail) → 4
     }
 
     #[test]
