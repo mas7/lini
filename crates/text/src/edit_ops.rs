@@ -112,6 +112,31 @@ pub fn move_lines(buf: &Buffer, sel: &Selection, dir: LineDir) -> Result<Transac
     }
 }
 
+/// Duplicate the selection's line block above or below itself. The inserted copy is byte-identical
+/// to the source block; when the block is the document's unterminated final line a `\n` is
+/// synthesized between the two copies so they stay on separate rows (no data-losing concatenation).
+/// For [`LineDir::Down`] the caret rides down onto the lower (original) instance; for
+/// [`LineDir::Up`] it stays on the upper instance.
+pub fn duplicate_lines(
+    buf: &Buffer,
+    sel: &Selection,
+    dir: LineDir,
+) -> Result<Transaction, TextError> {
+    let (start, end, _f, last) = line_block(buf, sel);
+    let mut block: String = buf.byte_slice(start..end).chunks().collect();
+    let final_line = last + 1 >= buf.len_lines();
+    if final_line && !block.ends_with('\n') {
+        block.push('\n'); // synthesize a break between copies
+    }
+    let caret_shift = match dir {
+        LineDir::Up => 0isize,
+        LineDir::Down => block.len() as isize,
+    };
+    let mut tx = Transaction::edit(buf.len_bytes(), start..start, &block, Origin::Command)?;
+    tx.selection = Some(shift_selection(sel, caret_shift));
+    Ok(tx)
+}
+
 /// Indent every line the selection touches by one unit.
 pub fn indent_lines(
     buf: &Buffer,
@@ -381,6 +406,36 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_line_down_copies_block() {
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(0);
+        let tx = duplicate_lines(&b, &sel, LineDir::Down).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\na\nb");
+    }
+
+    #[test]
+    fn duplicate_line_up_copies_block() {
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(0); // row 0 ("a")
+        let tx = duplicate_lines(&b, &sel, LineDir::Up).unwrap();
+        b.apply(tx).unwrap();
+        // The copy lands above; the caret stays on the upper instance (offset 0).
+        assert_eq!(b.text(), "a\na\nb");
+    }
+
+    #[test]
+    fn duplicate_last_line_without_newline_keeps_a_break() {
+        // Row 1 ("b") is the unterminated final line; duplicating must synthesize one break so
+        // the two copies stay on separate lines (no data-losing concatenation into "bb").
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(2); // row 1 ("b")
+        let tx = duplicate_lines(&b, &sel, LineDir::Down).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb\nb");
+    }
+
+    #[test]
     fn newline_continues_indent_and_opens_block() {
         let mut b = Buffer::new("    foo {");
         let sel = Selection::cursor(9); // end of line, right of '{'
@@ -448,6 +503,30 @@ mod tests {
                 let other = if down { row + 1 } else { row - 1 };
                 oracle.swap(row, other);
             }
+            proptest::prop_assert_eq!(b.text(), oracle.join("\n"));
+        }
+
+        /// Oracle: duplicating a single line is the same as cloning that entry in a `Vec<String>`
+        /// of the document's lines (inserting the copy at the same index) then re-joining with `\n`.
+        /// The resulting text is identical for both directions; only the caret differs.
+        #[test]
+        fn duplicate_line_matches_vec_clone_oracle(
+            lines in proptest::collection::vec("[a-z]{1,4}", 1..7),
+            row in 0usize..7,
+            down in proptest::bool::ANY,
+        ) {
+            let original = lines.join("\n");
+            let row = row % lines.len();
+            let mut b = Buffer::new(&original);
+            let caret = b.point_to_byte(lini_core::Point { row, col: 0 });
+            let sel = Selection::cursor(caret);
+            let dir = if down { LineDir::Down } else { LineDir::Up };
+            let tx = duplicate_lines(&b, &sel, dir).unwrap();
+            b.apply(tx).unwrap();
+
+            // Independent Vec<String> oracle: clone the entry at `row`.
+            let mut oracle = lines.clone();
+            oracle.insert(row, lines[row].clone());
             proptest::prop_assert_eq!(b.text(), oracle.join("\n"));
         }
 

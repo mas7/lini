@@ -199,6 +199,16 @@ command = "editor.moveLineDown"
 when = "editorFocused"
 
 [[binding]]
+key = "shift-alt-up"
+command = "editor.duplicateLineUp"
+when = "editorFocused"
+
+[[binding]]
+key = "shift-alt-down"
+command = "editor.duplicateLineDown"
+when = "editorFocused"
+
+[[binding]]
 key = "ctrl-z"
 command = "editor.undo"
 when = "editorFocused"
