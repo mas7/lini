@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc b7a8a710cf168dbb0b7edb061a46af56081a701b233f3f4e65305544e8092465 # shrinks to doc = "a€aéaaa😀\u{200d}aa\u{200d}😀\u{200d}é\u{200d}aé", probe = 20
+cc 28e8b16fb7f6d844213c7e6a580217754cb61ede1d51c1080153866a43c35686 # shrinks to doc = " \u{200d}", probe = 0
+cc f13f71b58238c32d05ab12bbbadfb363331ef34191e6d39b65e57e5ea4c017ec # shrinks to doc = "A\u{301}", probe = 0

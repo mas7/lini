@@ -144,6 +144,97 @@ impl Buffer {
     }
 }
 
+/// Character class for word-wise motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharClass {
+    /// Whitespace scalars (`char::is_whitespace`).
+    Whitespace,
+    /// Word scalars: alphanumeric or `_`.
+    Word,
+    /// Everything else (punctuation, symbols).
+    Punctuation,
+}
+
+/// Classify a scalar for word motion: word = alphanumeric or `_`.
+pub fn classify(c: char) -> CharClass {
+    if c.is_whitespace() {
+        CharClass::Whitespace
+    } else if c == '_' || c.is_alphanumeric() {
+        CharClass::Word
+    } else {
+        CharClass::Punctuation
+    }
+}
+
+impl Buffer {
+    /// The word class of the grapheme cluster starting at grapheme-boundary `byte`, or `None` if
+    /// `byte` is at (or past) the document end. A cluster is classified by its *base* scalar
+    /// (`char` at `byte`), so trailing combining marks (Unicode Mn/Me) and ZWJ joiners inherit the
+    /// base's class instead of splitting off as their own `Punctuation` run — this is what keeps
+    /// word motion from landing between a base char and its combining accent. Precondition: `byte`
+    /// is a grapheme boundary (as produced by the grapheme primitives); it is therefore a char
+    /// boundary, so `rope.char` is safe.
+    fn word_class_at(&self, byte: usize) -> Option<CharClass> {
+        let rope = self.rope();
+        if byte >= rope.len_bytes() {
+            return None;
+        }
+        Some(classify(rope.char(rope.byte_to_char(byte))))
+    }
+
+    /// End of the next word to the right: skip whitespace, then consume one run of a single
+    /// non-whitespace class. Total; clamps to `len_bytes()`; lands on a grapheme-cluster boundary.
+    ///
+    /// Walks grapheme clusters via [`Buffer::next_grapheme_boundary`] over bounded rope windows —
+    /// it never materialises the document (cf. `line_end`'s bounded-tail discipline).
+    pub fn next_word_boundary(&self, byte: usize) -> usize {
+        let len = self.len_bytes();
+        let mut at = self.clip_to_grapheme(byte.min(len));
+        // Skip whitespace clusters.
+        while self.word_class_at(at) == Some(CharClass::Whitespace) {
+            at = self.next_grapheme_boundary(at);
+        }
+        // Consume one run of a single non-whitespace class.
+        let Some(cls) = self.word_class_at(at) else {
+            return len;
+        };
+        while self.word_class_at(at) == Some(cls) {
+            at = self.next_grapheme_boundary(at);
+        }
+        at
+    }
+
+    /// Start of the previous word to the left (symmetric). Total; clamps to 0; lands on a
+    /// grapheme-cluster boundary. Walks clusters via [`Buffer::prev_grapheme_boundary`] over
+    /// bounded rope windows — no whole-document allocation.
+    pub fn prev_word_boundary(&self, byte: usize) -> usize {
+        let mut at = self.clip_to_grapheme(byte.min(self.len_bytes()));
+        // Skip trailing whitespace clusters (scanning left).
+        while at > 0 {
+            let prev = self.prev_grapheme_boundary(at);
+            if self.word_class_at(prev) == Some(CharClass::Whitespace) {
+                at = prev;
+            } else {
+                break;
+            }
+        }
+        if at == 0 {
+            return 0;
+        }
+        // Consume one run of a single non-whitespace class to the left.
+        let cls = self.word_class_at(self.prev_grapheme_boundary(at));
+        while at > 0 {
+            let prev = self.prev_grapheme_boundary(at);
+            if self.word_class_at(prev) == cls {
+                at = prev;
+            } else {
+                break;
+            }
+        }
+        at
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -287,5 +378,104 @@ mod tests {
             src.len(),
             "last row has no terminator"
         );
+    }
+
+    #[test]
+    fn word_boundaries_basic() {
+        let b = Buffer::new("foo bar_baz  qux()");
+        // from 0 (start of "foo"): next word end is 3 (after "foo")
+        assert_eq!(b.next_word_boundary(0), 3);
+        // from 3 (the space): skip ws, consume "bar_baz" → 11
+        assert_eq!(b.next_word_boundary(3), 11);
+        // prev from 11 lands at start of "bar_baz" = 4
+        assert_eq!(b.prev_word_boundary(11), 4);
+        // punctuation run "()" is its own class
+        assert_eq!(b.next_word_boundary(16), 18);
+    }
+
+    proptest! {
+        #[test]
+        fn word_boundary_is_total_no_panic(
+            doc in "[a-zA-Z0-9_ .,;😀é\u{0301}\u{200d}\r\n]{0,40}",
+            probe in 0usize..90,
+        ) {
+            let b = Buffer::new(&doc);
+            let len = b.len_bytes();
+            for &p in &[probe, len, len.saturating_add(9)] {
+                let n = b.next_word_boundary(p);
+                let v = b.prev_word_boundary(p);
+                prop_assert!(n <= len);
+                prop_assert!(v <= len);
+                // Never land mid-grapheme: the result must be a grapheme-cluster boundary
+                // (idempotent under `clip_to_grapheme`). This catches carets stranded between a
+                // base char and its combining mark / ZWJ joiner.
+                prop_assert_eq!(b.clip_to_grapheme(n), n, "next mid-grapheme at {}", p);
+                prop_assert_eq!(b.clip_to_grapheme(v), v, "prev mid-grapheme at {}", p);
+            }
+        }
+    }
+
+    /// Grapheme boundaries of `doc` (0 and `len` included), ascending.
+    fn word_bounds(doc: &str) -> Vec<usize> {
+        std::iter::once(0)
+            .chain(doc.grapheme_indices(true).map(|(i, g)| i + g.len()))
+            .collect()
+    }
+
+    /// Class of the grapheme cluster starting at grapheme-boundary byte `b` (its base scalar).
+    fn gclass(doc: &str, b: usize) -> super::CharClass {
+        super::classify(doc[b..].chars().next().expect("grapheme has a base char"))
+    }
+
+    fn oracle_next_word(doc: &str, byte: usize) -> usize {
+        let bounds = word_bounds(doc);
+        let last = bounds.len() - 1;
+        let p = byte.min(doc.len());
+        let mut i = bounds.iter().rposition(|&x| x <= p).expect("0 <= p");
+        while i < last && gclass(doc, bounds[i]) == super::CharClass::Whitespace {
+            i += 1;
+        }
+        if i == last {
+            return doc.len();
+        }
+        let cls = gclass(doc, bounds[i]);
+        while i < last && gclass(doc, bounds[i]) == cls {
+            i += 1;
+        }
+        bounds[i]
+    }
+
+    fn oracle_prev_word(doc: &str, byte: usize) -> usize {
+        let bounds = word_bounds(doc);
+        let p = byte.min(doc.len());
+        let mut i = bounds.iter().rposition(|&x| x <= p).expect("0 <= p");
+        while i > 0 && gclass(doc, bounds[i - 1]) == super::CharClass::Whitespace {
+            i -= 1;
+        }
+        if i == 0 {
+            return 0;
+        }
+        let cls = gclass(doc, bounds[i - 1]);
+        while i > 0 && gclass(doc, bounds[i - 1]) == cls {
+            i -= 1;
+        }
+        bounds[i]
+    }
+
+    proptest! {
+        /// Oracle-based correctness: word motion must match a grapheme-cluster reference that
+        /// classifies each cluster by its base scalar. The alphabet deliberately includes a
+        /// combining mark (U+0301) and a ZWJ joiner (U+200D) so a mid-grapheme landing fails here.
+        #[test]
+        fn word_boundary_matches_oracle(
+            doc in "[a-zA-Z0-9_ .,;😀é\u{0301}\u{200d}\r\n]{0,40}",
+            probe in 0usize..90,
+        ) {
+            let b = Buffer::new(&doc);
+            for &p in &[probe, doc.len(), doc.len().saturating_add(5)] {
+                prop_assert_eq!(b.next_word_boundary(p), oracle_next_word(&doc, p), "next at {}", p);
+                prop_assert_eq!(b.prev_word_boundary(p), oracle_prev_word(&doc, p), "prev at {}", p);
+            }
+        }
     }
 }
