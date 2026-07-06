@@ -179,6 +179,16 @@ command = "editor.insertNewline"
 when = "editorFocused"
 
 [[binding]]
+key = "tab"
+command = "editor.tab"
+when = "editorFocused"
+
+[[binding]]
+key = "shift-tab"
+command = "editor.outdent"
+when = "editorFocused"
+
+[[binding]]
 key = "ctrl-z"
 command = "editor.undo"
 when = "editorFocused"
