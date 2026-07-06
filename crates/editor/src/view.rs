@@ -501,7 +501,19 @@ impl EditorView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.edit_with(|buf, sel| crate::input::insert_text(buf, sel, "\n"), cx);
+        let cfg = self.indent_cfg;
+        self.edit_with(
+            move |buf, sel| {
+                lini_text::newline_with_indent(
+                    buf,
+                    sel,
+                    cfg.use_spaces,
+                    cfg.tab_width,
+                    cfg.colon_blocks,
+                )
+            },
+            cx,
+        );
     }
 
     /// Tab: insert a soft/hard tab at the caret, or indent the touched lines when a selection spans
@@ -1150,6 +1162,22 @@ mod tests {
 
         let text = doc.read_with(vcx, |d, _| d.snapshot().text());
         assert_eq!(text, "a");
+    }
+
+    #[gpui::test]
+    fn enter_auto_indents_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("    ab"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(6)));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(
+            doc.read_with(vcx, |d, _| d.snapshot().text()),
+            "    ab\n    "
+        );
     }
 
     #[gpui::test]
