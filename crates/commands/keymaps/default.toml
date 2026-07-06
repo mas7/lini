@@ -119,6 +119,26 @@ command = "editor.deleteForward"
 when = "editorFocused"
 
 [[binding]]
+key = "cmd-x"
+command = "editor.cut"
+when = "editorFocused"
+
+[[binding]]
+key = "cmd-c"
+command = "editor.copy"
+when = "editorFocused"
+
+[[binding]]
+key = "cmd-v"
+command = "editor.paste"
+when = "editorFocused"
+
+[[binding]]
+key = "cmd-a"
+command = "editor.selectAll"
+when = "editorFocused"
+
+[[binding]]
 key = "enter"
 command = "editor.insertNewline"
 when = "editorFocused"
