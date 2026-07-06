@@ -14,6 +14,10 @@ actions!(
         MoveDown,
         WordLeft,
         WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        WordPartLeft,
+        WordPartRight,
         LineStart,
         LineEnd,
         DocStart,
@@ -49,6 +53,10 @@ pub fn default_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("down", MoveDown, Some("Editor")),
         KeyBinding::new("alt-left", WordLeft, Some("Editor")),
         KeyBinding::new("alt-right", WordRight, Some("Editor")),
+        KeyBinding::new("shift-alt-left", SelectWordLeft, Some("Editor")),
+        KeyBinding::new("shift-alt-right", SelectWordRight, Some("Editor")),
+        KeyBinding::new("ctrl-left", WordPartLeft, Some("Editor")),
+        KeyBinding::new("ctrl-right", WordPartRight, Some("Editor")),
         KeyBinding::new("home", LineStart, Some("Editor")),
         KeyBinding::new("end", LineEnd, Some("Editor")),
         KeyBinding::new("ctrl-home", DocStart, Some("Editor")),
@@ -86,6 +94,10 @@ pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Op
         "editor.moveDown" => KeyBinding::new(keystroke, MoveDown, context),
         "editor.wordLeft" => KeyBinding::new(keystroke, WordLeft, context),
         "editor.wordRight" => KeyBinding::new(keystroke, WordRight, context),
+        "editor.selectWordLeft" => KeyBinding::new(keystroke, SelectWordLeft, context),
+        "editor.selectWordRight" => KeyBinding::new(keystroke, SelectWordRight, context),
+        "editor.wordPartLeft" => KeyBinding::new(keystroke, WordPartLeft, context),
+        "editor.wordPartRight" => KeyBinding::new(keystroke, WordPartRight, context),
         "editor.lineStart" => KeyBinding::new(keystroke, LineStart, context),
         "editor.lineEnd" => KeyBinding::new(keystroke, LineEnd, context),
         "editor.docStart" => KeyBinding::new(keystroke, DocStart, context),
@@ -412,6 +424,54 @@ pub fn select_right(buf: &Buffer, sel: &Selection) -> Selection {
         }],
         0,
     )
+}
+
+/// Move the caret to the previous word boundary (collapses any selection).
+pub fn word_left(buf: &Buffer, sel: &Selection) -> Selection {
+    let p = buf.prev_word_boundary(sel.primary().head);
+    Selection::new(vec![SelectionRange { anchor: p, head: p }], 0)
+}
+
+/// Move the caret to the next word boundary (collapses any selection).
+pub fn word_right(buf: &Buffer, sel: &Selection) -> Selection {
+    let p = buf.next_word_boundary(sel.primary().head);
+    Selection::new(vec![SelectionRange { anchor: p, head: p }], 0)
+}
+
+/// Extend the selection to the previous word boundary (keep anchor, move head).
+pub fn select_word_left(buf: &Buffer, sel: &Selection) -> Selection {
+    let head = buf.prev_word_boundary(sel.primary().head);
+    Selection::new(
+        vec![SelectionRange {
+            anchor: sel.primary().anchor,
+            head,
+        }],
+        0,
+    )
+}
+
+/// Extend the selection to the next word boundary (keep anchor, move head).
+pub fn select_word_right(buf: &Buffer, sel: &Selection) -> Selection {
+    let head = buf.next_word_boundary(sel.primary().head);
+    Selection::new(
+        vec![SelectionRange {
+            anchor: sel.primary().anchor,
+            head,
+        }],
+        0,
+    )
+}
+
+/// Move the caret to the previous subword boundary (camel/snake; collapses any selection).
+pub fn word_part_left(buf: &Buffer, sel: &Selection) -> Selection {
+    let p = buf.prev_subword_boundary(sel.primary().head);
+    Selection::new(vec![SelectionRange { anchor: p, head: p }], 0)
+}
+
+/// Move the caret to the next subword boundary (camel/snake; collapses any selection).
+pub fn word_part_right(buf: &Buffer, sel: &Selection) -> Selection {
+    let p = buf.next_subword_boundary(sel.primary().head);
+    Selection::new(vec![SelectionRange { anchor: p, head: p }], 0)
 }
 
 /// Move the caret to the very start of the document.
@@ -741,6 +801,15 @@ mod tests {
         let next = select_right(&b, &sel);
         assert_eq!(next.primary().anchor, 0);
         assert_eq!(next.primary().head, 4); // next boundary from 0 = 4 (end of 😀)
+    }
+
+    #[test]
+    fn word_left_right_move_by_words() {
+        let b = Buffer::new("foo bar baz");
+        let sel = Selection::cursor(0);
+        assert_eq!(word_right(&b, &sel).primary().head, 3);
+        let sel2 = Selection::cursor(11);
+        assert_eq!(word_left(&b, &sel2).primary().head, 8); // start of "baz"
     }
 
     #[test]

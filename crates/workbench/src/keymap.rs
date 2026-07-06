@@ -274,7 +274,8 @@ mod tests {
     ///   `cmd-k` → workbench.commandPalette, `cmd-shift-f` → workbench.focusSearch.
     /// (`cmd-p` → quickOpen already existed via Task 16.) Phase 6 (C8) then appended the four
     /// ⌘F find bindings to `pane_keymap()` (oracle → 43); Phase-1 clipboard then added the
-    /// four ⌘X/⌘C/⌘V/⌘A editor bindings, so the oracle now totals 47.
+    /// four ⌘X/⌘C/⌘V/⌘A editor bindings (oracle → 47); Phase-1 word motion then added the four
+    /// shift-alt-left/right + ctrl-left/right editor bindings, so the oracle now totals 51.
     #[test]
     fn default_keymap_composition() {
         let data_driven = default_keymap();
@@ -298,9 +299,9 @@ mod tests {
         expected.push(KeyBinding::new("cmd-shift-f", actions::FocusSearch, None));
         let expected_set = binding_set(&expected);
 
-        // Total binding count is exactly 47 (37 retired + 2 overlays + 4 ⌘F find bindings
-        // + 4 ⌘X/⌘C/⌘V/⌘A clipboard bindings).
-        const EXPECTED_BINDING_COUNT: usize = 47;
+        // Total binding count is exactly 51 (37 retired + 2 overlays + 4 ⌘F find bindings
+        // + 4 ⌘X/⌘C/⌘V/⌘A clipboard bindings + 4 word-motion bindings).
+        const EXPECTED_BINDING_COUNT: usize = 51;
         assert_eq!(
             expected_set.len(),
             EXPECTED_BINDING_COUNT,

@@ -11,7 +11,8 @@ use crate::element::EditorElement;
 use crate::input::{
     Backspace, Copy, Cut, DeleteForward, DocEnd, DocStart, InsertNewline, LineEnd, LineStart,
     MoveDown, MoveLeft, MoveRight, MoveUp, PageDown, PageUp, Paste, Redo, SelectAll, SelectDown,
-    SelectLeft, SelectRight, SelectUp, Undo, WordLeft, WordRight,
+    SelectLeft, SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Undo, WordLeft,
+    WordPartLeft, WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -528,14 +529,54 @@ impl EditorView {
         );
     }
 
-    /// Word left — placeholder for Phase-2.5 (moves left one grapheme for now).
+    /// Word left — move the caret to the previous word boundary.
     fn on_word_left(&mut self, _: &WordLeft, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(crate::input::move_left, cx);
+        self.move_selection(crate::input::word_left, cx);
     }
 
-    /// Word right — placeholder for Phase-2.5 (moves right one grapheme for now).
+    /// Word right — move the caret to the next word boundary.
     fn on_word_right(&mut self, _: &WordRight, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(crate::input::move_right, cx);
+        self.move_selection(crate::input::word_right, cx);
+    }
+
+    /// Select to the previous word boundary (extend selection).
+    fn on_select_word_left(
+        &mut self,
+        _: &SelectWordLeft,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(crate::input::select_word_left, cx);
+    }
+
+    /// Select to the next word boundary (extend selection).
+    fn on_select_word_right(
+        &mut self,
+        _: &SelectWordRight,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(crate::input::select_word_right, cx);
+    }
+
+    /// Word-part left — move the caret to the previous subword boundary (camel/snake).
+    fn on_word_part_left(
+        &mut self,
+        _: &WordPartLeft,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(crate::input::word_part_left, cx);
+    }
+
+    /// Word-part right — move the caret to the next subword boundary (camel/snake).
+    fn on_word_part_right(
+        &mut self,
+        _: &WordPartRight,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(crate::input::word_part_right, cx);
     }
 
     /// Undo the most recent edit step.
@@ -811,6 +852,10 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_select_down))
             .on_action(cx.listener(Self::on_word_left))
             .on_action(cx.listener(Self::on_word_right))
+            .on_action(cx.listener(Self::on_select_word_left))
+            .on_action(cx.listener(Self::on_select_word_right))
+            .on_action(cx.listener(Self::on_word_part_left))
+            .on_action(cx.listener(Self::on_word_part_right))
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_page_up))
@@ -1156,6 +1201,19 @@ mod tests {
             0,
             "home should be at line start"
         );
+    }
+
+    /// alt-right moves the caret to the next word boundary via real word motion.
+    #[gpui::test]
+    fn word_right_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("foo bar"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("alt-right");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.selection().primary().head), 3);
     }
 
     /// delete key removes the character after the caret.

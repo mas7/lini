@@ -69,6 +69,26 @@ command = "editor.wordRight"
 when = "editorFocused"
 
 [[binding]]
+key = "shift-alt-left"
+command = "editor.selectWordLeft"
+when = "editorFocused"
+
+[[binding]]
+key = "shift-alt-right"
+command = "editor.selectWordRight"
+when = "editorFocused"
+
+[[binding]]
+key = "ctrl-left"
+command = "editor.wordPartLeft"
+when = "editorFocused"
+
+[[binding]]
+key = "ctrl-right"
+command = "editor.wordPartRight"
+when = "editorFocused"
+
+[[binding]]
 key = "home"
 command = "editor.lineStart"
 when = "editorFocused"
