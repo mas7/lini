@@ -11,8 +11,8 @@ use crate::element::EditorElement;
 use crate::input::{
     Backspace, Copy, Cut, DeleteForward, DeleteWordLeft, DeleteWordPartLeft, DeleteWordPartRight,
     DeleteWordRight, DocEnd, DocStart, InsertNewline, LineEnd, LineStart, MoveDown, MoveLeft,
-    MoveRight, MoveUp, PageDown, PageUp, Paste, Redo, SelectAll, SelectDown, SelectLeft,
-    SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Undo, WordLeft, WordPartLeft,
+    MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo, SelectAll, SelectDown, SelectLeft,
+    SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Tab, Undo, WordLeft, WordPartLeft,
     WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
@@ -72,6 +72,10 @@ pub struct EditorView {
     syntax: Option<EditorSyntax>,
     /// The active theme, shared with the element each frame for per-run color resolution.
     theme: Rc<Theme>,
+    /// Resolved indentation settings (soft/hard tabs, tab width) for this view's language, driving
+    /// Tab/Shift-Tab and auto-indent. Derived from the language in [`Self::with_language`]; defaults
+    /// (4-space soft tabs) in plain-text mode.
+    indent_cfg: lini_syntax::IndentConfig,
     /// Buffer-local find-bar match highlights (byte ranges), painted behind the text by the element
     /// through the same per-visible-row quad path as the selection highlight (spec §3.5 decoration
     /// path). Empty when the find bar is closed or has no matches. Driven by the pane's `FindView`.
@@ -115,6 +119,7 @@ impl EditorView {
         })
         .detach();
         let theme = Rc::new(theme);
+        let indent_cfg = language.map(lini_syntax::indent_config).unwrap_or_default();
         let syntax = language.and_then(|l| match EditorSyntax::new(l, &theme) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -131,6 +136,7 @@ impl EditorView {
             drag_anchor: Rc::new(Cell::new(None)),
             syntax,
             theme,
+            indent_cfg,
             find_highlights: Vec::new(),
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
@@ -495,7 +501,38 @@ impl EditorView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.edit_with(|buf, sel| crate::input::insert_text(buf, sel, "\n"), cx);
+        let cfg = self.indent_cfg;
+        self.edit_with(
+            move |buf, sel| {
+                lini_text::newline_with_indent(
+                    buf,
+                    sel,
+                    cfg.use_spaces,
+                    cfg.tab_width,
+                    cfg.colon_blocks,
+                )
+            },
+            cx,
+        );
+    }
+
+    /// Tab: insert a soft/hard tab at the caret, or indent the touched lines when a selection spans
+    /// text. Uses the view's resolved [`lini_syntax::IndentConfig`].
+    fn on_tab(&mut self, _: &Tab, _window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.indent_cfg;
+        self.edit_with(
+            move |buf, sel| lini_text::tab_insert(buf, sel, cfg.use_spaces, cfg.tab_width),
+            cx,
+        );
+    }
+
+    /// Shift-Tab: remove up to one indent unit of leading whitespace from every touched line.
+    fn on_outdent(&mut self, _: &Outdent, _window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.indent_cfg;
+        self.edit_with(
+            move |buf, sel| lini_text::outdent_lines(buf, sel, cfg.tab_width),
+            cx,
+        );
     }
 
     /// Move left one grapheme.
@@ -711,6 +748,11 @@ impl EditorView {
         if ch.is_empty() {
             return;
         }
+        // The Tab key is bound to the `Tab`/`Outdent` actions; its key_char is a literal `\t`, which
+        // this catch-all must NOT insert (that would defeat soft-tab indentation).
+        if ch == "\t" {
+            return;
+        }
         // Skip if any modifier (other than shift, which is already in key_char) is held.
         let m = &ev.keystroke.modifiers;
         if m.control || m.platform || m.alt || m.function {
@@ -883,6 +925,8 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_delete_word_part_left))
             .on_action(cx.listener(Self::on_delete_word_part_right))
             .on_action(cx.listener(Self::on_insert_newline))
+            .on_action(cx.listener(Self::on_tab))
+            .on_action(cx.listener(Self::on_outdent))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_move_up))
@@ -1121,6 +1165,22 @@ mod tests {
     }
 
     #[gpui::test]
+    fn enter_auto_indents_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("    ab"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(6)));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(
+            doc.read_with(vcx, |d, _| d.snapshot().text()),
+            "    ab\n    "
+        );
+    }
+
+    #[gpui::test]
     fn undo_redo_round_trip_via_dispatch(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.bind_keys(default_keymap()));
 
@@ -1315,6 +1375,21 @@ mod tests {
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\nb");
+    }
+
+    /// tab inserts a soft tab (spaces to the next tab stop) at the caret via real dispatch, and the
+    /// low-level key handler does NOT also insert a literal `\t`.
+    #[gpui::test]
+    fn tab_inserts_spaces_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("x"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(0)));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "    x");
     }
 
     /// PageDown moves the caret by more than 1 row (validates Fix 1 via dispatch).
