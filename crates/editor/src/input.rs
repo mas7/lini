@@ -28,7 +28,11 @@ actions!(
         Undo,
         Redo,
         PageUp,
-        PageDown
+        PageDown,
+        Cut,
+        Copy,
+        Paste,
+        SelectAll
     ]
 );
 
@@ -60,6 +64,10 @@ pub fn default_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-z", Redo, Some("Editor")),
         KeyBinding::new("pageup", PageUp, Some("Editor")),
         KeyBinding::new("pagedown", PageDown, Some("Editor")),
+        KeyBinding::new("cmd-x", Cut, Some("Editor")),
+        KeyBinding::new("cmd-c", Copy, Some("Editor")),
+        KeyBinding::new("cmd-v", Paste, Some("Editor")),
+        KeyBinding::new("cmd-a", SelectAll, Some("Editor")),
     ]
 }
 
@@ -93,6 +101,10 @@ pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Op
         "editor.redo" => KeyBinding::new(keystroke, Redo, context),
         "editor.pageUp" => KeyBinding::new(keystroke, PageUp, context),
         "editor.pageDown" => KeyBinding::new(keystroke, PageDown, context),
+        "editor.cut" => KeyBinding::new(keystroke, Cut, context),
+        "editor.copy" => KeyBinding::new(keystroke, Copy, context),
+        "editor.paste" => KeyBinding::new(keystroke, Paste, context),
+        "editor.selectAll" => KeyBinding::new(keystroke, SelectAll, context),
         _ => return None,
     })
 }
