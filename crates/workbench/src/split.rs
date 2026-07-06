@@ -671,6 +671,11 @@ impl SplitView {
                 if let Some(pane_entity) = self.panes.get(&id) {
                     div()
                         .flex_1()
+                        // A leaf must carry an explicit height (`h_full`) so the pane it wraps —
+                        // which sizes via `size_full` (height:100%) — resolves against a *definite*
+                        // parent height. `flex_1` alone only distributes the main axis; a block
+                        // child's height would otherwise collapse to content (0 rows → blank editor).
+                        .h_full()
                         // M7: a mouse-down anywhere in the pane syncs the ABSTRACT focused pane with
                         // the clicked GPUI pane, so Cmd-S / explorer-open target the right pane. The
                         // inner editor/tab handlers still run (the event also bubbles to them).
@@ -693,17 +698,23 @@ impl SplitView {
                 let first_el = self.render_node(first, cx);
                 let second_el = self.render_node(second, cx);
                 match axis {
+                    // `h_full` on the container gives the split subtree a definite height to divide
+                    // (without it the whole subtree collapses to content height — 0 — like a bare
+                    // pane does). Horizontal children each take full height side-by-side (`h_full`);
+                    // vertical children share the height via `flex_1`.
                     Axis::Horizontal => div()
                         .flex()
                         .flex_row()
                         .flex_1()
-                        .child(div().flex_1().child(first_el))
-                        .child(div().flex_1().child(second_el))
+                        .h_full()
+                        .child(div().flex_1().h_full().child(first_el))
+                        .child(div().flex_1().h_full().child(second_el))
                         .into_any_element(),
                     Axis::Vertical => div()
                         .flex()
                         .flex_col()
                         .flex_1()
+                        .h_full()
                         .child(div().flex_1().child(first_el))
                         .child(div().flex_1().child(second_el))
                         .into_any_element(),
@@ -731,7 +742,7 @@ impl Render for SplitView {
             .on_action(cx.listener(Self::on_split_right))
             .on_action(cx.listener(Self::on_split_down))
             .on_action(cx.listener(Self::on_close_pane))
-            .child(div().flex_1().child(content))
+            .child(div().flex_1().h_full().child(content))
     }
 }
 
@@ -1071,6 +1082,46 @@ mod tests {
         assert!(
             dirty_1,
             "pane 1 must report dirty after edit on the shared document"
+        );
+    }
+
+    /// Regression (live-observed): a file opened in a pane must actually SHAPE rows when drawn
+    /// through the real `SplitView → Pane → EditorView` flex layout. A missing `h_full` on the split
+    /// wrappers collapsed the editor to height 0 (width stayed intact — `bounds=960x0`), so
+    /// `visible_rows` was empty and the pane painted blank even though the buffer had loaded. The
+    /// editor's own O(visible) gate draws the element with a FORCED size, bypassing this chain — so
+    /// ONLY a draw through `SplitView` catches the collapse. Drawing with a definite 800×600 viewport
+    /// and asserting `lines_shaped() > 0` locks the height chain end-to-end.
+    #[gpui::test]
+    fn file_shapes_rows_through_split_layout(cx: &mut gpui::TestAppContext) {
+        let fs = seed_fs(); // /r/a.rs = "fn a() {}"
+        let store = make_store(fs, cx);
+        let (split_view, vcx) = cx.add_window_view(|window, cx| {
+            let sv = SplitView::new(store.clone(), cx);
+            let id = sv.splits.focused();
+            sv.panes.get(&id).unwrap().clone().update(cx, |pane, cx| {
+                pane.open(Path::new("/r/a.rs"), window, cx).unwrap();
+            });
+            sv
+        });
+        vcx.run_until_parked();
+
+        // Draw the SplitView through the REAL flex layout with a definite viewport, so the editor's
+        // height is computed by the Pane/Split chain (NOT forced onto the element like the gate test).
+        let space = gpui::size(
+            gpui::AvailableSpace::Definite(gpui::px(800.0)),
+            gpui::AvailableSpace::Definite(gpui::px(600.0)),
+        );
+        lini_editor::lines_shaped_reset();
+        vcx.draw(
+            gpui::point(gpui::px(0.0), gpui::px(0.0)),
+            space,
+            |_window, _cx| gpui::IntoElement::into_any_element(split_view.clone()),
+        );
+        assert!(
+            lini_editor::lines_shaped() > 0,
+            "editor must shape > 0 rows through the SplitView→Pane layout; a height-collapse \
+             (missing h_full on the split wrappers) shapes 0 rows and paints a blank editor"
         );
     }
 
