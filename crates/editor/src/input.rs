@@ -40,6 +40,8 @@ actions!(
         DuplicateLineUp,
         DuplicateLineDown,
         DeleteLine,
+        CopyLineUp,
+        CopyLineDown,
         Undo,
         Redo,
         PageUp,

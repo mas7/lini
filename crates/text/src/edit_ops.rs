@@ -137,6 +137,27 @@ pub fn duplicate_lines(
     Ok(tx)
 }
 
+/// Copy the selection's line block above or below itself and land the caret on the **new copy** in
+/// `dir` (VS Code "Copy Line Up/Down"). The text edit mirrors [`duplicate_lines`] — the copy is
+/// inserted above the block, and for the document's unterminated final line a `\n` is synthesized
+/// between the two copies so they never concatenate (no data loss) — but the caret is placed
+/// explicitly: for [`LineDir::Up`] it stays on the upper copy (byte offsets unchanged), for
+/// [`LineDir::Down`] it rides down onto the lower copy (shifted past the inserted block).
+pub fn copy_line(buf: &Buffer, sel: &Selection, dir: LineDir) -> Result<Transaction, TextError> {
+    let (start, end, _f, last) = line_block(buf, sel);
+    let mut block: String = buf.byte_slice(start..end).chunks().collect();
+    if last + 1 >= buf.len_lines() && !block.ends_with('\n') {
+        block.push('\n'); // synthesize a break so the copies stay on separate rows
+    }
+    let caret_shift = match dir {
+        LineDir::Up => 0isize,                 // caret on the upper (newly inserted) copy
+        LineDir::Down => block.len() as isize, // caret rides onto the lower copy
+    };
+    let mut tx = Transaction::edit(buf.len_bytes(), start..start, &block, Origin::Command)?;
+    tx.selection = Some(shift_selection(sel, caret_shift));
+    Ok(tx)
+}
+
 /// Delete the selection's line block. When the block is the document's unterminated final line the
 /// preceding `\n` is consumed too, so no dangling blank line is left behind (the terminator that
 /// separated the block from the line above goes with it). Deleting the sole line clears the buffer
@@ -452,6 +473,39 @@ mod tests {
         let mut b = Buffer::new("a\nb");
         let sel = Selection::cursor(2); // row 1 ("b")
         let tx = duplicate_lines(&b, &sel, LineDir::Down).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb\nb");
+    }
+
+    #[test]
+    fn copy_line_up_moves_caret_to_copy() {
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(0); // row 0 ("a")
+        let tx = copy_line(&b, &sel, LineDir::Up).unwrap();
+        // The caret head sits on the UPPER copy (byte 0, within the newly inserted "a\n").
+        assert_eq!(tx.selection.as_ref().unwrap().primary().head, 0);
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\na\nb");
+    }
+
+    #[test]
+    fn copy_line_down_moves_caret_to_lower_copy() {
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(0); // row 0 ("a")
+        let tx = copy_line(&b, &sel, LineDir::Down).unwrap();
+        // The caret rides down onto the LOWER copy (byte 2, start of the shifted-down "a").
+        assert_eq!(tx.selection.as_ref().unwrap().primary().head, 2);
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\na\nb");
+    }
+
+    #[test]
+    fn copy_line_last_line_without_newline_keeps_a_break() {
+        // Row 1 ("b") is the unterminated final line; copying it must synthesize one break so the
+        // two copies stay on separate lines (no data-losing concatenation into "bb").
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(2); // row 1 ("b")
+        let tx = copy_line(&b, &sel, LineDir::Down).unwrap();
         b.apply(tx).unwrap();
         assert_eq!(b.text(), "a\nb\nb");
     }
