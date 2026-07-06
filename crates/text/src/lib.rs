@@ -71,8 +71,8 @@ mod motion;
 
 mod edit_ops;
 pub use edit_ops::{
-    duplicate_lines, indent_lines, move_lines, newline_with_indent, outdent_lines, tab_insert,
-    LineDir,
+    delete_lines, duplicate_lines, indent_lines, move_lines, newline_with_indent, outdent_lines,
+    tab_insert, LineDir,
 };
 
 #[cfg(test)]

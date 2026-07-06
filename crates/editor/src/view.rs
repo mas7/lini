@@ -9,11 +9,12 @@ use std::rc::Rc;
 use crate::document::Document;
 use crate::element::EditorElement;
 use crate::input::{
-    Backspace, Copy, Cut, DeleteForward, DeleteWordLeft, DeleteWordPartLeft, DeleteWordPartRight,
-    DeleteWordRight, DocEnd, DocStart, DuplicateLineDown, DuplicateLineUp, InsertNewline, LineEnd,
-    LineStart, MoveDown, MoveLeft, MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown,
-    PageUp, Paste, Redo, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft,
-    SelectWordRight, Tab, Undo, WordLeft, WordPartLeft, WordPartRight, WordRight,
+    Backspace, Copy, Cut, DeleteForward, DeleteLine, DeleteWordLeft, DeleteWordPartLeft,
+    DeleteWordPartRight, DeleteWordRight, DocEnd, DocStart, DuplicateLineDown, DuplicateLineUp,
+    InsertNewline, LineEnd, LineStart, MoveDown, MoveLeft, MoveLineDown, MoveLineUp, MoveRight,
+    MoveUp, Outdent, PageDown, PageUp, Paste, Redo, SelectAll, SelectDown, SelectLeft, SelectRight,
+    SelectUp, SelectWordLeft, SelectWordRight, Tab, Undo, WordLeft, WordPartLeft, WordPartRight,
+    WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -582,6 +583,11 @@ impl EditorView {
         );
     }
 
+    /// Cmd-Shift-K: delete the selection's line block (the final line drops its preceding break).
+    fn on_delete_line(&mut self, _: &DeleteLine, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(lini_text::delete_lines, cx);
+    }
+
     /// Move left one grapheme.
     fn on_move_left(&mut self, _: &MoveLeft, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(crate::input::move_left, cx);
@@ -978,6 +984,7 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_move_line_down))
             .on_action(cx.listener(Self::on_duplicate_line_up))
             .on_action(cx.listener(Self::on_duplicate_line_down))
+            .on_action(cx.listener(Self::on_delete_line))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_move_up))
@@ -1255,6 +1262,19 @@ mod tests {
         vcx.simulate_keystrokes("shift-alt-down");
         vcx.run_until_parked();
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\na\nb");
+    }
+
+    #[gpui::test]
+    fn delete_line_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("a\nb\nc"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(2))); // row 1 ("b")
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-shift-k");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\nc");
     }
 
     #[gpui::test]

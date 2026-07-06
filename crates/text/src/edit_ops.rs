@@ -137,6 +137,27 @@ pub fn duplicate_lines(
     Ok(tx)
 }
 
+/// Delete the selection's line block. When the block is the document's unterminated final line the
+/// preceding `\n` is consumed too, so no dangling blank line is left behind (the terminator that
+/// separated the block from the line above goes with it). Deleting the sole line clears the buffer
+/// to empty. The caret collapses to the block's start, clamped to the shortened buffer.
+pub fn delete_lines(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let (start, end, _first, last) = line_block(buf, sel);
+    let block: String = buf.byte_slice(start..end).chunks().collect();
+    let final_block = last + 1 >= buf.len_lines();
+    // For the unterminated final block, also swallow the preceding break (if any) so the line
+    // above does not gain a trailing newline it never had.
+    let del_start = if final_block && !block.ends_with('\n') && start > 0 {
+        start - 1
+    } else {
+        start
+    };
+    let new_len = buf.len_bytes() - (end - del_start);
+    let mut tx = Transaction::edit(buf.len_bytes(), del_start..end, "", Origin::Command)?;
+    tx.selection = Some(Selection::cursor(start.min(new_len)));
+    Ok(tx)
+}
+
 /// Indent every line the selection touches by one unit.
 pub fn indent_lines(
     buf: &Buffer,
@@ -436,6 +457,35 @@ mod tests {
     }
 
     #[test]
+    fn delete_line_removes_the_block() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(2); // row 1 ("b")
+        let tx = delete_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nc");
+    }
+
+    #[test]
+    fn delete_last_line_consumes_preceding_break() {
+        // Row 2 ("c") is the unterminated final line; deleting it must also swallow the preceding
+        // `\n` so no dangling blank line remains (result stays a clean two-line document).
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(4); // row 2 ("c")
+        let tx = delete_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb");
+    }
+
+    #[test]
+    fn delete_only_line_clears_to_empty() {
+        let mut b = Buffer::new("abc");
+        let sel = Selection::cursor(1);
+        let tx = delete_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "");
+    }
+
+    #[test]
     fn newline_continues_indent_and_opens_block() {
         let mut b = Buffer::new("    foo {");
         let sel = Selection::cursor(9); // end of line, right of '{'
@@ -527,6 +577,27 @@ mod tests {
             // Independent Vec<String> oracle: clone the entry at `row`.
             let mut oracle = lines.clone();
             oracle.insert(row, lines[row].clone());
+            proptest::prop_assert_eq!(b.text(), oracle.join("\n"));
+        }
+
+        /// Oracle: deleting a single line is the same as removing that entry from a `Vec<String>`
+        /// of the document's lines, then re-joining with `\n`. Deleting the sole line yields "".
+        #[test]
+        fn delete_line_matches_vec_remove_oracle(
+            lines in proptest::collection::vec("[a-z]{1,4}", 1..7),
+            row in 0usize..7,
+        ) {
+            let original = lines.join("\n");
+            let row = row % lines.len();
+            let mut b = Buffer::new(&original);
+            let caret = b.point_to_byte(lini_core::Point { row, col: 0 });
+            let sel = Selection::cursor(caret);
+            let tx = delete_lines(&b, &sel).unwrap();
+            b.apply(tx).unwrap();
+
+            // Independent Vec<String> oracle: drop the entry at `row`.
+            let mut oracle = lines.clone();
+            oracle.remove(row);
             proptest::prop_assert_eq!(b.text(), oracle.join("\n"));
         }
 

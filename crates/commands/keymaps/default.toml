@@ -209,6 +209,11 @@ command = "editor.duplicateLineDown"
 when = "editorFocused"
 
 [[binding]]
+key = "cmd-shift-k"
+command = "editor.deleteLine"
+when = "editorFocused"
+
+[[binding]]
 key = "ctrl-z"
 command = "editor.undo"
 when = "editorFocused"
