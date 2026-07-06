@@ -239,7 +239,7 @@ mod tests {
         let ids: Vec<&str> = reg.all().map(|c| c.id.as_str()).collect();
         assert_eq!(ids[0], "workbench.saveFile");
         assert_eq!(ids.last(), Some(&"pane.findDismiss"));
-        assert_eq!(ids.len(), 16);
+        assert_eq!(ids.len(), 20);
 
         // `when` semantics preserved: editor.undo hidden with no focus, shown when editorFocused.
         let undo: lini_commands::CommandId = "editor.undo".into();
@@ -302,6 +302,10 @@ mod tests {
             ("pane.closeActiveTab", "Close Tab", false),
             ("editor.undo", "Undo", true),
             ("editor.redo", "Redo", true),
+            ("editor.cut", "Cut", true),
+            ("editor.copy", "Copy", true),
+            ("editor.paste", "Paste", true),
+            ("editor.selectAll", "Select All", true),
             ("explorer.delete", "Delete Selected", false),
             ("pane.openFind", "Find in File", true),
             ("pane.findNext", "Find Next", true),
