@@ -9,9 +9,11 @@ use std::rc::Rc;
 use crate::document::Document;
 use crate::element::EditorElement;
 use crate::input::{
-    Backspace, Copy, Cut, DeleteForward, DocEnd, DocStart, InsertNewline, LineEnd, LineStart,
-    MoveDown, MoveLeft, MoveRight, MoveUp, PageDown, PageUp, Paste, Redo, SelectAll, SelectDown,
-    SelectLeft, SelectRight, SelectUp, Undo, WordLeft, WordRight,
+    Backspace, Copy, Cut, DeleteForward, DeleteWordLeft, DeleteWordPartLeft, DeleteWordPartRight,
+    DeleteWordRight, DocEnd, DocStart, InsertNewline, LineEnd, LineStart, MoveDown, MoveLeft,
+    MoveRight, MoveUp, PageDown, PageUp, Paste, Redo, SelectAll, SelectDown, SelectLeft,
+    SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Undo, WordLeft, WordPartLeft,
+    WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -446,6 +448,46 @@ impl EditorView {
         self.edit_with(crate::input::delete_forward, cx);
     }
 
+    /// Delete the word to the left of the caret (or the selection if non-empty).
+    fn on_delete_word_left(
+        &mut self,
+        _: &DeleteWordLeft,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(crate::input::delete_word_left, cx);
+    }
+
+    /// Delete the word to the right of the caret (or the selection if non-empty).
+    fn on_delete_word_right(
+        &mut self,
+        _: &DeleteWordRight,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(crate::input::delete_word_right, cx);
+    }
+
+    /// Delete the subword to the left of the caret (camel/snake; or the selection).
+    fn on_delete_word_part_left(
+        &mut self,
+        _: &DeleteWordPartLeft,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(crate::input::delete_word_part_left, cx);
+    }
+
+    /// Delete the subword to the right of the caret (camel/snake; or the selection).
+    fn on_delete_word_part_right(
+        &mut self,
+        _: &DeleteWordPartRight,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(crate::input::delete_word_part_right, cx);
+    }
+
     /// Insert a newline at the caret.
     fn on_insert_newline(
         &mut self,
@@ -528,14 +570,54 @@ impl EditorView {
         );
     }
 
-    /// Word left — placeholder for Phase-2.5 (moves left one grapheme for now).
+    /// Word left — move the caret to the previous word boundary.
     fn on_word_left(&mut self, _: &WordLeft, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(crate::input::move_left, cx);
+        self.move_selection(crate::input::word_left, cx);
     }
 
-    /// Word right — placeholder for Phase-2.5 (moves right one grapheme for now).
+    /// Word right — move the caret to the next word boundary.
     fn on_word_right(&mut self, _: &WordRight, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(crate::input::move_right, cx);
+        self.move_selection(crate::input::word_right, cx);
+    }
+
+    /// Select to the previous word boundary (extend selection).
+    fn on_select_word_left(
+        &mut self,
+        _: &SelectWordLeft,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(crate::input::select_word_left, cx);
+    }
+
+    /// Select to the next word boundary (extend selection).
+    fn on_select_word_right(
+        &mut self,
+        _: &SelectWordRight,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(crate::input::select_word_right, cx);
+    }
+
+    /// Word-part left — move the caret to the previous subword boundary (camel/snake).
+    fn on_word_part_left(
+        &mut self,
+        _: &WordPartLeft,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(crate::input::word_part_left, cx);
+    }
+
+    /// Word-part right — move the caret to the next subword boundary (camel/snake).
+    fn on_word_part_right(
+        &mut self,
+        _: &WordPartRight,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(crate::input::word_part_right, cx);
     }
 
     /// Undo the most recent edit step.
@@ -796,6 +878,10 @@ impl Render for EditorView {
             .key_context("Editor")
             .on_action(cx.listener(Self::on_backspace))
             .on_action(cx.listener(Self::on_delete_forward))
+            .on_action(cx.listener(Self::on_delete_word_left))
+            .on_action(cx.listener(Self::on_delete_word_right))
+            .on_action(cx.listener(Self::on_delete_word_part_left))
+            .on_action(cx.listener(Self::on_delete_word_part_right))
             .on_action(cx.listener(Self::on_insert_newline))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
@@ -811,6 +897,10 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_select_down))
             .on_action(cx.listener(Self::on_word_left))
             .on_action(cx.listener(Self::on_word_right))
+            .on_action(cx.listener(Self::on_select_word_left))
+            .on_action(cx.listener(Self::on_select_word_right))
+            .on_action(cx.listener(Self::on_word_part_left))
+            .on_action(cx.listener(Self::on_word_part_right))
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_page_up))
@@ -1158,6 +1248,19 @@ mod tests {
         );
     }
 
+    /// alt-right moves the caret to the next word boundary via real word motion.
+    #[gpui::test]
+    fn word_right_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("foo bar"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("alt-right");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.selection().primary().head), 3);
+    }
+
     /// delete key removes the character after the caret.
     #[gpui::test]
     fn delete_forward_via_dispatch(cx: &mut gpui::TestAppContext) {
@@ -1171,6 +1274,27 @@ mod tests {
         vcx.simulate_keystrokes("delete");
         vcx.run_until_parked();
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "b");
+    }
+
+    /// alt-backspace deletes the word to the left of the caret via real dispatch.
+    #[gpui::test]
+    fn delete_word_left_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("foo bar"));
+        // Caret at the end (byte 7).
+        doc.update(cx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange { anchor: 7, head: 7 }],
+                0,
+            ));
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+
+        vcx.simulate_keystrokes("alt-backspace");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "foo ");
     }
 
     /// enter inserts a newline.

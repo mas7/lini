@@ -69,6 +69,26 @@ command = "editor.wordRight"
 when = "editorFocused"
 
 [[binding]]
+key = "shift-alt-left"
+command = "editor.selectWordLeft"
+when = "editorFocused"
+
+[[binding]]
+key = "shift-alt-right"
+command = "editor.selectWordRight"
+when = "editorFocused"
+
+[[binding]]
+key = "ctrl-left"
+command = "editor.wordPartLeft"
+when = "editorFocused"
+
+[[binding]]
+key = "ctrl-right"
+command = "editor.wordPartRight"
+when = "editorFocused"
+
+[[binding]]
 key = "home"
 command = "editor.lineStart"
 when = "editorFocused"
@@ -116,6 +136,21 @@ when = "editorFocused"
 [[binding]]
 key = "delete"
 command = "editor.deleteForward"
+when = "editorFocused"
+
+[[binding]]
+key = "alt-backspace"
+command = "editor.deleteWordLeft"
+when = "editorFocused"
+
+[[binding]]
+key = "alt-delete"
+command = "editor.deleteWordRight"
+when = "editorFocused"
+
+[[binding]]
+key = "ctrl-backspace"
+command = "editor.deleteWordPartLeft"
 when = "editorFocused"
 
 [[binding]]

@@ -14,6 +14,10 @@ actions!(
         MoveDown,
         WordLeft,
         WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        WordPartLeft,
+        WordPartRight,
         LineStart,
         LineEnd,
         DocStart,
@@ -24,6 +28,10 @@ actions!(
         SelectDown,
         Backspace,
         DeleteForward,
+        DeleteWordLeft,
+        DeleteWordRight,
+        DeleteWordPartLeft,
+        DeleteWordPartRight,
         InsertNewline,
         Undo,
         Redo,
@@ -49,6 +57,10 @@ pub fn default_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("down", MoveDown, Some("Editor")),
         KeyBinding::new("alt-left", WordLeft, Some("Editor")),
         KeyBinding::new("alt-right", WordRight, Some("Editor")),
+        KeyBinding::new("shift-alt-left", SelectWordLeft, Some("Editor")),
+        KeyBinding::new("shift-alt-right", SelectWordRight, Some("Editor")),
+        KeyBinding::new("ctrl-left", WordPartLeft, Some("Editor")),
+        KeyBinding::new("ctrl-right", WordPartRight, Some("Editor")),
         KeyBinding::new("home", LineStart, Some("Editor")),
         KeyBinding::new("end", LineEnd, Some("Editor")),
         KeyBinding::new("ctrl-home", DocStart, Some("Editor")),
@@ -59,6 +71,9 @@ pub fn default_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("shift-down", SelectDown, Some("Editor")),
         KeyBinding::new("backspace", Backspace, Some("Editor")),
         KeyBinding::new("delete", DeleteForward, Some("Editor")),
+        KeyBinding::new("alt-backspace", DeleteWordLeft, Some("Editor")),
+        KeyBinding::new("alt-delete", DeleteWordRight, Some("Editor")),
+        KeyBinding::new("ctrl-backspace", DeleteWordPartLeft, Some("Editor")),
         KeyBinding::new("enter", InsertNewline, Some("Editor")),
         KeyBinding::new("ctrl-z", Undo, Some("Editor")),
         KeyBinding::new("ctrl-shift-z", Redo, Some("Editor")),
@@ -86,6 +101,10 @@ pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Op
         "editor.moveDown" => KeyBinding::new(keystroke, MoveDown, context),
         "editor.wordLeft" => KeyBinding::new(keystroke, WordLeft, context),
         "editor.wordRight" => KeyBinding::new(keystroke, WordRight, context),
+        "editor.selectWordLeft" => KeyBinding::new(keystroke, SelectWordLeft, context),
+        "editor.selectWordRight" => KeyBinding::new(keystroke, SelectWordRight, context),
+        "editor.wordPartLeft" => KeyBinding::new(keystroke, WordPartLeft, context),
+        "editor.wordPartRight" => KeyBinding::new(keystroke, WordPartRight, context),
         "editor.lineStart" => KeyBinding::new(keystroke, LineStart, context),
         "editor.lineEnd" => KeyBinding::new(keystroke, LineEnd, context),
         "editor.docStart" => KeyBinding::new(keystroke, DocStart, context),
@@ -96,6 +115,10 @@ pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Op
         "editor.selectDown" => KeyBinding::new(keystroke, SelectDown, context),
         "editor.backspace" => KeyBinding::new(keystroke, Backspace, context),
         "editor.deleteForward" => KeyBinding::new(keystroke, DeleteForward, context),
+        "editor.deleteWordLeft" => KeyBinding::new(keystroke, DeleteWordLeft, context),
+        "editor.deleteWordRight" => KeyBinding::new(keystroke, DeleteWordRight, context),
+        "editor.deleteWordPartLeft" => KeyBinding::new(keystroke, DeleteWordPartLeft, context),
+        "editor.deleteWordPartRight" => KeyBinding::new(keystroke, DeleteWordPartRight, context),
         "editor.insertNewline" => KeyBinding::new(keystroke, InsertNewline, context),
         "editor.undo" => KeyBinding::new(keystroke, Undo, context),
         "editor.redo" => KeyBinding::new(keystroke, Redo, context),
@@ -147,6 +170,50 @@ pub fn delete_forward(buf: &Buffer, sel: &Selection) -> Result<Transaction, Text
     }
     let next = buf.next_grapheme_boundary(hi);
     Transaction::edit(buf.len_bytes(), hi..next, "", Origin::Command)
+}
+
+/// Delete from the caret to the previous word boundary (or the selection if non-empty).
+pub fn delete_word_left(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let r = sel.primary();
+    let (lo, hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
+    if lo != hi {
+        return Transaction::edit(buf.len_bytes(), lo..hi, "", Origin::Command);
+    }
+    let start = buf.prev_word_boundary(lo);
+    Transaction::edit(buf.len_bytes(), start..lo, "", Origin::Command)
+}
+
+/// Delete from the caret to the next word boundary (or the selection if non-empty).
+pub fn delete_word_right(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let r = sel.primary();
+    let (lo, hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
+    if lo != hi {
+        return Transaction::edit(buf.len_bytes(), lo..hi, "", Origin::Command);
+    }
+    let end = buf.next_word_boundary(hi);
+    Transaction::edit(buf.len_bytes(), hi..end, "", Origin::Command)
+}
+
+/// Delete from the caret to the previous subword boundary (camel/snake; or the selection).
+pub fn delete_word_part_left(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let r = sel.primary();
+    let (lo, hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
+    if lo != hi {
+        return Transaction::edit(buf.len_bytes(), lo..hi, "", Origin::Command);
+    }
+    let start = buf.prev_subword_boundary(lo);
+    Transaction::edit(buf.len_bytes(), start..lo, "", Origin::Command)
+}
+
+/// Delete from the caret to the next subword boundary (camel/snake; or the selection).
+pub fn delete_word_part_right(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let r = sel.primary();
+    let (lo, hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
+    if lo != hi {
+        return Transaction::edit(buf.len_bytes(), lo..hi, "", Origin::Command);
+    }
+    let end = buf.next_subword_boundary(hi);
+    Transaction::edit(buf.len_bytes(), hi..end, "", Origin::Command)
 }
 
 /// The clipboard payload for the current selection (spec §3.1, EDIT-D2).
@@ -412,6 +479,54 @@ pub fn select_right(buf: &Buffer, sel: &Selection) -> Selection {
         }],
         0,
     )
+}
+
+/// Move the caret to the previous word boundary (collapses any selection).
+pub fn word_left(buf: &Buffer, sel: &Selection) -> Selection {
+    let p = buf.prev_word_boundary(sel.primary().head);
+    Selection::new(vec![SelectionRange { anchor: p, head: p }], 0)
+}
+
+/// Move the caret to the next word boundary (collapses any selection).
+pub fn word_right(buf: &Buffer, sel: &Selection) -> Selection {
+    let p = buf.next_word_boundary(sel.primary().head);
+    Selection::new(vec![SelectionRange { anchor: p, head: p }], 0)
+}
+
+/// Extend the selection to the previous word boundary (keep anchor, move head).
+pub fn select_word_left(buf: &Buffer, sel: &Selection) -> Selection {
+    let head = buf.prev_word_boundary(sel.primary().head);
+    Selection::new(
+        vec![SelectionRange {
+            anchor: sel.primary().anchor,
+            head,
+        }],
+        0,
+    )
+}
+
+/// Extend the selection to the next word boundary (keep anchor, move head).
+pub fn select_word_right(buf: &Buffer, sel: &Selection) -> Selection {
+    let head = buf.next_word_boundary(sel.primary().head);
+    Selection::new(
+        vec![SelectionRange {
+            anchor: sel.primary().anchor,
+            head,
+        }],
+        0,
+    )
+}
+
+/// Move the caret to the previous subword boundary (camel/snake; collapses any selection).
+pub fn word_part_left(buf: &Buffer, sel: &Selection) -> Selection {
+    let p = buf.prev_subword_boundary(sel.primary().head);
+    Selection::new(vec![SelectionRange { anchor: p, head: p }], 0)
+}
+
+/// Move the caret to the next subword boundary (camel/snake; collapses any selection).
+pub fn word_part_right(buf: &Buffer, sel: &Selection) -> Selection {
+    let p = buf.next_subword_boundary(sel.primary().head);
+    Selection::new(vec![SelectionRange { anchor: p, head: p }], 0)
 }
 
 /// Move the caret to the very start of the document.
@@ -741,6 +856,62 @@ mod tests {
         let next = select_right(&b, &sel);
         assert_eq!(next.primary().anchor, 0);
         assert_eq!(next.primary().head, 4); // next boundary from 0 = 4 (end of 😀)
+    }
+
+    #[test]
+    fn word_left_right_move_by_words() {
+        let b = Buffer::new("foo bar baz");
+        let sel = Selection::cursor(0);
+        assert_eq!(word_right(&b, &sel).primary().head, 3);
+        let sel2 = Selection::cursor(11);
+        assert_eq!(word_left(&b, &sel2).primary().head, 8); // start of "baz"
+    }
+
+    #[test]
+    fn delete_word_left_removes_prev_word() {
+        let mut b = Buffer::new("foo bar");
+        let sel = Selection::cursor(7);
+        let tx = delete_word_left(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "foo ");
+    }
+
+    #[test]
+    fn delete_word_right_removes_next_word() {
+        let mut b = Buffer::new("foo bar");
+        let sel = Selection::cursor(0);
+        let tx = delete_word_right(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), " bar");
+    }
+
+    #[test]
+    fn delete_word_left_with_selection_deletes_range() {
+        let mut b = Buffer::new("foo bar baz");
+        let sel = Selection::new(vec![SelectionRange { anchor: 4, head: 7 }], 0);
+        let tx = delete_word_left(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "foo  baz");
+    }
+
+    #[test]
+    fn delete_word_part_left_removes_prev_subword() {
+        // "fooBar" — subword boundary before "Bar" is byte 3; caret at end (6).
+        let mut b = Buffer::new("fooBar");
+        let sel = Selection::cursor(6);
+        let tx = delete_word_part_left(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "foo");
+    }
+
+    #[test]
+    fn delete_word_part_right_removes_next_subword() {
+        // "fooBar" — next subword boundary from 0 is byte 3 ("foo").
+        let mut b = Buffer::new("fooBar");
+        let sel = Selection::cursor(0);
+        let tx = delete_word_part_right(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "Bar");
     }
 
     #[test]
