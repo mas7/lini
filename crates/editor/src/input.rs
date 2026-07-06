@@ -28,6 +28,10 @@ actions!(
         SelectDown,
         Backspace,
         DeleteForward,
+        DeleteWordLeft,
+        DeleteWordRight,
+        DeleteWordPartLeft,
+        DeleteWordPartRight,
         InsertNewline,
         Undo,
         Redo,
@@ -67,6 +71,9 @@ pub fn default_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("shift-down", SelectDown, Some("Editor")),
         KeyBinding::new("backspace", Backspace, Some("Editor")),
         KeyBinding::new("delete", DeleteForward, Some("Editor")),
+        KeyBinding::new("alt-backspace", DeleteWordLeft, Some("Editor")),
+        KeyBinding::new("alt-delete", DeleteWordRight, Some("Editor")),
+        KeyBinding::new("ctrl-backspace", DeleteWordPartLeft, Some("Editor")),
         KeyBinding::new("enter", InsertNewline, Some("Editor")),
         KeyBinding::new("ctrl-z", Undo, Some("Editor")),
         KeyBinding::new("ctrl-shift-z", Redo, Some("Editor")),
@@ -108,6 +115,10 @@ pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Op
         "editor.selectDown" => KeyBinding::new(keystroke, SelectDown, context),
         "editor.backspace" => KeyBinding::new(keystroke, Backspace, context),
         "editor.deleteForward" => KeyBinding::new(keystroke, DeleteForward, context),
+        "editor.deleteWordLeft" => KeyBinding::new(keystroke, DeleteWordLeft, context),
+        "editor.deleteWordRight" => KeyBinding::new(keystroke, DeleteWordRight, context),
+        "editor.deleteWordPartLeft" => KeyBinding::new(keystroke, DeleteWordPartLeft, context),
+        "editor.deleteWordPartRight" => KeyBinding::new(keystroke, DeleteWordPartRight, context),
         "editor.insertNewline" => KeyBinding::new(keystroke, InsertNewline, context),
         "editor.undo" => KeyBinding::new(keystroke, Undo, context),
         "editor.redo" => KeyBinding::new(keystroke, Redo, context),
@@ -159,6 +170,50 @@ pub fn delete_forward(buf: &Buffer, sel: &Selection) -> Result<Transaction, Text
     }
     let next = buf.next_grapheme_boundary(hi);
     Transaction::edit(buf.len_bytes(), hi..next, "", Origin::Command)
+}
+
+/// Delete from the caret to the previous word boundary (or the selection if non-empty).
+pub fn delete_word_left(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let r = sel.primary();
+    let (lo, hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
+    if lo != hi {
+        return Transaction::edit(buf.len_bytes(), lo..hi, "", Origin::Command);
+    }
+    let start = buf.prev_word_boundary(lo);
+    Transaction::edit(buf.len_bytes(), start..lo, "", Origin::Command)
+}
+
+/// Delete from the caret to the next word boundary (or the selection if non-empty).
+pub fn delete_word_right(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let r = sel.primary();
+    let (lo, hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
+    if lo != hi {
+        return Transaction::edit(buf.len_bytes(), lo..hi, "", Origin::Command);
+    }
+    let end = buf.next_word_boundary(hi);
+    Transaction::edit(buf.len_bytes(), hi..end, "", Origin::Command)
+}
+
+/// Delete from the caret to the previous subword boundary (camel/snake; or the selection).
+pub fn delete_word_part_left(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let r = sel.primary();
+    let (lo, hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
+    if lo != hi {
+        return Transaction::edit(buf.len_bytes(), lo..hi, "", Origin::Command);
+    }
+    let start = buf.prev_subword_boundary(lo);
+    Transaction::edit(buf.len_bytes(), start..lo, "", Origin::Command)
+}
+
+/// Delete from the caret to the next subword boundary (camel/snake; or the selection).
+pub fn delete_word_part_right(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let r = sel.primary();
+    let (lo, hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
+    if lo != hi {
+        return Transaction::edit(buf.len_bytes(), lo..hi, "", Origin::Command);
+    }
+    let end = buf.next_subword_boundary(hi);
+    Transaction::edit(buf.len_bytes(), hi..end, "", Origin::Command)
 }
 
 /// The clipboard payload for the current selection (spec §3.1, EDIT-D2).
@@ -810,6 +865,53 @@ mod tests {
         assert_eq!(word_right(&b, &sel).primary().head, 3);
         let sel2 = Selection::cursor(11);
         assert_eq!(word_left(&b, &sel2).primary().head, 8); // start of "baz"
+    }
+
+    #[test]
+    fn delete_word_left_removes_prev_word() {
+        let mut b = Buffer::new("foo bar");
+        let sel = Selection::cursor(7);
+        let tx = delete_word_left(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "foo ");
+    }
+
+    #[test]
+    fn delete_word_right_removes_next_word() {
+        let mut b = Buffer::new("foo bar");
+        let sel = Selection::cursor(0);
+        let tx = delete_word_right(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), " bar");
+    }
+
+    #[test]
+    fn delete_word_left_with_selection_deletes_range() {
+        let mut b = Buffer::new("foo bar baz");
+        let sel = Selection::new(vec![SelectionRange { anchor: 4, head: 7 }], 0);
+        let tx = delete_word_left(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "foo  baz");
+    }
+
+    #[test]
+    fn delete_word_part_left_removes_prev_subword() {
+        // "fooBar" — subword boundary before "Bar" is byte 3; caret at end (6).
+        let mut b = Buffer::new("fooBar");
+        let sel = Selection::cursor(6);
+        let tx = delete_word_part_left(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "foo");
+    }
+
+    #[test]
+    fn delete_word_part_right_removes_next_subword() {
+        // "fooBar" — next subword boundary from 0 is byte 3 ("foo").
+        let mut b = Buffer::new("fooBar");
+        let sel = Selection::cursor(0);
+        let tx = delete_word_part_right(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "Bar");
     }
 
     #[test]

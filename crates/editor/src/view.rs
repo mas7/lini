@@ -9,10 +9,11 @@ use std::rc::Rc;
 use crate::document::Document;
 use crate::element::EditorElement;
 use crate::input::{
-    Backspace, Copy, Cut, DeleteForward, DocEnd, DocStart, InsertNewline, LineEnd, LineStart,
-    MoveDown, MoveLeft, MoveRight, MoveUp, PageDown, PageUp, Paste, Redo, SelectAll, SelectDown,
-    SelectLeft, SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Undo, WordLeft,
-    WordPartLeft, WordPartRight, WordRight,
+    Backspace, Copy, Cut, DeleteForward, DeleteWordLeft, DeleteWordPartLeft, DeleteWordPartRight,
+    DeleteWordRight, DocEnd, DocStart, InsertNewline, LineEnd, LineStart, MoveDown, MoveLeft,
+    MoveRight, MoveUp, PageDown, PageUp, Paste, Redo, SelectAll, SelectDown, SelectLeft,
+    SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Undo, WordLeft, WordPartLeft,
+    WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -447,6 +448,46 @@ impl EditorView {
         self.edit_with(crate::input::delete_forward, cx);
     }
 
+    /// Delete the word to the left of the caret (or the selection if non-empty).
+    fn on_delete_word_left(
+        &mut self,
+        _: &DeleteWordLeft,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(crate::input::delete_word_left, cx);
+    }
+
+    /// Delete the word to the right of the caret (or the selection if non-empty).
+    fn on_delete_word_right(
+        &mut self,
+        _: &DeleteWordRight,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(crate::input::delete_word_right, cx);
+    }
+
+    /// Delete the subword to the left of the caret (camel/snake; or the selection).
+    fn on_delete_word_part_left(
+        &mut self,
+        _: &DeleteWordPartLeft,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(crate::input::delete_word_part_left, cx);
+    }
+
+    /// Delete the subword to the right of the caret (camel/snake; or the selection).
+    fn on_delete_word_part_right(
+        &mut self,
+        _: &DeleteWordPartRight,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(crate::input::delete_word_part_right, cx);
+    }
+
     /// Insert a newline at the caret.
     fn on_insert_newline(
         &mut self,
@@ -837,6 +878,10 @@ impl Render for EditorView {
             .key_context("Editor")
             .on_action(cx.listener(Self::on_backspace))
             .on_action(cx.listener(Self::on_delete_forward))
+            .on_action(cx.listener(Self::on_delete_word_left))
+            .on_action(cx.listener(Self::on_delete_word_right))
+            .on_action(cx.listener(Self::on_delete_word_part_left))
+            .on_action(cx.listener(Self::on_delete_word_part_right))
             .on_action(cx.listener(Self::on_insert_newline))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
@@ -1229,6 +1274,27 @@ mod tests {
         vcx.simulate_keystrokes("delete");
         vcx.run_until_parked();
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "b");
+    }
+
+    /// alt-backspace deletes the word to the left of the caret via real dispatch.
+    #[gpui::test]
+    fn delete_word_left_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("foo bar"));
+        // Caret at the end (byte 7).
+        doc.update(cx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange { anchor: 7, head: 7 }],
+                0,
+            ));
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+
+        vcx.simulate_keystrokes("alt-backspace");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "foo ");
     }
 
     /// enter inserts a newline.

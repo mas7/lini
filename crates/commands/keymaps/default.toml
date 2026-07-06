@@ -139,6 +139,21 @@ command = "editor.deleteForward"
 when = "editorFocused"
 
 [[binding]]
+key = "alt-backspace"
+command = "editor.deleteWordLeft"
+when = "editorFocused"
+
+[[binding]]
+key = "alt-delete"
+command = "editor.deleteWordRight"
+when = "editorFocused"
+
+[[binding]]
+key = "ctrl-backspace"
+command = "editor.deleteWordPartLeft"
+when = "editorFocused"
+
+[[binding]]
 key = "cmd-x"
 command = "editor.cut"
 when = "editorFocused"
