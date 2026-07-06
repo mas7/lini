@@ -20,6 +20,98 @@ fn line_block(buf: &Buffer, sel: &Selection) -> (usize, usize, usize, usize) {
     (start, end, first, last)
 }
 
+/// Direction for line-wise operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineDir {
+    /// Toward the top of the document.
+    Up,
+    /// Toward the bottom of the document.
+    Down,
+}
+
+/// Concatenated as `first ++ second`, guarantee `first` carries a trailing `\n` so the two stay on
+/// separate lines, moving the sole document terminator to whichever fragment becomes non-final. When
+/// `first` is already terminated the fragments are returned unchanged; otherwise `first` (which had
+/// been the document's unterminated final line) gains a `\n` and `second`'s trailing `\n` is dropped
+/// (it now becomes the document's final line), preserving the total terminator count.
+fn normalize_swap(first: &str, second: &str) -> (String, String) {
+    if first.ends_with('\n') {
+        (first.to_string(), second.to_string())
+    } else {
+        let moved = second.strip_suffix('\n').unwrap_or(second).to_string();
+        (format!("{first}\n"), moved)
+    }
+}
+
+/// Offset the primary selection range by a signed byte `delta`, clamped at 0. Collapses to a single
+/// primary caret/range (line ops act on `primary()` today).
+fn shift_selection(sel: &Selection, delta: isize) -> Selection {
+    let r = sel.primary();
+    let shift = |x: usize| -> usize { (x as isize + delta).max(0) as usize };
+    Selection::new(
+        vec![SelectionRange {
+            anchor: shift(r.anchor),
+            head: shift(r.head),
+        }],
+        0,
+    )
+}
+
+/// Swap the selection's line block with the neighboring row in `dir`. No-op (an identity
+/// transaction) at the boundary: the first line cannot move up, the last cannot move down.
+pub fn move_lines(buf: &Buffer, sel: &Selection, dir: LineDir) -> Result<Transaction, TextError> {
+    let (start, end, first, last) = line_block(buf, sel);
+    let n = buf.len_lines();
+    match dir {
+        LineDir::Up if first == 0 => {
+            Transaction::edit(buf.len_bytes(), start..start, "", Origin::Command)
+        }
+        LineDir::Down if last + 1 >= n => {
+            Transaction::edit(buf.len_bytes(), start..start, "", Origin::Command)
+        }
+        LineDir::Up => {
+            let prev_start = buf.point_to_byte(lini_core::Point {
+                row: first - 1,
+                col: 0,
+            });
+            let block: String = buf.byte_slice(start..end).chunks().collect();
+            let prev: String = buf.byte_slice(prev_start..start).chunks().collect();
+            let (b_body, moved) = normalize_swap(&block, &prev);
+            let mut tx = Transaction::edit(
+                buf.len_bytes(),
+                prev_start..end,
+                &format!("{b_body}{moved}"),
+                Origin::Command,
+            )?;
+            let shift = start - prev_start;
+            tx.selection = Some(shift_selection(sel, -(shift as isize)));
+            Ok(tx)
+        }
+        LineDir::Down => {
+            let next_end = if last + 2 < n {
+                buf.point_to_byte(lini_core::Point {
+                    row: last + 2,
+                    col: 0,
+                })
+            } else {
+                buf.len_bytes()
+            };
+            let block: String = buf.byte_slice(start..end).chunks().collect();
+            let next: String = buf.byte_slice(end..next_end).chunks().collect();
+            let (n_body, moved) = normalize_swap(&next, &block);
+            let mut tx = Transaction::edit(
+                buf.len_bytes(),
+                start..next_end,
+                &format!("{n_body}{moved}"),
+                Origin::Command,
+            )?;
+            let shift = next.len();
+            tx.selection = Some(shift_selection(sel, shift as isize));
+            Ok(tx)
+        }
+    }
+}
+
 /// Indent every line the selection touches by one unit.
 pub fn indent_lines(
     buf: &Buffer,
@@ -231,6 +323,64 @@ mod tests {
     }
 
     #[test]
+    fn move_line_down_swaps_with_next() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(0); // row 0 ("a")
+        let tx = move_lines(&b, &sel, LineDir::Down).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "b\na\nc");
+    }
+
+    #[test]
+    fn move_line_up_at_top_is_noop() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(0); // row 0, cannot move up
+        let tx = move_lines(&b, &sel, LineDir::Up).unwrap();
+        assert!(tx.changes.is_identity());
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn move_line_down_at_bottom_is_noop() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(4); // row 2 ("c"), cannot move down
+        let tx = move_lines(&b, &sel, LineDir::Down).unwrap();
+        assert!(tx.changes.is_identity());
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn move_line_up_swaps_with_prev() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(2); // row 1 ("b")
+        let tx = move_lines(&b, &sel, LineDir::Up).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "b\na\nc");
+    }
+
+    #[test]
+    fn move_last_line_up_preserves_terminators() {
+        // Row 2 ("c") has no trailing newline; moving it up must keep exactly one internal break.
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(4); // row 2 ("c")
+        let tx = move_lines(&b, &sel, LineDir::Up).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nc\nb");
+    }
+
+    #[test]
+    fn move_penultimate_line_down_preserves_terminators() {
+        // Row 1 ("b") moved down past the unterminated final row ("c").
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(2); // row 1 ("b")
+        let tx = move_lines(&b, &sel, LineDir::Down).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nc\nb");
+    }
+
+    #[test]
     fn newline_continues_indent_and_opens_block() {
         let mut b = Buffer::new("    foo {");
         let sel = Selection::cursor(9); // end of line, right of '{'
@@ -271,6 +421,34 @@ mod tests {
             let tx = outdent_lines(&b, &whole2, tab_width).unwrap();
             b.apply(tx).unwrap();
             proptest::prop_assert_eq!(b.text(), original);
+        }
+
+        /// Oracle: moving a single line up/down is the same as swapping it with its neighbor in a
+        /// `Vec<String>` of the document's lines, then re-joining with `\n`. No-op at the boundary.
+        #[test]
+        fn move_line_matches_vec_swap_oracle(
+            lines in proptest::collection::vec("[a-z]{1,4}", 1..7),
+            row in 0usize..7,
+            down in proptest::bool::ANY,
+        ) {
+            let original = lines.join("\n");
+            let row = row % lines.len();
+            let mut b = Buffer::new(&original);
+            // Caret at the start of `row`.
+            let caret = b.point_to_byte(lini_core::Point { row, col: 0 });
+            let sel = Selection::cursor(caret);
+            let dir = if down { LineDir::Down } else { LineDir::Up };
+            let tx = move_lines(&b, &sel, dir).unwrap();
+            b.apply(tx).unwrap();
+
+            // Independent Vec<String> oracle.
+            let mut oracle = lines.clone();
+            let boundary = if down { row + 1 >= oracle.len() } else { row == 0 };
+            if !boundary {
+                let other = if down { row + 1 } else { row - 1 };
+                oracle.swap(row, other);
+            }
+            proptest::prop_assert_eq!(b.text(), oracle.join("\n"));
         }
 
         /// Oracle: the inserted line's leading whitespace equals the source line's leading

@@ -189,6 +189,16 @@ command = "editor.outdent"
 when = "editorFocused"
 
 [[binding]]
+key = "alt-up"
+command = "editor.moveLineUp"
+when = "editorFocused"
+
+[[binding]]
+key = "alt-down"
+command = "editor.moveLineDown"
+when = "editorFocused"
+
+[[binding]]
 key = "ctrl-z"
 command = "editor.undo"
 when = "editorFocused"

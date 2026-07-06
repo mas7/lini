@@ -11,9 +11,9 @@ use crate::element::EditorElement;
 use crate::input::{
     Backspace, Copy, Cut, DeleteForward, DeleteWordLeft, DeleteWordPartLeft, DeleteWordPartRight,
     DeleteWordRight, DocEnd, DocStart, InsertNewline, LineEnd, LineStart, MoveDown, MoveLeft,
-    MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo, SelectAll, SelectDown, SelectLeft,
-    SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Tab, Undo, WordLeft, WordPartLeft,
-    WordPartRight, WordRight,
+    MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo, SelectAll,
+    SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Tab, Undo,
+    WordLeft, WordPartLeft, WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -535,6 +535,27 @@ impl EditorView {
         );
     }
 
+    /// Alt-Up: swap the selection's line block with the row above (no-op at the top).
+    fn on_move_line_up(&mut self, _: &MoveLineUp, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(
+            |buf, sel| lini_text::move_lines(buf, sel, lini_text::LineDir::Up),
+            cx,
+        );
+    }
+
+    /// Alt-Down: swap the selection's line block with the row below (no-op at the bottom).
+    fn on_move_line_down(
+        &mut self,
+        _: &MoveLineDown,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(
+            |buf, sel| lini_text::move_lines(buf, sel, lini_text::LineDir::Down),
+            cx,
+        );
+    }
+
     /// Move left one grapheme.
     fn on_move_left(&mut self, _: &MoveLeft, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(crate::input::move_left, cx);
@@ -927,6 +948,8 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_insert_newline))
             .on_action(cx.listener(Self::on_tab))
             .on_action(cx.listener(Self::on_outdent))
+            .on_action(cx.listener(Self::on_move_line_up))
+            .on_action(cx.listener(Self::on_move_line_down))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_move_up))
@@ -1178,6 +1201,19 @@ mod tests {
             doc.read_with(vcx, |d, _| d.snapshot().text()),
             "    ab\n    "
         );
+    }
+
+    #[gpui::test]
+    fn move_line_down_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("a\nb\nc"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(0))); // row 0
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("alt-down");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "b\na\nc");
     }
 
     #[gpui::test]

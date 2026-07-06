@@ -277,7 +277,8 @@ mod tests {
     /// four ⌘X/⌘C/⌘V/⌘A editor bindings (oracle → 47); Phase-1 word motion then added the four
     /// shift-alt-left/right + ctrl-left/right editor bindings (oracle → 51); Phase-1 delete-word
     /// then added alt-backspace/alt-delete/ctrl-backspace (oracle → 54); Phase-1 indent then added
-    /// the tab/shift-tab editor bindings, so the oracle now totals 56.
+    /// the tab/shift-tab editor bindings (oracle → 56); Phase-1 move-line then added the
+    /// alt-up/alt-down editor bindings, so the oracle now totals 58.
     #[test]
     fn default_keymap_composition() {
         let data_driven = default_keymap();
@@ -301,10 +302,10 @@ mod tests {
         expected.push(KeyBinding::new("cmd-shift-f", actions::FocusSearch, None));
         let expected_set = binding_set(&expected);
 
-        // Total binding count is exactly 56 (37 retired + 2 overlays + 4 ⌘F find bindings
+        // Total binding count is exactly 58 (37 retired + 2 overlays + 4 ⌘F find bindings
         // + 4 ⌘X/⌘C/⌘V/⌘A clipboard bindings + 4 word-motion bindings + 3 delete-word bindings
-        // + 2 tab/shift-tab indent bindings).
-        const EXPECTED_BINDING_COUNT: usize = 56;
+        // + 2 tab/shift-tab indent bindings + 2 alt-up/alt-down move-line bindings).
+        const EXPECTED_BINDING_COUNT: usize = 58;
         assert_eq!(
             expected_set.len(),
             EXPECTED_BINDING_COUNT,
