@@ -104,6 +104,48 @@ pub fn tab_insert(
     Transaction::edit(buf.len_bytes(), r.head..r.head, &unit, Origin::Type)
 }
 
+/// A newline that continues the current line's leading whitespace, adding one unit after an
+/// opener (`{`/`(`/`[`, or a trailing `:` when `colon_blocks`).
+pub fn newline_with_indent(
+    buf: &Buffer,
+    sel: &Selection,
+    use_spaces: bool,
+    tab_width: usize,
+    colon_blocks: bool,
+) -> Result<Transaction, TextError> {
+    let r = sel.primary();
+    let (lo, hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
+    let ls = buf.line_start(lo);
+    let line_to_caret: String = buf.byte_slice(ls..lo).chunks().collect();
+    let indent: String = line_to_caret
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let unit = if use_spaces {
+        " ".repeat(tab_width)
+    } else {
+        "\t".to_string()
+    };
+    let before = line_to_caret.trim_end();
+    let opener = matches!(before.chars().last(), Some('{') | Some('(') | Some('['))
+        || (colon_blocks && before.ends_with(':'));
+    let insert = if opener {
+        format!("\n{indent}{unit}")
+    } else {
+        format!("\n{indent}")
+    };
+    let mut tx = Transaction::edit(buf.len_bytes(), lo..hi, &insert, Origin::Type)?;
+    let caret = lo + insert.len();
+    tx.selection = Some(Selection::new(
+        vec![SelectionRange {
+            anchor: caret,
+            head: caret,
+        }],
+        0,
+    ));
+    Ok(tx)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -188,6 +230,15 @@ mod tests {
         assert_eq!(b.text(), "  a\n  b");
     }
 
+    #[test]
+    fn newline_continues_indent_and_opens_block() {
+        let mut b = Buffer::new("    foo {");
+        let sel = Selection::cursor(9); // end of line, right of '{'
+        let tx = newline_with_indent(&b, &sel, true, 4, true).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "    foo {\n        "); // 4 continued + 4 extra
+    }
+
     proptest::proptest! {
         /// Oracle: indenting every line by one soft-tab unit prepends exactly `tab_width`
         /// spaces to each line, and outdenting is its inverse (round-trips to the original).
@@ -220,6 +271,47 @@ mod tests {
             let tx = outdent_lines(&b, &whole2, tab_width).unwrap();
             b.apply(tx).unwrap();
             proptest::prop_assert_eq!(b.text(), original);
+        }
+
+        /// Oracle: the inserted line's leading whitespace equals the source line's leading
+        /// whitespace up to the caret, plus exactly one unit iff the caret follows an opener.
+        #[test]
+        fn newline_indent_matches_source_ws(
+            text in "[ a-z{}():\n]{0,30}",
+            caret_at in 0usize..=30,
+            use_spaces in proptest::bool::ANY,
+            tab_width in 1usize..6,
+            colon_blocks in proptest::bool::ANY,
+        ) {
+            // Every generated char is ASCII (1 byte), so any index is a valid boundary.
+            let caret = caret_at.min(text.len());
+            let mut b = Buffer::new(&text);
+            let sel = Selection::cursor(caret);
+            let tx = newline_with_indent(&b, &sel, use_spaces, tab_width, colon_blocks).unwrap();
+            b.apply(tx).unwrap();
+
+            // Independent line-split oracle.
+            let line_start = text[..caret].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let line_to_caret = &text[line_start..caret];
+            let indent: String = line_to_caret
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+            let unit = if use_spaces {
+                " ".repeat(tab_width)
+            } else {
+                "\t".to_string()
+            };
+            let before = line_to_caret.trim_end();
+            let opener = matches!(before.chars().last(), Some('{') | Some('(') | Some('['))
+                || (colon_blocks && before.ends_with(':'));
+            let expected_insert = if opener {
+                format!("\n{indent}{unit}")
+            } else {
+                format!("\n{indent}")
+            };
+            let expected = format!("{}{}{}", &text[..caret], expected_insert, &text[caret..]);
+            proptest::prop_assert_eq!(b.text(), expected);
         }
     }
 }

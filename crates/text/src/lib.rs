@@ -70,7 +70,7 @@ pub use transaction::{Origin, Transaction};
 mod motion;
 
 mod edit_ops;
-pub use edit_ops::{indent_lines, outdent_lines, tab_insert};
+pub use edit_ops::{indent_lines, newline_with_indent, outdent_lines, tab_insert};
 
 #[cfg(test)]
 mod error_tests {
