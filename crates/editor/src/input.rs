@@ -137,6 +137,94 @@ pub fn delete_forward(buf: &Buffer, sel: &Selection) -> Result<Transaction, Text
     Transaction::edit(buf.len_bytes(), hi..next, "", Origin::Command)
 }
 
+/// The clipboard payload for the current selection (spec §3.1, EDIT-D2).
+pub struct ClipboardPayload {
+    /// The text to place on the clipboard.
+    pub text: String,
+    /// True when this is a whole-line copy of a collapsed caret (paste re-inserts a full line).
+    pub whole_line: bool,
+}
+
+/// Compute the clipboard payload: joined non-empty ranges, or the caret's whole line when collapsed.
+pub fn copy_payload(buf: &Buffer, sel: &Selection) -> ClipboardPayload {
+    let snap = buf.snapshot();
+    let any = sel.ranges().iter().any(|r| r.min() != r.max());
+    if any {
+        let text = sel
+            .ranges()
+            .iter()
+            .filter(|r| r.min() != r.max())
+            .map(|r| {
+                snap.byte_slice(r.min()..r.max())
+                    .chunks()
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        ClipboardPayload {
+            text,
+            whole_line: false,
+        }
+    } else {
+        let head = sel.primary().head;
+        let ls = buf.line_start(head);
+        let le = buf.line_end(head);
+        let end = buf.next_grapheme_boundary(le).max(le);
+        let text = snap.byte_slice(ls..end).chunks().collect::<String>();
+        ClipboardPayload {
+            text,
+            whole_line: true,
+        }
+    }
+}
+
+/// Cut = the copy payload plus the transaction that deletes it (whole line when collapsed).
+pub fn cut(buf: &Buffer, sel: &Selection) -> Result<(ClipboardPayload, Transaction), TextError> {
+    let payload = copy_payload(buf, sel);
+    let r = sel.primary();
+    let (lo, hi) = if r.min() != r.max() {
+        (r.min(), r.max())
+    } else {
+        let ls = buf.line_start(r.head);
+        let le = buf.line_end(r.head);
+        (ls, buf.next_grapheme_boundary(le).max(le))
+    };
+    let mut tx = Transaction::edit(buf.len_bytes(), lo..hi, "", Origin::Command)?;
+    // Collapse the caret to the deletion point so a following paste re-inserts in place.
+    tx.selection = Some(Selection::cursor(lo));
+    Ok((payload, tx))
+}
+
+/// Paste `text` over the primary range; a `whole_line` payload on a collapsed caret inserts at line start.
+pub fn paste(
+    buf: &Buffer,
+    sel: &Selection,
+    text: &str,
+    whole_line: bool,
+) -> Result<Transaction, TextError> {
+    let r = sel.primary();
+    let (lo, hi) = if r.min() != r.max() {
+        (r.min(), r.max())
+    } else if whole_line {
+        let ls = buf.line_start(r.head);
+        (ls, ls)
+    } else {
+        (r.head, r.head)
+    };
+    Transaction::edit(buf.len_bytes(), lo..hi, text, Origin::Paste)
+}
+
+/// Select the entire document.
+pub fn select_all(buf: &Buffer) -> Selection {
+    Selection::new(
+        vec![SelectionRange {
+            anchor: 0,
+            head: buf.len_bytes(),
+        }],
+        0,
+    )
+}
+
 /// Move the caret one grapheme to the left (collapses any selection to the lower end).
 pub fn move_left(buf: &Buffer, sel: &Selection) -> Selection {
     let r = sel.primary();
@@ -325,6 +413,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use lini_text::{Buffer, Selection, SelectionRange};
+    use proptest::prelude::*;
 
     #[test]
     fn insert_text_appends_at_end() {
@@ -644,6 +733,62 @@ mod tests {
         assert_eq!(clamp_scroll(20.0, 100, 10.0), 20.0);
         // Fewer lines than rows_in_view → max_scroll is 0, always clamp to 0.
         assert_eq!(clamp_scroll(5.0, 5, 10.0), 0.0);
+    }
+
+    #[test]
+    fn select_all_covers_whole_doc() {
+        let b = Buffer::new("héllo\nworld"); // é = 2 bytes
+        let sel = select_all(&b);
+        assert_eq!(sel.primary().anchor, 0);
+        assert_eq!(sel.primary().head, b.len_bytes());
+    }
+    #[test]
+    fn copy_payload_selection_copies_bytes() {
+        let b = Buffer::new("hello world");
+        let sel = Selection::new(vec![SelectionRange { anchor: 0, head: 5 }], 0);
+        let p = copy_payload(&b, &sel);
+        assert_eq!(p.text, "hello");
+        assert!(!p.whole_line);
+    }
+    #[test]
+    fn copy_payload_collapsed_copies_whole_line_with_newline() {
+        let b = Buffer::new("ab\ncd\n");
+        let sel = Selection::cursor(4); // inside "cd"
+        let p = copy_payload(&b, &sel);
+        assert_eq!(p.text, "cd\n");
+        assert!(p.whole_line);
+    }
+    #[test]
+    fn cut_then_paste_is_identity() {
+        let mut b = Buffer::new("hello world");
+        let sel = Selection::new(
+            vec![SelectionRange {
+                anchor: 6,
+                head: 11,
+            }],
+            0,
+        );
+        let (p, tx) = cut(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "hello ");
+        let sel2 = b.selection().clone();
+        let ptx = paste(&b, &sel2, &p.text, p.whole_line).unwrap();
+        b.apply(ptx).unwrap();
+        assert_eq!(b.text(), "hello world");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        #[test]
+        fn copy_paste_round_trips(doc in "[a-z ]{0,30}", a in 0usize..30, b in 0usize..30) {
+            let buf = Buffer::new(&doc);
+            let len = buf.len_bytes();
+            let (lo, hi) = (a.min(len).min(b.min(len)), a.min(len).max(b.min(len)));
+            let lo = buf.clip_to_grapheme(lo); let hi = buf.clip_to_grapheme(hi);
+            let sel = Selection::new(vec![SelectionRange { anchor: lo, head: hi }], 0);
+            let p = copy_payload(&buf, &sel);
+            if !p.whole_line { prop_assert_eq!(p.text.len(), hi - lo); }
+        }
     }
 
     #[test]

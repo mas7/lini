@@ -21,7 +21,9 @@ mod view;
 pub use view::{EditorView, ScrollState};
 
 mod input;
-pub use input::{bind_command, default_keymap};
+pub use input::{
+    bind_command, copy_payload, cut, default_keymap, paste, select_all, ClipboardPayload,
+};
 
 // Task 11: dev-only frame-time HUD. The module is always compiled (it contains the hud_label
 // unit test, which is always available); the gpui element (`hud::hud`) is only compiled when
