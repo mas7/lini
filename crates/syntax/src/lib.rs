@@ -17,3 +17,6 @@ pub use degraded::{should_highlight, MAX_LINE_BYTES};
 
 mod symbols;
 pub use symbols::{symbols, tags_query, Symbol, SymbolKind};
+
+mod lang_config;
+pub use lang_config::{indent_config, IndentConfig};
