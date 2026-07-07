@@ -1026,6 +1026,45 @@ impl EditorView {
             return;
         }
         let text = ch.clone();
+
+        // Bracket auto-pair / skip-over / wrap-selection (editing B3): intercept a single-char
+        // insert. Wrap when a selection exists, skip over a matching auto-inserted closer, else
+        // auto-pair an opener. Falls through to the plain insert when no bracket rule applies.
+        enum BracketOutcome {
+            Edit(lini_text::Transaction),
+            Move(lini_text::Selection),
+        }
+        if let Some(one) = text.chars().next().filter(|_| text.chars().count() == 1) {
+            let pairs = self
+                .syntax
+                .as_ref()
+                .map(|s| lini_syntax::bracket_pairs(s.language()))
+                .unwrap_or(lini_syntax::DEFAULT_PAIRS);
+            let outcome = {
+                let doc = self.document.read(cx);
+                let buf = doc.buffer_ref();
+                let sel = buf.selection().clone();
+                if sel.primary().min() != sel.primary().max() {
+                    crate::input::wrap_selection(buf, &sel, one, pairs).map(BracketOutcome::Edit)
+                } else if let Some(ns) = crate::input::skip_over(buf, &sel, one, pairs) {
+                    Some(BracketOutcome::Move(ns))
+                } else {
+                    crate::input::auto_pair(buf, &sel, one, pairs).map(BracketOutcome::Edit)
+                }
+            };
+            match outcome {
+                Some(BracketOutcome::Edit(tx)) => {
+                    self.edit_with(move |_, _| Ok(tx), cx);
+                    return;
+                }
+                Some(BracketOutcome::Move(ns)) => {
+                    self.move_selection(move |_, _| ns, cx);
+                    return;
+                }
+                None => {}
+            }
+        }
+
         self.edit_with(
             move |buf, sel| crate::input::insert_text(buf, sel, &text),
             cx,
@@ -1453,6 +1492,51 @@ mod tests {
 
         let text = doc.read_with(vcx, |d, _| d.snapshot().text());
         assert_eq!(text, "a");
+    }
+
+    #[gpui::test]
+    fn typing_open_paren_auto_pairs(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str(""));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("(");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "()");
+        assert_eq!(doc.read_with(vcx, |d, _| d.selection().primary().head), 1);
+    }
+
+    #[gpui::test]
+    fn typing_close_paren_skips_over(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str(""));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        // '(' auto-pairs to "()" caret@1; typing ')' skips over → still "()", caret@2.
+        vcx.simulate_keystrokes("(");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes(")");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "()");
+        assert_eq!(doc.read_with(vcx, |d, _| d.selection().primary().head), 2);
     }
 
     #[gpui::test]
