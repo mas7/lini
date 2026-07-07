@@ -3,6 +3,7 @@
 //! the single Buffer::apply chokepoint). No mouse selection, no IME yet.
 
 use gpui::{actions, KeyBinding};
+use lini_syntax::BracketPair;
 use lini_text::{Buffer, Origin, Selection, SelectionRange, TextError, Transaction};
 
 actions!(
@@ -359,6 +360,94 @@ pub fn select_all(buf: &Buffer) -> Selection {
         }],
         0,
     )
+}
+
+/// A word char for quote-pairing suppression.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Auto-pair `ch` at a collapsed caret: insert `open+close`, caret between (spec §3.2/EDIT-D4).
+/// `None` when there is a selection, `ch` is not an opener, or a quote would pair before a word char.
+pub fn auto_pair(
+    buf: &Buffer,
+    sel: &Selection,
+    ch: char,
+    pairs: &[BracketPair],
+) -> Option<Transaction> {
+    let r = sel.primary();
+    if r.min() != r.max() {
+        return None;
+    }
+    let pair = pairs.iter().find(|p| p.open == ch)?;
+    if pair.is_quote {
+        // Suppress before a word char (no `""` mid-identifier).
+        let snap = buf.snapshot();
+        let after = snap.byte_slice(r.head..buf.next_grapheme_boundary(r.head).max(r.head));
+        if after
+            .chunks()
+            .next()
+            .and_then(|s| s.chars().next())
+            .is_some_and(is_word_char)
+        {
+            return None;
+        }
+    }
+    let inserted = format!("{}{}", pair.open, pair.close);
+    let mut tx =
+        Transaction::edit(buf.len_bytes(), r.head..r.head, &inserted, Origin::Type).ok()?;
+    tx.selection = Some(Selection::cursor(r.head + pair.open.len_utf8()));
+    Some(tx)
+}
+
+/// Type over an auto-inserted closer at a collapsed caret (caret move, no edit — EDIT-D4).
+/// `None` unless the next grapheme is exactly `ch` and `ch` is a known closer.
+pub fn skip_over(
+    buf: &Buffer,
+    sel: &Selection,
+    ch: char,
+    pairs: &[BracketPair],
+) -> Option<Selection> {
+    let r = sel.primary();
+    if r.min() != r.max() || !pairs.iter().any(|p| p.close == ch) {
+        return None;
+    }
+    let next = buf.next_grapheme_boundary(r.head);
+    let snap = buf.snapshot();
+    let after = snap.byte_slice(r.head..next);
+    if after.chunks().next().and_then(|s| s.chars().next()) == Some(ch) {
+        Some(Selection::cursor(next))
+    } else {
+        None
+    }
+}
+
+/// Wrap a non-empty selection in `ch`'s pair, keeping the inner text selected (EDIT-D5).
+pub fn wrap_selection(
+    buf: &Buffer,
+    sel: &Selection,
+    ch: char,
+    pairs: &[BracketPair],
+) -> Option<Transaction> {
+    let r = sel.primary();
+    if r.min() == r.max() {
+        return None;
+    }
+    let pair = pairs.iter().find(|p| p.open == ch)?;
+    let (lo, hi) = (r.min(), r.max());
+    let snap = buf.snapshot();
+    let inner = snap.byte_slice(lo..hi).chunks().collect::<String>();
+    let replacement = format!("{}{}{}", pair.open, inner, pair.close);
+    let mut tx = Transaction::edit(buf.len_bytes(), lo..hi, &replacement, Origin::Type).ok()?;
+    let open_len = pair.open.len_utf8();
+    tx.selection = Some(Selection::new(
+        vec![SelectionRange {
+            anchor: lo + open_len,
+            head: lo + open_len + inner.len(),
+        }],
+        0,
+    ));
+    Some(tx)
 }
 
 /// Move the caret one grapheme to the left (collapses any selection to the lower end).
@@ -1069,5 +1158,69 @@ mod tests {
         // anchor stays at 9; head moves to row 0, col 3 = byte 3 ('l' in "hello").
         assert_eq!(next.primary().anchor, 9);
         assert_eq!(next.primary().head, 3);
+    }
+
+    // ── Bracket auto-pair / skip-over / wrap (editing B2) ──────────────────────
+    use lini_syntax::DEFAULT_PAIRS;
+
+    #[test]
+    fn auto_pair_inserts_close_and_carets_between() {
+        let mut b = Buffer::new("");
+        let sel = Selection::cursor(0);
+        let tx = auto_pair(&b, &sel, '(', DEFAULT_PAIRS).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "()");
+        assert_eq!(b.selection().primary().head, 1); // caret between
+    }
+
+    #[test]
+    fn skip_over_moves_past_matching_close() {
+        let mut b = Buffer::new("()");
+        b.set_selection(Selection::cursor(1)); // between ( and )
+        let next = skip_over(&b, b.selection(), ')', DEFAULT_PAIRS).unwrap();
+        assert_eq!(next.primary().head, 2);
+    }
+
+    #[test]
+    fn skip_over_none_when_next_is_not_the_close() {
+        let mut b = Buffer::new("x)");
+        b.set_selection(Selection::cursor(0)); // before 'x', next is not ')'
+        assert!(skip_over(&b, b.selection(), ')', DEFAULT_PAIRS).is_none());
+    }
+
+    #[test]
+    fn wrap_selection_surrounds_and_keeps_inner() {
+        let mut b = Buffer::new("word");
+        b.set_selection(Selection::new(
+            vec![SelectionRange { anchor: 0, head: 4 }],
+            0,
+        ));
+        let tx = wrap_selection(&b, b.selection(), '(', DEFAULT_PAIRS).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "(word)");
+        let r = b.selection().primary();
+        assert_eq!((r.min(), r.max()), (1, 5)); // inner "word" still selected
+    }
+
+    #[test]
+    fn quote_pair_suppressed_before_word_char() {
+        let mut b = Buffer::new("ab");
+        b.set_selection(Selection::cursor(0)); // before 'a'
+        assert!(auto_pair(&b, b.selection(), '"', DEFAULT_PAIRS).is_none());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+        #[test]
+        fn auto_pair_never_splits_a_grapheme(doc in "[a-z\u{1F600}]{0,20}", at in 0usize..20) {
+            let mut b = Buffer::new(&doc);
+            let pos = b.clip_to_grapheme(at.min(b.len_bytes()));
+            let sel = Selection::cursor(pos);
+            if let Some(tx) = auto_pair(&b, &sel, '(', DEFAULT_PAIRS) {
+                b.apply(tx).unwrap();
+                let h = b.selection().primary().head;
+                prop_assert_eq!(b.clip_to_grapheme(h), h);
+            }
+        }
     }
 }
