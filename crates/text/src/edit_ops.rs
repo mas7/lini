@@ -368,6 +368,43 @@ pub fn newline_with_indent(
     Ok(tx)
 }
 
+/// Sort the selection's lines lexicographically (ascending or descending).
+///
+/// The block covering every touched line is split on `\n`; the final row's missing terminator is
+/// handled by tracking whether the block ended in `\n` and re-appending it after the join, so a
+/// document with no trailing newline stays unterminated. The primary selection is re-anchored over
+/// the rewritten block.
+pub fn sort_lines(
+    buf: &Buffer,
+    sel: &Selection,
+    ascending: bool,
+) -> Result<Transaction, TextError> {
+    let (start, end, _f, _l) = line_block(buf, sel);
+    let block: String = buf.byte_slice(start..end).chunks().collect();
+    let trailing_nl = block.ends_with('\n');
+    let mut rows: Vec<&str> = block.split('\n').collect();
+    if trailing_nl {
+        rows.pop(); // drop the empty tail from the final '\n'
+    }
+    rows.sort_unstable();
+    if !ascending {
+        rows.reverse();
+    }
+    let mut out = rows.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    let mut tx = Transaction::edit(buf.len_bytes(), start..end, &out, Origin::Command)?;
+    tx.selection = Some(Selection::new(
+        vec![SelectionRange {
+            anchor: start,
+            head: start + out.len(),
+        }],
+        0,
+    ));
+    Ok(tx)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -656,6 +693,21 @@ mod tests {
         assert_eq!(b.text(), "    foo {\n        "); // 4 continued + 4 extra
     }
 
+    #[test]
+    fn sort_lines_ascending() {
+        let mut b = Buffer::new("banana\napple\ncherry");
+        let sel = Selection::new(
+            vec![SelectionRange {
+                anchor: 0,
+                head: b.len_bytes(),
+            }],
+            0,
+        );
+        let tx = sort_lines(&b, &sel, true).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "apple\nbanana\ncherry");
+    }
+
     proptest::proptest! {
         /// Oracle: indenting every line by one soft-tab unit prepends exactly `tab_width`
         /// spaces to each line, and outdenting is its inverse (round-trips to the original).
@@ -801,6 +853,28 @@ mod tests {
                 format!("\n{indent}")
             };
             let expected = format!("{}{}{}", &text[..caret], expected_insert, &text[caret..]);
+            proptest::prop_assert_eq!(b.text(), expected);
+        }
+
+        /// Oracle: sorting the selection's lines equals splitting the block on `\n`, sorting a
+        /// `Vec<&str>`, and re-joining — for both a terminated and an unterminated final line.
+        #[test]
+        fn sort_matches_vec_oracle(block in "[a-c\n]{0,20}") {
+            let mut b = Buffer::new(&block);
+            let whole = Selection::new(
+                vec![SelectionRange { anchor: 0, head: b.len_bytes() }],
+                0,
+            );
+            let tx = sort_lines(&b, &whole, true).unwrap();
+            b.apply(tx).unwrap();
+
+            // Independent Vec oracle over the same split/trailing-newline convention.
+            let trailing_nl = block.ends_with('\n');
+            let mut rows: Vec<&str> = block.split('\n').collect();
+            if trailing_nl { rows.pop(); }
+            rows.sort_unstable();
+            let mut expected = rows.join("\n");
+            if trailing_nl { expected.push('\n'); }
             proptest::prop_assert_eq!(b.text(), expected);
         }
     }

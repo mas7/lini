@@ -43,6 +43,8 @@ actions!(
         CopyLineUp,
         CopyLineDown,
         JoinLines,
+        SortLinesAsc,
+        SortLinesDesc,
         Undo,
         Redo,
         PageUp,

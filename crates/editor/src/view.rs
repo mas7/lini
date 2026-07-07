@@ -13,8 +13,8 @@ use crate::input::{
     DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd, DocStart, DuplicateLineDown,
     DuplicateLineUp, InsertNewline, JoinLines, LineEnd, LineStart, MoveDown, MoveLeft,
     MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo, SelectAll,
-    SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Tab, Undo,
-    WordLeft, WordPartLeft, WordPartRight, WordRight,
+    SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft, SelectWordRight, SortLinesAsc,
+    SortLinesDesc, Tab, Undo, WordLeft, WordPartLeft, WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -615,6 +615,26 @@ impl EditorView {
         self.edit_with(lini_text::join_lines, cx);
     }
 
+    /// Sort Lines Ascending (palette): sort the selection's line block lexicographically.
+    fn on_sort_lines_asc(
+        &mut self,
+        _: &SortLinesAsc,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(|buf, sel| lini_text::sort_lines(buf, sel, true), cx);
+    }
+
+    /// Sort Lines Descending (palette): reverse-sort the selection's line block lexicographically.
+    fn on_sort_lines_desc(
+        &mut self,
+        _: &SortLinesDesc,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(|buf, sel| lini_text::sort_lines(buf, sel, false), cx);
+    }
+
     /// Move left one grapheme.
     fn on_move_left(&mut self, _: &MoveLeft, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(crate::input::move_left, cx);
@@ -1015,6 +1035,8 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_copy_line_up))
             .on_action(cx.listener(Self::on_copy_line_down))
             .on_action(cx.listener(Self::on_join_lines))
+            .on_action(cx.listener(Self::on_sort_lines_asc))
+            .on_action(cx.listener(Self::on_sort_lines_desc))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_move_up))
@@ -1324,6 +1346,33 @@ mod tests {
         });
         vcx.run_until_parked();
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\na\nb");
+    }
+
+    /// Sort Lines is palette-only (no keybinding), so exercise the edit pipeline directly through
+    /// `edit_with` (the same call `on_sort_lines_asc` makes) and assert the block is sorted.
+    #[gpui::test]
+    fn sort_lines_via_dispatch(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("banana\napple\ncherry"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        doc.update(vcx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange {
+                    anchor: 0,
+                    head: d.snapshot().len_bytes(),
+                }],
+                0,
+            ))
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        view.update(vcx, |v, cx| {
+            v.edit_with(|buf, sel| lini_text::sort_lines(buf, sel, true), cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            doc.read_with(vcx, |d, _| d.snapshot().text()),
+            "apple\nbanana\ncherry"
+        );
     }
 
     #[gpui::test]
