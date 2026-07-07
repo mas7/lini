@@ -46,6 +46,7 @@ actions!(
         SortLinesAsc,
         SortLinesDesc,
         ReverseLines,
+        DedupLines,
         Undo,
         Redo,
         PageUp,

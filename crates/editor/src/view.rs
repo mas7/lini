@@ -9,10 +9,10 @@ use std::rc::Rc;
 use crate::document::Document;
 use crate::element::EditorElement;
 use crate::input::{
-    Backspace, Copy, CopyLineDown, CopyLineUp, Cut, DeleteForward, DeleteLine, DeleteWordLeft,
-    DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd, DocStart, DuplicateLineDown,
-    DuplicateLineUp, InsertNewline, JoinLines, LineEnd, LineStart, MoveDown, MoveLeft,
-    MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo,
+    Backspace, Copy, CopyLineDown, CopyLineUp, Cut, DedupLines, DeleteForward, DeleteLine,
+    DeleteWordLeft, DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd, DocStart,
+    DuplicateLineDown, DuplicateLineUp, InsertNewline, JoinLines, LineEnd, LineStart, MoveDown,
+    MoveLeft, MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo,
     ReverseLines, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft,
     SelectWordRight, SortLinesAsc, SortLinesDesc, Tab, Undo, WordLeft, WordPartLeft, WordPartRight,
     WordRight,
@@ -641,6 +641,11 @@ impl EditorView {
         self.edit_with(lini_text::reverse_lines, cx);
     }
 
+    /// Remove Duplicate Lines (palette): keep the first occurrence of each distinct line.
+    fn on_dedup_lines(&mut self, _: &DedupLines, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(lini_text::dedup_lines, cx);
+    }
+
     /// Move left one grapheme.
     fn on_move_left(&mut self, _: &MoveLeft, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(crate::input::move_left, cx);
@@ -1044,6 +1049,7 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_sort_lines_asc))
             .on_action(cx.listener(Self::on_sort_lines_desc))
             .on_action(cx.listener(Self::on_reverse_lines))
+            .on_action(cx.listener(Self::on_dedup_lines))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_move_up))
@@ -1403,6 +1409,29 @@ mod tests {
         });
         vcx.run_until_parked();
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "c\nb\na");
+    }
+
+    /// Remove Duplicate Lines is palette-only; exercise the edit pipeline through `edit_with`.
+    #[gpui::test]
+    fn dedup_lines_via_dispatch(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("a\na\nb\na"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        doc.update(vcx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange {
+                    anchor: 0,
+                    head: d.snapshot().len_bytes(),
+                }],
+                0,
+            ))
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        view.update(vcx, |v, cx| {
+            v.edit_with(lini_text::dedup_lines, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\nb");
     }
 
     #[gpui::test]
