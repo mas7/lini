@@ -4,7 +4,7 @@
 
 use gpui::{actions, KeyBinding};
 use lini_syntax::BracketPair;
-use lini_text::{Buffer, Origin, Selection, SelectionRange, TextError, Transaction};
+use lini_text::{Buffer, ChangeSet, Origin, Selection, SelectionRange, TextError, Transaction};
 
 actions!(
     editor,
@@ -448,6 +448,57 @@ pub fn wrap_selection(
         0,
     ));
     Some(tx)
+}
+
+/// Build the transaction that drags `source`'s text to collapsed `target` (spec §3.4, EDIT-D9/D10).
+/// `copy=false` deletes the source (single composed change ⇒ one undo); `copy=true` only inserts.
+/// Dropping inside `source` (move) returns `Ok(None)`. The result selection covers the landed text.
+pub fn drag_text(
+    buf: &Buffer,
+    source: std::ops::Range<usize>,
+    target: usize,
+    copy: bool,
+) -> Result<Option<Transaction>, TextError> {
+    if !copy && source.contains(&target) {
+        return Ok(None);
+    }
+    let snap = buf.snapshot();
+    let text = snap.byte_slice(source.clone()).chunks().collect::<String>();
+    if copy {
+        let mut tx = Transaction::edit(buf.len_bytes(), target..target, &text, Origin::Command)?;
+        tx.selection = Some(Selection::new(
+            vec![SelectionRange {
+                anchor: target,
+                head: target + text.len(),
+            }],
+            0,
+        ));
+        return Ok(Some(tx));
+    }
+    // Move: delete source, then insert at target adjusted for the deletion, composed into one change.
+    let del = ChangeSet::replace(buf.len_bytes(), source.clone(), "")?;
+    let after_del_len = buf.len_bytes() - (source.end - source.start);
+    let landing = if target >= source.end {
+        target - (source.end - source.start)
+    } else {
+        target
+    };
+    let ins = ChangeSet::replace(after_del_len, landing..landing, &text)?;
+    let changes = del.compose(ins)?;
+    let mut tx = Transaction {
+        changes,
+        selection: None,
+        origin: Origin::Command,
+        add_to_history: true,
+    };
+    tx.selection = Some(Selection::new(
+        vec![SelectionRange {
+            anchor: landing,
+            head: landing + text.len(),
+        }],
+        0,
+    ));
+    Ok(Some(tx))
 }
 
 /// Move the caret one grapheme to the left (collapses any selection to the lower end).
@@ -1220,6 +1271,46 @@ mod tests {
                 b.apply(tx).unwrap();
                 let h = b.selection().primary().head;
                 prop_assert_eq!(b.clip_to_grapheme(h), h);
+            }
+        }
+    }
+
+    // ── Drag-and-drop text (editing D1) ───────────────────────────────────────
+
+    #[test]
+    fn drag_move_relocates_text_single_step() {
+        let mut b = Buffer::new("abcXYЗ"); // move "abc" to end
+        let tx = drag_text(&b, 0..3, b.len_bytes(), false).unwrap().unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "XYЗabc");
+    }
+    #[test]
+    fn drag_copy_keeps_source() {
+        let mut b = Buffer::new("abc|");
+        let tx = drag_text(&b, 0..3, 4, true).unwrap().unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "abc|abc");
+    }
+    #[test]
+    fn drag_into_source_is_noop() {
+        let b = Buffer::new("abcdef");
+        assert!(drag_text(&b, 0..3, 1, false).unwrap().is_none());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        #[test]
+        fn drag_move_preserves_length(doc in "[a-z]{4,20}", s in 0usize..20, l in 1usize..5, t in 0usize..20) {
+            let b = Buffer::new(&doc);
+            let len = b.len_bytes();
+            let lo = s.min(len); let hi = (lo + l).min(len);
+            if lo >= hi { return Ok(()); }
+            let tgt = t.min(len);
+            if let Some(tx) = drag_text(&b, lo..hi, tgt, false).unwrap() {
+                // Buffer is not Clone; apply on a fresh buffer built from the same source text.
+                let mut b2 = Buffer::new(&doc);
+                b2.apply(tx).unwrap();
+                prop_assert_eq!(b2.len_bytes(), len); // move is length-preserving
             }
         }
     }

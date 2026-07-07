@@ -70,7 +70,19 @@ pub struct EditorView {
     last_synced_version: u64,
     /// Drag anchor: `Some(byte)` while a left-button text drag is in progress (the fixed end of the
     /// selection); `None` otherwise. Shared with the element's mouse handler via the render closure.
+    /// During an armed text drag-and-drop it holds the press byte, used to collapse the caret on a
+    /// deferred single-click (a press inside a selection that never became a drag).
     drag_anchor: Rc<Cell<Option<usize>>>,
+    /// Text drag-and-drop source range `Some((lo, hi))` while an intra-editor drag is armed (spec
+    /// §3.4) — set on a mouse-down inside a non-empty selection; `None` otherwise. The drop is
+    /// applied on mouse-up. Shared with the element's mouse handler via the render closure.
+    text_drag: Rc<Cell<Option<(usize, usize)>>>,
+    /// Whether the armed [`Self::text_drag`] has actually moved: distinguishes a real drop (apply the
+    /// move/copy) from a deferred single-click (collapse the caret to the press byte).
+    drag_started: Rc<Cell<bool>>,
+    /// Current drop-target byte during an active text drag, painted as a drop indicator by the
+    /// element; `None` when no drag is in progress. Shared with the element via the render closure.
+    drop_at: Rc<Cell<Option<usize>>>,
     /// The per-buffer syntax state: compiled query, highlight map, token cache, and generation
     /// counter. `None` for plain-text mode (unknown language or failed query compile).
     syntax: Option<EditorSyntax>,
@@ -150,6 +162,9 @@ impl EditorView {
             viewport_rows: Rc::new(Cell::new(1.0)),
             last_synced_version: 0,
             drag_anchor: Rc::new(Cell::new(None)),
+            text_drag: Rc::new(Cell::new(None)),
+            drag_started: Rc::new(Cell::new(false)),
+            drop_at: Rc::new(Cell::new(None)),
             syntax,
             theme,
             indent_cfg,
@@ -348,6 +363,34 @@ impl EditorView {
             }
         }
         self.ensure_caret_visible(cx);
+    }
+
+    /// Apply an intra-editor text drag-and-drop (spec §3.4): relocate the source byte range `lo..hi`
+    /// to the collapsed `drop` offset as a SINGLE history entry (`copy=false` moves, `copy=true`
+    /// duplicates). A drop inside the moved range is a no-op — [`crate::input::drag_text`] returns
+    /// `None`, which we turn into an identity transaction that [`Self::edit_with`] skips. The result
+    /// selection (built by `drag_text`) covers the landed text.
+    fn apply_text_drag(
+        &mut self,
+        lo: usize,
+        hi: usize,
+        drop: usize,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(
+            move |buf, _sel| {
+                let drop = buf.clip_to_grapheme(drop);
+                match crate::input::drag_text(buf, lo..hi, drop, copy)? {
+                    Some(tx) => Ok(tx),
+                    // Drop landed inside the source (a plain click-release): identity ⇒ skipped.
+                    None => {
+                        Transaction::edit(buf.len_bytes(), 0..0, "", lini_text::Origin::Command)
+                    }
+                }
+            },
+            cx,
+        );
     }
 
     /// Apply a pure cursor motion (no history entry). The closure receives `(buf, sel)` and returns
@@ -1178,13 +1221,26 @@ impl Render for EditorView {
             let document = self.document.clone();
             let focus = self.focus.clone();
             let drag_anchor = Rc::clone(&self.drag_anchor);
+            let text_drag = Rc::clone(&self.text_drag);
+            let drag_started = Rc::clone(&self.drag_started);
+            let drop_at = Rc::clone(&self.drop_at);
+            let view = cx.entity().downgrade();
             Some(Rc::new(
                 move |action: EditorMouse, window: &mut Window, app: &mut gpui::App| match action {
                     EditorMouse::Down { byte, click_count } => {
                         focus.focus(window, app);
-                        document.update(app, |doc, _| {
-                            let b = doc.buffer_ref().clip_to_grapheme(byte);
-                            if click_count >= 2 {
+                        // Read the current (clipped) byte + whether it lands inside a non-empty
+                        // primary selection, dropping the borrow before any mutation.
+                        let (b, inside, lo, hi) = {
+                            let doc = document.read(app);
+                            let buf = doc.buffer_ref();
+                            let b = buf.clip_to_grapheme(byte);
+                            let r = buf.selection().primary();
+                            let (lo, hi) = (r.min(), r.max());
+                            (b, lo != hi && (lo..hi).contains(&b), lo, hi)
+                        };
+                        if click_count >= 2 {
+                            document.update(app, |doc, _| {
                                 let snap = doc.snapshot();
                                 let (start, end) = word_range(&snap, b);
                                 doc.set_selection(lini_text::Selection::new(
@@ -1194,15 +1250,33 @@ impl Render for EditorView {
                                     }],
                                     0,
                                 ));
-                                drag_anchor.set(None); // a word-select is not a drag
-                            } else {
+                            });
+                            drag_anchor.set(None); // a word-select is not a drag
+                            text_drag.set(None);
+                        } else if inside {
+                            // Press inside a non-empty selection: ARM a text drag; defer the
+                            // selection change (a bare click collapses the caret on Up instead).
+                            text_drag.set(Some((lo, hi)));
+                            drag_started.set(false);
+                            drop_at.set(None);
+                            drag_anchor.set(Some(b)); // press byte, for the deferred-click collapse
+                        } else {
+                            document.update(app, |doc, _| {
                                 doc.set_selection(lini_text::Selection::cursor(b));
-                                drag_anchor.set(Some(b)); // begin a drag from this anchor
-                            }
-                        });
+                            });
+                            drag_anchor.set(Some(b)); // begin a selection drag from this anchor
+                            text_drag.set(None);
+                        }
                     }
                     EditorMouse::Drag { byte } => {
-                        if let Some(anchor) = drag_anchor.get() {
+                        if text_drag.get().is_some() {
+                            // Text drag in progress: track the drop target + repaint the indicator;
+                            // do NOT extend the selection.
+                            let d = document.read(app).buffer_ref().clip_to_grapheme(byte);
+                            drag_started.set(true);
+                            drop_at.set(Some(d));
+                            document.update(app, |_doc, cx| cx.notify());
+                        } else if let Some(anchor) = drag_anchor.get() {
                             document.update(app, |doc, _| {
                                 let head = doc.buffer_ref().clip_to_grapheme(byte);
                                 doc.set_selection(lini_text::Selection::new(
@@ -1212,7 +1286,28 @@ impl Render for EditorView {
                             });
                         }
                     }
-                    EditorMouse::Up => drag_anchor.set(None),
+                    EditorMouse::Up { modifiers } => {
+                        if let Some((lo, hi)) = text_drag.take() {
+                            if drag_started.get() {
+                                if let Some(drop) = drop_at.get() {
+                                    let copy = modifiers.alt;
+                                    if let Some(view) = view.upgrade() {
+                                        view.update(app, |v, cx| {
+                                            v.apply_text_drag(lo, hi, drop, copy, cx);
+                                        });
+                                    }
+                                }
+                            } else if let Some(press) = drag_anchor.get() {
+                                // A bare click inside the selection: collapse the caret to the press.
+                                document.update(app, |doc, _| {
+                                    doc.set_selection(lini_text::Selection::cursor(press));
+                                });
+                            }
+                        }
+                        drag_started.set(false);
+                        drop_at.set(None);
+                        drag_anchor.set(None);
+                    }
                 },
             ))
         };
@@ -1294,6 +1389,7 @@ impl Render for EditorView {
                 on_mouse,
                 Some(cx.entity().downgrade()),
                 self.find_highlights.clone(),
+                Rc::clone(&self.drop_at),
             ));
         // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
         // shipped in normal builds). The HUD reads `frame_hist` which is fed above.
@@ -1450,6 +1546,136 @@ mod tests {
             &text[min..max],
             "hello",
             "double-click selects the word under the cursor"
+        );
+    }
+
+    /// A left-button drag that STARTS inside an existing selection moves that text to the drop
+    /// point (spec §3.4). Pressing inside `0..3` ("abc") and dragging to the line end relocates it.
+    #[gpui::test]
+    fn drag_moves_selected_text(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, Modifiers, MouseButton};
+        let doc = cx.new(|_cx| Document::from_str("abc def\n"));
+        // pre-select "abc" (bytes 0..3)
+        doc.update(cx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange { anchor: 0, head: 3 }],
+                0,
+            ))
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        view.update(vcx, |_v, cx| cx.notify());
+        vcx.run_until_parked();
+        // press INSIDE the selection (byte ~1), drag to end of line, release
+        vcx.simulate_mouse_down(
+            point(px(6.0), px(2.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.simulate_mouse_move(
+            point(px(80.0), px(2.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.simulate_mouse_up(
+            point(px(80.0), px(2.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.run_until_parked();
+        let text = doc.read_with(vcx, |d, _| d.snapshot().text());
+        assert_ne!(text, "abc def\n", "text should have moved");
+        assert!(text.contains("abc"), "dragged text preserved");
+    }
+
+    /// A drag-move is a SINGLE history entry: one undo reverts the whole relocation (spec §3.4).
+    /// `drag_text` composes the delete + insert into one `ChangeSet`, so `Document::undo` restores
+    /// the original text in one step. (`default_keymap` binds `ctrl-z` to `editor.undo`.)
+    #[gpui::test]
+    fn drag_move_is_one_undo_step(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        use gpui::{point, px, Modifiers, MouseButton};
+        let doc = cx.new(|_cx| Document::from_str("abc def\n"));
+        doc.update(cx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange { anchor: 0, head: 3 }],
+                0,
+            ))
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        view.update(vcx, |_v, cx| cx.notify());
+        vcx.run_until_parked();
+        vcx.simulate_mouse_down(
+            point(px(6.0), px(2.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.simulate_mouse_move(
+            point(px(80.0), px(2.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.simulate_mouse_up(
+            point(px(80.0), px(2.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.run_until_parked();
+        let moved = doc.read_with(vcx, |d, _| d.snapshot().text());
+        assert_ne!(moved, "abc def\n", "the drag must have moved the text");
+        vcx.simulate_keystrokes("ctrl-z");
+        vcx.run_until_parked();
+        assert_eq!(
+            doc.read_with(vcx, |d, _| d.snapshot().text()),
+            "abc def\n",
+            "one undo reverts the whole drag; was {moved}"
+        );
+    }
+
+    /// Holding the copy modifier (alt/option) at release COPIES rather than moves: the source text
+    /// stays in place and a duplicate lands at the drop point (spec §3.4).
+    #[gpui::test]
+    fn drag_with_alt_copies_text(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, Modifiers, MouseButton};
+        let doc = cx.new(|_cx| Document::from_str("abc def\n"));
+        doc.update(cx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange { anchor: 0, head: 3 }],
+                0,
+            ))
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        view.update(vcx, |_v, cx| cx.notify());
+        vcx.run_until_parked();
+        vcx.simulate_mouse_down(
+            point(px(6.0), px(2.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.simulate_mouse_move(
+            point(px(80.0), px(2.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        // Release with the copy modifier (alt) held.
+        vcx.simulate_mouse_up(
+            point(px(80.0), px(2.0)),
+            MouseButton::Left,
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        );
+        vcx.run_until_parked();
+        let text = doc.read_with(vcx, |d, _| d.snapshot().text());
+        assert!(
+            text.starts_with("abc def"),
+            "copy leaves the source in place, got {text:?}"
+        );
+        assert_eq!(
+            text.matches("abc").count(),
+            2,
+            "copy duplicates the dragged text, got {text:?}"
         );
     }
 

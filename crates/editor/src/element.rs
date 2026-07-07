@@ -129,6 +129,14 @@ const CARET_COLOR: Hsla = Hsla {
     l: 0.6,
     a: 1.0,
 };
+/// Drop-indicator color for intra-editor drag-and-drop (spec §3.4): a caret-thin marker at the
+/// drop target while a text drag is in flight. A distinct green so it reads apart from the caret.
+const DROP_INDICATOR_COLOR: Hsla = Hsla {
+    h: 0.33,
+    s: 0.6,
+    l: 0.55,
+    a: 0.9,
+};
 /// Selection highlight color (themed; uniform translucent accent for Phase 2).
 const SELECTION_COLOR: Hsla = Hsla {
     h: 0.58,
@@ -165,6 +173,9 @@ pub struct EditorPrepaint {
     visible: projection::VisibleRows,
     /// Caret layout for the primary selection head, or `None` if scrolled out of view.
     caret: Option<CaretLayout>,
+    /// Drop-indicator layout for an in-flight text drag-and-drop (spec §3.4), or `None` when no
+    /// drag is active or the drop row is scrolled out of view. Reuses [`CaretLayout`] (a thin quad).
+    drop: Option<CaretLayout>,
     /// Per-visible-row selection highlight spans, indexed by `row - visible.start`. Each inner
     /// `Vec` holds the buffer-byte sub-ranges (one per intersecting SelectionRange) on that row.
     sel_spans: Vec<Vec<std::ops::Range<usize>>>,
@@ -206,6 +217,9 @@ pub struct EditorElement {
     /// per-visible-row quad path as the selection highlight (spec §3.5 decoration path). Empty when
     /// the find bar is closed / has no matches. Cloned from the view each frame.
     find_highlights: Vec<std::ops::Range<usize>>,
+    /// Shared cell holding the current drop-target byte during an intra-editor text drag-and-drop
+    /// (spec §3.4); `None` when no drag is in flight. Read each frame to paint the drop indicator.
+    drop_at: std::rc::Rc<std::cell::Cell<Option<usize>>>,
 }
 
 /// A mouse interaction the editor element reports to the view, carrying the document byte offset
@@ -223,8 +237,12 @@ pub enum EditorMouse {
         /// Document byte offset under the cursor while dragging.
         byte: usize,
     },
-    /// Left button released (ends a drag).
-    Up,
+    /// Left button released (ends a drag). `modifiers` carries the release-time keyboard state so a
+    /// text drag-and-drop can read `alt` to choose copy-vs-move (spec §3.4).
+    Up {
+        /// Keyboard modifiers held at the release (`alt` = copy on a text drag-and-drop).
+        modifiers: gpui::Modifiers,
+    },
 }
 
 /// A cheaply-cloned mouse handler supplied by the view; called with each [`EditorMouse`] event.
@@ -274,6 +292,7 @@ impl EditorElement {
     /// `on_mouse` (optional) reports clicks/drags so the view can move the caret / extend selection.
     /// `view` (optional) is the view to re-highlight when the viewport grows (m8).
     /// `find_highlights` are the buffer-local find-bar match ranges to paint behind the glyphs.
+    /// `drop_at` is the shared drop-target cell for an in-flight text drag-and-drop (spec §3.4).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         document: Entity<Document>,
@@ -284,6 +303,7 @@ impl EditorElement {
         on_mouse: Option<EditorMouseHandler>,
         view: Option<gpui::WeakEntity<crate::EditorView>>,
         find_highlights: Vec<std::ops::Range<usize>>,
+        drop_at: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     ) -> Self {
         Self {
             document,
@@ -294,6 +314,7 @@ impl EditorElement {
             on_mouse,
             view,
             find_highlights,
+            drop_at,
         }
     }
 
@@ -446,6 +467,16 @@ impl Element for EditorElement {
             None
         };
 
+        // Drop indicator for an in-flight text drag-and-drop (spec §3.4): map the shared drop-target
+        // byte to a visible-row cell exactly like the caret, suppressing it when scrolled out of view.
+        let drop = self.drop_at.get().and_then(|byte| {
+            let cell = projection::caret_cell(&snap, byte);
+            (cell.row >= visible.start && cell.row < visible.end).then_some(CaretLayout {
+                shaped_index: cell.row - visible.start,
+                col: cell.col,
+            })
+        });
+
         // Gather per-visible-row selection spans for every range in the multi-range Selection
         // (task 9, spec §9). Reuses the `sel` already read for the caret. The inner Vec holds
         // all buffer-byte sub-ranges (one per SelectionRange) that intersect that row.
@@ -473,6 +504,7 @@ impl Element for EditorElement {
             viewport,
             visible,
             caret,
+            drop,
             sel_spans,
             find_spans,
             row_line_starts,
@@ -568,6 +600,22 @@ impl Element for EditorElement {
             }
         }
 
+        // Draw the drop indicator (spec §3.4) — a caret-thin quad at the drop target while a text
+        // drag is in flight. Same geometry as the caret; a distinct color. `None` off-screen/idle.
+        if let Some(d) = &prepaint.drop {
+            if let Some(line) = prepaint.shaped.get(d.shaped_index) {
+                let row = prepaint.visible.start + d.shaped_index;
+                let y = projection::row_top(&prepaint.viewport, row);
+                let x = line.x_for_index(d.col);
+                let origin = bounds.origin + gpui::point(x, Pixels::from(y));
+                let drop_bounds = gpui::Bounds {
+                    origin,
+                    size: gpui::size(Pixels::from(CARET_WIDTH_PX), line_height),
+                };
+                window.paint_quad(gpui::fill(drop_bounds, DROP_INDICATOR_COLOR));
+            }
+        }
+
         // Mouse → caret / selection (when a handler is wired). The 'static listeners own the
         // per-frame hit-test data (each `ShapedLine` is a cheap `Arc` clone) via a shared `Rc`,
         // mapping a window position to a document byte offset. Down (with click-count) anchors the
@@ -617,7 +665,13 @@ impl Element for EditorElement {
             }
             window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, window, cx| {
                 if phase == gpui::DispatchPhase::Bubble && ev.button == gpui::MouseButton::Left {
-                    on_mouse(EditorMouse::Up, window, cx);
+                    on_mouse(
+                        EditorMouse::Up {
+                            modifiers: ev.modifiers,
+                        },
+                        window,
+                        cx,
+                    );
                 }
             });
         }
@@ -856,6 +910,7 @@ mod tests {
                 None,
                 None,
                 Vec::new(),
+                std::rc::Rc::new(std::cell::Cell::new(None)),
             )
         });
         lines_shaped()
@@ -885,6 +940,7 @@ mod tests {
             None,
             None,
             Vec::new(),
+            std::rc::Rc::new(std::cell::Cell::new(None)),
         );
         assert_eq!(
             gpui::Element::a11y_role(&el),
@@ -932,6 +988,7 @@ mod tests {
                 None,
                 None,
                 Vec::new(),
+                std::rc::Rc::new(std::cell::Cell::new(None)),
             )
         });
         bytes_shaped()
@@ -982,6 +1039,7 @@ mod tests {
                 None,
                 None,
                 Vec::new(),
+                std::rc::Rc::new(std::cell::Cell::new(None)),
             )
         });
         assert!(
