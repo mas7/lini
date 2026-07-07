@@ -461,6 +461,38 @@ pub fn dedup_lines(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextErr
     Ok(tx)
 }
 
+/// Strip trailing spaces and tabs from every line in the whole document (before each line's
+/// terminator; a `\r` in a CRLF terminator is preserved). Returns an identity (no-op) transaction
+/// when the document is already clean, so [`crate::Transaction::changes`]`.is_identity()` lets the
+/// caller skip the edit (no version bump, no phantom undo step). The caret collapses to its current
+/// head, clamped to the shortened document.
+pub fn trim_trailing_whitespace(buf: &Buffer) -> Result<Transaction, TextError> {
+    let text = buf.text();
+    let mut out = String::with_capacity(text.len());
+    for seg in text.split_inclusive('\n') {
+        // Split each segment into its content body and its terminator (`\n`, `\r\n`, or none for
+        // an unterminated final line), so only the body's trailing ' '/'\t' are removed.
+        let (body, term): (&str, &str) = match seg.strip_suffix('\n') {
+            Some(b) => match b.strip_suffix('\r') {
+                Some(b2) => (b2, "\r\n"),
+                None => (b, "\n"),
+            },
+            None => (seg, ""),
+        };
+        out.push_str(body.trim_end_matches([' ', '\t']));
+        out.push_str(term);
+    }
+    if out == text {
+        // Already clean — an empty edit is an identity transaction the caller skips.
+        return Transaction::edit(buf.len_bytes(), 0..0, "", Origin::Command);
+    }
+    let new_len = out.len();
+    let mut tx = Transaction::edit(buf.len_bytes(), 0..buf.len_bytes(), &out, Origin::Command)?;
+    let head = buf.selection().primary().head.min(new_len);
+    tx.selection = Some(Selection::cursor(head));
+    Ok(tx)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -792,6 +824,21 @@ mod tests {
         let tx = dedup_lines(&b, &sel).unwrap();
         b.apply(tx).unwrap();
         assert_eq!(b.text(), "a\nb");
+    }
+
+    #[test]
+    fn trim_strips_line_trailing_ws_only() {
+        let mut b = Buffer::new("a  \nb\t\nc");
+        let tx = trim_trailing_whitespace(&b).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn trim_is_noop_when_clean() {
+        let b = Buffer::new("a\nb\nc");
+        let tx = trim_trailing_whitespace(&b).unwrap();
+        assert!(tx.changes.is_identity());
     }
 
     proptest::proptest! {

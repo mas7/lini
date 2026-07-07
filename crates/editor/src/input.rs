@@ -47,6 +47,7 @@ actions!(
         SortLinesDesc,
         ReverseLines,
         DedupLines,
+        TrimTrailingWhitespace,
         Undo,
         Redo,
         PageUp,
