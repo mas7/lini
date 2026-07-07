@@ -216,16 +216,29 @@ fn main() {
             }
         };
 
-        let bounds = Bounds::centered(
-            None,
-            size(px(INITIAL_WINDOW_WIDTH_PX), px(INITIAL_WINDOW_HEIGHT_PX)),
-            cx,
-        );
+        let bounds = if no_activate {
+            // Off-screen: place the window far off any display so it stays out of the working area.
+            // macOS clamps a fully-off origin back to a reachable screen-edge sliver, so a thin
+            // strip may sit at the very edge — but it is unfocused (`focus:false`) and never on top
+            // of your work. `show` stays true so it still processes driven events and is capturable
+            // by window id (verified: drivable + fresh screenshot; a `show:false` window is not).
+            gpui::Bounds {
+                origin: gpui::point(px(-6000.0), px(-6000.0)),
+                size: size(px(INITIAL_WINDOW_WIDTH_PX), px(INITIAL_WINDOW_HEIGHT_PX)),
+            }
+        } else {
+            Bounds::centered(
+                None,
+                size(px(INITIAL_WINDOW_WIDTH_PX), px(INITIAL_WINDOW_HEIGHT_PX)),
+                cx,
+            )
+        };
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // `focus: false` under the test hook opens the window without making it key, so it
-                // never steals focus (still `show`n, so the harness can capture it by window id).
+                // never steals focus; combined with the off-screen bounds above, it stays out of
+                // the working area.
                 focus: !no_activate,
                 ..Default::default()
             },
