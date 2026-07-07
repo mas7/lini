@@ -641,6 +641,58 @@ pub fn transpose(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError
     Ok(tx)
 }
 
+/// The leading whitespace (spaces/tabs) of the line containing `head`, used to continue the current
+/// line's indentation onto a newly opened line.
+fn line_indent(buf: &Buffer, head: usize) -> String {
+    let ls = buf.line_start(head);
+    let le = buf.line_end(head);
+    let line: String = buf.byte_slice(ls..le).chunks().collect();
+    line.chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect()
+}
+
+/// Open a new line **below** the caret's line, continuing that line's leading indentation, and move
+/// the caret onto the end of the new line (VS Code "Insert Line Below", ⌘⏎). `use_spaces`/`tab_width`
+/// are accepted for API symmetry with the other indent-aware ops; the new line reuses the current
+/// line's literal indent, so they do not affect the result today.
+pub fn insert_line_below(
+    buf: &Buffer,
+    sel: &Selection,
+    use_spaces: bool,
+    tab_width: usize,
+) -> Result<Transaction, TextError> {
+    let _ = (use_spaces, tab_width);
+    let head = sel.primary().head;
+    let le = buf.line_end(head);
+    let indent = line_indent(buf, head);
+    let insert = format!("\n{indent}");
+    let mut tx = Transaction::edit(buf.len_bytes(), le..le, &insert, Origin::Type)?;
+    tx.selection = Some(Selection::cursor(le + insert.len()));
+    Ok(tx)
+}
+
+/// Open a new line **above** the caret's line, continuing that line's leading indentation, and move
+/// the caret onto the end of the new (upper) line (VS Code "Insert Line Above", ⌘⇧⏎).
+/// `use_spaces`/`tab_width` are accepted for API symmetry; the new line reuses the current line's
+/// literal indent.
+pub fn insert_line_above(
+    buf: &Buffer,
+    sel: &Selection,
+    use_spaces: bool,
+    tab_width: usize,
+) -> Result<Transaction, TextError> {
+    let _ = (use_spaces, tab_width);
+    let head = sel.primary().head;
+    let ls = buf.line_start(head);
+    let indent = line_indent(buf, head);
+    let insert = format!("{indent}\n");
+    let mut tx = Transaction::edit(buf.len_bytes(), ls..ls, &insert, Origin::Type)?;
+    // Caret onto the end of the new upper line (just before the inserted '\n').
+    tx.selection = Some(Selection::cursor(ls + indent.len()));
+    Ok(tx)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1036,6 +1088,26 @@ mod tests {
             .unwrap()
             .changes
             .is_identity());
+    }
+
+    #[test]
+    fn insert_line_below_opens_indented_line() {
+        let mut b = Buffer::new("  foo");
+        let sel = Selection::cursor(2); // anywhere on the line
+        let tx = insert_line_below(&b, &sel, true, 4).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "  foo\n  "); // continues the line's indent
+    }
+
+    #[test]
+    fn insert_line_above_opens_indented_line() {
+        let mut b = Buffer::new("  foo");
+        let sel = Selection::cursor(2);
+        let tx = insert_line_above(&b, &sel, true, 4).unwrap();
+        // The caret lands at the end of the new (upper) line's indent.
+        assert_eq!(tx.selection.as_ref().unwrap().primary().head, 2);
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "  \n  foo");
     }
 
     proptest::proptest! {

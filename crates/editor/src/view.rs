@@ -11,12 +11,12 @@ use crate::element::EditorElement;
 use crate::input::{
     Backspace, CamelCase, Copy, CopyLineDown, CopyLineUp, Cut, DedupLines, DeleteForward,
     DeleteLine, DeleteWordLeft, DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd,
-    DocStart, DuplicateLineDown, DuplicateLineUp, InsertFinalNewline, InsertNewline, JoinLines,
-    LineEnd, LineStart, LowerCase, MoveDown, MoveLeft, MoveLineDown, MoveLineUp, MoveRight, MoveUp,
-    Outdent, PageDown, PageUp, Paste, Redo, ReverseLines, SelectAll, SelectDown, SelectLeft,
-    SelectRight, SelectUp, SelectWordLeft, SelectWordRight, SnakeCase, SortLinesAsc, SortLinesDesc,
-    Tab, TitleCase, Transpose, TrimTrailingWhitespace, Undo, UpperCase, WordLeft, WordPartLeft,
-    WordPartRight, WordRight,
+    DocStart, DuplicateLineDown, DuplicateLineUp, InsertFinalNewline, InsertLineAbove,
+    InsertLineBelow, InsertNewline, JoinLines, LineEnd, LineStart, LowerCase, MoveDown, MoveLeft,
+    MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo,
+    ReverseLines, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft,
+    SelectWordRight, SnakeCase, SortLinesAsc, SortLinesDesc, Tab, TitleCase, Transpose,
+    TrimTrailingWhitespace, Undo, UpperCase, WordLeft, WordPartLeft, WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -712,6 +712,34 @@ impl EditorView {
         self.edit_with(lini_text::transpose, cx);
     }
 
+    /// Cmd-Enter: open a new indented line below the caret's line and move onto it.
+    fn on_insert_line_below(
+        &mut self,
+        _: &InsertLineBelow,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.indent_cfg;
+        self.edit_with(
+            move |buf, sel| lini_text::insert_line_below(buf, sel, cfg.use_spaces, cfg.tab_width),
+            cx,
+        );
+    }
+
+    /// Cmd-Shift-Enter: open a new indented line above the caret's line and move onto it.
+    fn on_insert_line_above(
+        &mut self,
+        _: &InsertLineAbove,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.indent_cfg;
+        self.edit_with(
+            move |buf, sel| lini_text::insert_line_above(buf, sel, cfg.use_spaces, cfg.tab_width),
+            cx,
+        );
+    }
+
     /// Move left one grapheme.
     fn on_move_left(&mut self, _: &MoveLeft, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(crate::input::move_left, cx);
@@ -1124,6 +1152,8 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_snake_case))
             .on_action(cx.listener(Self::on_camel_case))
             .on_action(cx.listener(Self::on_transpose))
+            .on_action(cx.listener(Self::on_insert_line_below))
+            .on_action(cx.listener(Self::on_insert_line_above))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_move_up))
@@ -1566,6 +1596,34 @@ mod tests {
         vcx.simulate_keystrokes("ctrl-t");
         vcx.run_until_parked();
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "ba");
+    }
+
+    /// Insert Line Below is keybound to cmd-enter: it opens an indented line below and moves onto it.
+    #[gpui::test]
+    fn insert_line_below_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("  foo"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(2)));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-enter");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "  foo\n  ");
+    }
+
+    /// Insert Line Above is keybound to cmd-shift-enter: it opens an indented line above.
+    #[gpui::test]
+    fn insert_line_above_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("  foo"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(2)));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-shift-enter");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "  \n  foo");
     }
 
     #[gpui::test]

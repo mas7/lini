@@ -281,8 +281,9 @@ mod tests {
     /// alt-up/alt-down editor bindings (oracle → 58); Phase-1 duplicate-line then added the
     /// shift-alt-up/shift-alt-down editor bindings (oracle → 60); Phase-1 delete-line then added
     /// the cmd-shift-k editor binding (oracle → 61); Phase-1 join-lines then added the ctrl-shift-j
-    /// editor binding (oracle → 62); Phase-1 transpose then added the ctrl-t editor binding, so the
-    /// oracle now totals 63.
+    /// editor binding (oracle → 62); Phase-1 transpose then added the ctrl-t editor binding
+    /// (oracle → 63); Phase-1 open-line then added the cmd-enter / cmd-shift-enter editor bindings,
+    /// so the oracle now totals 65.
     #[test]
     fn default_keymap_composition() {
         let data_driven = default_keymap();
@@ -311,8 +312,9 @@ mod tests {
         // + 2 tab/shift-tab indent bindings + 2 alt-up/alt-down move-line bindings
         // + 2 shift-alt-up/shift-alt-down duplicate-line bindings
         // + 1 cmd-shift-k delete-line binding + 1 ctrl-shift-j join-lines binding
-        // + 1 ctrl-t transpose binding).
-        const EXPECTED_BINDING_COUNT: usize = 63;
+        // + 1 ctrl-t transpose binding
+        // + 2 cmd-enter/cmd-shift-enter open-line bindings).
+        const EXPECTED_BINDING_COUNT: usize = 65;
         assert_eq!(
             expected_set.len(),
             EXPECTED_BINDING_COUNT,
