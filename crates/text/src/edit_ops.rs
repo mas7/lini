@@ -505,6 +505,123 @@ pub fn insert_final_newline(buf: &Buffer) -> Result<Transaction, TextError> {
     Transaction::edit(len, len..len, "\n", Origin::Command)
 }
 
+/// The kind of case transformation to apply to a span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseKind {
+    /// Upper-case every character (`fooBar` → `FOOBAR`).
+    Upper,
+    /// Lower-case every character (`FooBar` → `foobar`).
+    Lower,
+    /// Title-case each word: upper the first letter, lower the rest (`foo bar` → `Foo Bar`).
+    Title,
+    /// snake_case: separate humps with `_` and lower-case (`fooBar` → `foo_bar`).
+    Snake,
+    /// camelCase: drop separators and upper-case the following letter (`foo_bar` → `fooBar`).
+    Camel,
+}
+
+/// The target span for a case transform: the selection when it is non-empty, else the word under
+/// the caret (delimited by the word-boundary classifier).
+fn case_span(buf: &Buffer, sel: &Selection) -> (usize, usize) {
+    let r = sel.primary();
+    let (lo, hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
+    if lo != hi {
+        return (lo, hi);
+    }
+    (
+        buf.prev_word_boundary(buf.next_word_boundary(lo)),
+        buf.next_word_boundary(buf.prev_word_boundary(lo)),
+    )
+}
+
+/// Title-case a string: the first alphanumeric of each word is upper-cased, the rest lower-cased;
+/// non-alphanumeric characters pass through unchanged and start a new word.
+fn title_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut at_word_start = true;
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            if at_word_start {
+                out.extend(c.to_uppercase());
+            } else {
+                out.extend(c.to_lowercase());
+            }
+            at_word_start = false;
+        } else {
+            out.push(c);
+            at_word_start = true;
+        }
+    }
+    out
+}
+
+/// Convert an identifier to `snake_case`: insert `_` before each upper-case hump (unless one is
+/// already there) and lower-case it; collapse `-`/space separators to a single `_`; other
+/// characters (including existing `_`) pass through.
+fn to_snake(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        if c.is_uppercase() {
+            if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.extend(c.to_lowercase());
+        } else if c == '-' || c == ' ' {
+            if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Convert an identifier to `camelCase`: drop `_`/`-`/space separators and upper-case the character
+/// that follows each; the first character's case is preserved.
+fn to_camel(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut upper_next = false;
+    for c in s.chars() {
+        if c == '_' || c == '-' || c == ' ' {
+            upper_next = true;
+        } else if upper_next {
+            out.extend(c.to_uppercase());
+            upper_next = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Transform the case of the selection (or the word under the caret) per `kind`. The rewritten span
+/// becomes the new primary selection.
+pub fn transform_case(
+    buf: &Buffer,
+    sel: &Selection,
+    kind: CaseKind,
+) -> Result<Transaction, TextError> {
+    let (lo, hi) = case_span(buf, sel);
+    let src: String = buf.byte_slice(lo..hi).chunks().collect();
+    let out = match kind {
+        CaseKind::Upper => src.to_uppercase(),
+        CaseKind::Lower => src.to_lowercase(),
+        CaseKind::Title => title_case(&src),
+        CaseKind::Snake => to_snake(&src),
+        CaseKind::Camel => to_camel(&src),
+    };
+    let mut tx = Transaction::edit(buf.len_bytes(), lo..hi, &out, Origin::Command)?;
+    tx.selection = Some(Selection::new(
+        vec![SelectionRange {
+            anchor: lo,
+            head: lo + out.len(),
+        }],
+        0,
+    ));
+    Ok(tx)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -865,6 +982,20 @@ mod tests {
         assert!(tx2.changes.is_identity());
     }
 
+    #[test]
+    fn case_transforms_selection_or_word() {
+        let mut b = Buffer::new("fooBar");
+        let sel = Selection::cursor(0); // no selection → word under caret
+        let up = transform_case(&b, &sel, CaseKind::Upper).unwrap();
+        b.apply(up).unwrap();
+        assert_eq!(b.text(), "FOOBAR");
+        let mut b2 = Buffer::new("foo_bar");
+        let sel2 = Selection::new(vec![SelectionRange { anchor: 0, head: 7 }], 0);
+        let cam = transform_case(&b2, &sel2, CaseKind::Camel).unwrap();
+        b2.apply(cam).unwrap();
+        assert_eq!(b2.text(), "fooBar");
+    }
+
     proptest::proptest! {
         /// Oracle: indenting every line by one soft-tab unit prepends exactly `tab_width`
         /// spaces to each line, and outdenting is its inverse (round-trips to the original).
@@ -1033,6 +1164,21 @@ mod tests {
             let mut expected = rows.join("\n");
             if trailing_nl { expected.push('\n'); }
             proptest::prop_assert_eq!(b.text(), expected);
+        }
+
+        /// `to_camel` is the left inverse of `to_snake` for identifiers that begin with a lowercase
+        /// letter and contain no separators (snake only inserts `_` before an upper-cased hump, and
+        /// camel drops each `_` while re-upper-casing the following letter).
+        #[test]
+        fn snake_camel_round_trip(x in "[a-z][a-zA-Z0-9]{0,10}") {
+            proptest::prop_assert_eq!(to_camel(&to_snake(&x)), x);
+        }
+
+        /// Upper- and lower-casing are idempotent: applying either twice equals applying it once.
+        #[test]
+        fn upper_lower_idempotent(s in "[a-zA-Z0-9 _]{0,12}") {
+            proptest::prop_assert_eq!(s.to_uppercase().to_uppercase(), s.to_uppercase());
+            proptest::prop_assert_eq!(s.to_lowercase().to_lowercase(), s.to_lowercase());
         }
     }
 }

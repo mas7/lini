@@ -9,13 +9,14 @@ use std::rc::Rc;
 use crate::document::Document;
 use crate::element::EditorElement;
 use crate::input::{
-    Backspace, Copy, CopyLineDown, CopyLineUp, Cut, DedupLines, DeleteForward, DeleteLine,
-    DeleteWordLeft, DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd, DocStart,
-    DuplicateLineDown, DuplicateLineUp, InsertFinalNewline, InsertNewline, JoinLines, LineEnd,
-    LineStart, MoveDown, MoveLeft, MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown,
-    PageUp, Paste, Redo, ReverseLines, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp,
-    SelectWordLeft, SelectWordRight, SortLinesAsc, SortLinesDesc, Tab, TrimTrailingWhitespace,
-    Undo, WordLeft, WordPartLeft, WordPartRight, WordRight,
+    Backspace, CamelCase, Copy, CopyLineDown, CopyLineUp, Cut, DedupLines, DeleteForward,
+    DeleteLine, DeleteWordLeft, DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd,
+    DocStart, DuplicateLineDown, DuplicateLineUp, InsertFinalNewline, InsertNewline, JoinLines,
+    LineEnd, LineStart, LowerCase, MoveDown, MoveLeft, MoveLineDown, MoveLineUp, MoveRight, MoveUp,
+    Outdent, PageDown, PageUp, Paste, Redo, ReverseLines, SelectAll, SelectDown, SelectLeft,
+    SelectRight, SelectUp, SelectWordLeft, SelectWordRight, SnakeCase, SortLinesAsc, SortLinesDesc,
+    Tab, TitleCase, TrimTrailingWhitespace, Undo, UpperCase, WordLeft, WordPartLeft, WordPartRight,
+    WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -666,6 +667,46 @@ impl EditorView {
         self.edit_with(|b, _| lini_text::insert_final_newline(b), cx);
     }
 
+    /// Upper Case (palette): upper-case the selection (or the word under the caret).
+    fn on_upper_case(&mut self, _: &UpperCase, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(
+            |buf, sel| lini_text::transform_case(buf, sel, lini_text::CaseKind::Upper),
+            cx,
+        );
+    }
+
+    /// Lower Case (palette): lower-case the selection (or the word under the caret).
+    fn on_lower_case(&mut self, _: &LowerCase, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(
+            |buf, sel| lini_text::transform_case(buf, sel, lini_text::CaseKind::Lower),
+            cx,
+        );
+    }
+
+    /// Title Case (palette): title-case the selection (or the word under the caret).
+    fn on_title_case(&mut self, _: &TitleCase, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(
+            |buf, sel| lini_text::transform_case(buf, sel, lini_text::CaseKind::Title),
+            cx,
+        );
+    }
+
+    /// snake_case (palette): snake-case the selection (or the word under the caret).
+    fn on_snake_case(&mut self, _: &SnakeCase, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(
+            |buf, sel| lini_text::transform_case(buf, sel, lini_text::CaseKind::Snake),
+            cx,
+        );
+    }
+
+    /// camelCase (palette): camel-case the selection (or the word under the caret).
+    fn on_camel_case(&mut self, _: &CamelCase, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(
+            |buf, sel| lini_text::transform_case(buf, sel, lini_text::CaseKind::Camel),
+            cx,
+        );
+    }
+
     /// Move left one grapheme.
     fn on_move_left(&mut self, _: &MoveLeft, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(crate::input::move_left, cx);
@@ -1072,6 +1113,11 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_dedup_lines))
             .on_action(cx.listener(Self::on_trim_trailing_whitespace))
             .on_action(cx.listener(Self::on_insert_final_newline))
+            .on_action(cx.listener(Self::on_upper_case))
+            .on_action(cx.listener(Self::on_lower_case))
+            .on_action(cx.listener(Self::on_title_case))
+            .on_action(cx.listener(Self::on_snake_case))
+            .on_action(cx.listener(Self::on_camel_case))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_move_up))
@@ -1482,6 +1528,24 @@ mod tests {
         });
         vcx.run_until_parked();
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "abc\n");
+    }
+
+    /// Case transforms are palette-only; exercise the edit pipeline through `edit_with`.
+    #[gpui::test]
+    fn upper_case_via_dispatch(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("fooBar"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        doc.update(vcx, |d, _| d.set_selection(Selection::cursor(0)));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        view.update(vcx, |v, cx| {
+            v.edit_with(
+                |buf, sel| lini_text::transform_case(buf, sel, lini_text::CaseKind::Upper),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "FOOBAR");
     }
 
     #[gpui::test]
