@@ -234,6 +234,16 @@ command = "editor.insertLineAbove"
 when = "editorFocused"
 
 [[binding]]
+key = "cmd-/"
+command = "editor.toggleLineComment"
+when = "editorFocused"
+
+[[binding]]
+key = "shift-alt-a"
+command = "editor.toggleBlockComment"
+when = "editorFocused"
+
+[[binding]]
 key = "ctrl-z"
 command = "editor.undo"
 when = "editorFocused"

@@ -693,6 +693,139 @@ pub fn insert_line_above(
     Ok(tx)
 }
 
+/// The byte length of a line's leading whitespace (spaces/tabs), and whether the line is blank
+/// (only whitespace). `content` must be a single line's body (no trailing terminator).
+fn line_indent_len(content: &str) -> (usize, bool) {
+    let indent_len: usize = content
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .map(char::len_utf8)
+        .sum();
+    (indent_len, indent_len == content.len())
+}
+
+/// Toggle a `token` line comment over every line the selection touches (VS Code ⌘/).
+///
+/// Blank (whitespace-only) lines are left untouched and excluded from the decision. When every
+/// non-blank line already begins (after its own leading whitespace) with `token`, the comment is
+/// REMOVED — `token` plus one optional following space is stripped at each line's first
+/// non-whitespace column. Otherwise the comment is ADDED — `token` followed by a single space is
+/// inserted at the block's minimum-indent column, so the markers align. Add and remove are exact
+/// inverses (adding always writes `token + " "`, which remove then strips whole), so
+/// toggle∘toggle is the identity. The whole line block is rewritten through one contiguous
+/// `Buffer::apply`, and the primary selection is re-anchored over it.
+pub fn toggle_line_comment(
+    buf: &Buffer,
+    sel: &Selection,
+    token: &str,
+) -> Result<Transaction, TextError> {
+    let (start, end, _f, _l) = line_block(buf, sel);
+    let block: String = buf.byte_slice(start..end).chunks().collect();
+
+    // Split each line into (content, terminator) so terminators survive verbatim.
+    let split_line = |seg: &str| -> (String, String) {
+        match seg.strip_suffix('\n') {
+            Some(b) => match b.strip_suffix('\r') {
+                Some(b2) => (b2.to_string(), "\r\n".to_string()),
+                None => (b.to_string(), "\n".to_string()),
+            },
+            None => (seg.to_string(), String::new()),
+        }
+    };
+    let lines: Vec<(String, String)> = block.split_inclusive('\n').map(split_line).collect();
+
+    // Minimum indent over the non-blank lines, and whether every non-blank line is already
+    // commented (starts with `token` after its own indent).
+    let mut min_indent = usize::MAX;
+    let mut all_commented = true;
+    for (content, _term) in &lines {
+        let (indent_len, blank) = line_indent_len(content);
+        if blank {
+            continue;
+        }
+        min_indent = min_indent.min(indent_len);
+        if !content[indent_len..].starts_with(token) {
+            all_commented = false;
+        }
+    }
+    let min_indent = if min_indent == usize::MAX {
+        0
+    } else {
+        min_indent
+    };
+
+    let mut out = String::with_capacity(block.len());
+    for (content, term) in &lines {
+        let (indent_len, blank) = line_indent_len(content);
+        if blank {
+            out.push_str(content);
+            out.push_str(term);
+            continue;
+        }
+        if all_commented {
+            // Remove `token` (+ one optional space) at the first non-whitespace column.
+            let after_token = &content[indent_len + token.len()..];
+            let after_space = after_token.strip_prefix(' ').unwrap_or(after_token);
+            out.push_str(&content[..indent_len]);
+            out.push_str(after_space);
+        } else {
+            // Insert `token + " "` at the block's minimum-indent column so markers align.
+            out.push_str(&content[..min_indent]);
+            out.push_str(token);
+            out.push(' ');
+            out.push_str(&content[min_indent..]);
+        }
+        out.push_str(term);
+    }
+
+    let mut tx = Transaction::edit(buf.len_bytes(), start..end, &out, Origin::Command)?;
+    tx.selection = Some(Selection::new(
+        vec![SelectionRange {
+            anchor: start,
+            head: start + out.len(),
+        }],
+        0,
+    ));
+    Ok(tx)
+}
+
+/// Toggle a block comment around the selection (VS Code ⇧⌥A). A bare caret (collapsed selection)
+/// wraps the caret's whole line (content only, before any terminator). When the target span is
+/// already exactly `open`..`close`-wrapped the delimiters are stripped; otherwise the span is
+/// wrapped with `open` before and `close` after. One contiguous `Buffer::apply` rewrites the span,
+/// and the primary selection is re-anchored over the result.
+pub fn toggle_block_comment(
+    buf: &Buffer,
+    sel: &Selection,
+    open: &str,
+    close: &str,
+) -> Result<Transaction, TextError> {
+    let r = sel.primary();
+    let (mut lo, mut hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
+    if lo == hi {
+        // A bare caret wraps the current line's content (before its terminator).
+        lo = buf.line_start(r.head);
+        hi = buf.line_end(r.head);
+    }
+    let span: String = buf.byte_slice(lo..hi).chunks().collect();
+    let wrapped =
+        span.len() >= open.len() + close.len() && span.starts_with(open) && span.ends_with(close);
+    let out = if wrapped {
+        span[open.len()..span.len() - close.len()].to_string()
+    } else {
+        format!("{open}{span}{close}")
+    };
+    let mut tx = Transaction::edit(buf.len_bytes(), lo..hi, &out, Origin::Command)?;
+    tx.selection = Some(Selection::new(
+        vec![SelectionRange {
+            anchor: lo,
+            head: lo + out.len(),
+        }],
+        0,
+    ));
+    Ok(tx)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1110,6 +1243,50 @@ mod tests {
         assert_eq!(b.text(), "  \n  foo");
     }
 
+    #[test]
+    fn toggle_line_comment_round_trips() {
+        let mut b = Buffer::new("  foo\n  bar");
+        let sel = Selection::new(
+            vec![SelectionRange {
+                anchor: 0,
+                head: b.len_bytes(),
+            }],
+            0,
+        );
+        let on = toggle_line_comment(&b, &sel, "//").unwrap();
+        b.apply(on).unwrap();
+        assert_eq!(b.text(), "  // foo\n  // bar");
+        let sel2 = Selection::new(
+            vec![SelectionRange {
+                anchor: 0,
+                head: b.len_bytes(),
+            }],
+            0,
+        );
+        let off = toggle_line_comment(&b, &sel2, "//").unwrap();
+        b.apply(off).unwrap();
+        assert_eq!(b.text(), "  foo\n  bar");
+    }
+
+    #[test]
+    fn toggle_block_comment_wraps_and_unwraps() {
+        let mut b = Buffer::new("foo");
+        let sel = Selection::new(vec![SelectionRange { anchor: 0, head: 3 }], 0);
+        let on = toggle_block_comment(&b, &sel, "/*", "*/").unwrap();
+        b.apply(on).unwrap();
+        assert_eq!(b.text(), "/*foo*/");
+        let sel2 = Selection::new(
+            vec![SelectionRange {
+                anchor: 0,
+                head: b.len_bytes(),
+            }],
+            0,
+        );
+        let off = toggle_block_comment(&b, &sel2, "/*", "*/").unwrap();
+        b.apply(off).unwrap();
+        assert_eq!(b.text(), "foo");
+    }
+
     proptest::proptest! {
         /// Oracle: indenting every line by one soft-tab unit prepends exactly `tab_width`
         /// spaces to each line, and outdenting is its inverse (round-trips to the original).
@@ -1293,6 +1470,26 @@ mod tests {
         fn upper_lower_idempotent(s in "[a-zA-Z0-9 _]{0,12}") {
             proptest::prop_assert_eq!(s.to_uppercase().to_uppercase(), s.to_uppercase());
             proptest::prop_assert_eq!(s.to_lowercase().to_lowercase(), s.to_lowercase());
+        }
+
+        /// `toggle_line_comment` is its own inverse: since the generated text contains no `//`,
+        /// the first toggle always ADDS `// ` and the second REMOVES it, restoring the original.
+        #[test]
+        fn toggle_line_comment_idempotent(text in "[ a-z\n]{0,20}") {
+            let mut b = Buffer::new(&text);
+            let whole = Selection::new(
+                vec![SelectionRange { anchor: 0, head: b.len_bytes() }],
+                0,
+            );
+            let tx = toggle_line_comment(&b, &whole, "//").unwrap();
+            b.apply(tx).unwrap();
+            let whole2 = Selection::new(
+                vec![SelectionRange { anchor: 0, head: b.len_bytes() }],
+                0,
+            );
+            let tx2 = toggle_line_comment(&b, &whole2, "//").unwrap();
+            b.apply(tx2).unwrap();
+            proptest::prop_assert_eq!(b.text(), text);
         }
     }
 }

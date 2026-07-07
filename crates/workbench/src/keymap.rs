@@ -282,8 +282,9 @@ mod tests {
     /// shift-alt-up/shift-alt-down editor bindings (oracle → 60); Phase-1 delete-line then added
     /// the cmd-shift-k editor binding (oracle → 61); Phase-1 join-lines then added the ctrl-shift-j
     /// editor binding (oracle → 62); Phase-1 transpose then added the ctrl-t editor binding
-    /// (oracle → 63); Phase-1 open-line then added the cmd-enter / cmd-shift-enter editor bindings,
-    /// so the oracle now totals 65.
+    /// (oracle → 63); Phase-1 open-line then added the cmd-enter / cmd-shift-enter editor bindings
+    /// (oracle → 65); Phase-1 toggle-comment then added the cmd-/ toggleLineComment and shift-alt-a
+    /// toggleBlockComment editor bindings, so the oracle now totals 67.
     #[test]
     fn default_keymap_composition() {
         let data_driven = default_keymap();
@@ -313,8 +314,9 @@ mod tests {
         // + 2 shift-alt-up/shift-alt-down duplicate-line bindings
         // + 1 cmd-shift-k delete-line binding + 1 ctrl-shift-j join-lines binding
         // + 1 ctrl-t transpose binding
-        // + 2 cmd-enter/cmd-shift-enter open-line bindings).
-        const EXPECTED_BINDING_COUNT: usize = 65;
+        // + 2 cmd-enter/cmd-shift-enter open-line bindings
+        // + 2 cmd-//shift-alt-a toggle-comment bindings).
+        const EXPECTED_BINDING_COUNT: usize = 67;
         assert_eq!(
             expected_set.len(),
             EXPECTED_BINDING_COUNT,
