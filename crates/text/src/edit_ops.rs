@@ -150,7 +150,7 @@ pub fn copy_line(buf: &Buffer, sel: &Selection, dir: LineDir) -> Result<Transact
         block.push('\n'); // synthesize a break so the copies stay on separate rows
     }
     let caret_shift = match dir {
-        LineDir::Up => 0isize,                 // caret on the upper (newly inserted) copy
+        LineDir::Up => 0isize, // caret on the upper (newly inserted) copy
         LineDir::Down => block.len() as isize, // caret rides onto the lower copy
     };
     let mut tx = Transaction::edit(buf.len_bytes(), start..start, &block, Origin::Command)?;
@@ -176,6 +176,69 @@ pub fn delete_lines(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextEr
     let new_len = buf.len_bytes() - (end - del_start);
     let mut tx = Transaction::edit(buf.len_bytes(), del_start..end, "", Origin::Command)?;
     tx.selection = Some(Selection::cursor(start.min(new_len)));
+    Ok(tx)
+}
+
+/// Join the selection's lines: each interior line terminator over the block is replaced by a single
+/// space, trimming the trailing whitespace of the line above and the leading whitespace of the line
+/// below (so `"foo\n   bar"` becomes `"foo bar"`). A bare caret (collapsed selection), or a selection
+/// that stays within one line, joins the current line with the one **below** it. On the last line —
+/// with no line below to join to — the result is an identity (no-op) transaction.
+///
+/// The terminator that separates the joined block from the rest of the document is preserved (a
+/// `\r` before it survives, keeping CRLF documents intact); the first line's leading indentation and
+/// the last line's trailing content are left untouched, since only whitespace adjacent to a
+/// collapsed interior terminator is trimmed. The caret collapses to the first join boundary.
+pub fn join_lines(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let (start, _end, first, last) = line_block(buf, sel);
+    let n = buf.len_lines();
+    // A single-row block (bare caret or a within-one-line selection) joins with the NEXT line.
+    let last_join = if first == last { first + 1 } else { last };
+    if last_join >= n {
+        // No line below to join to — identity transaction, caret unchanged.
+        return Transaction::edit(buf.len_bytes(), start..start, "", Origin::Command);
+    }
+    let block_end = if last_join + 1 < n {
+        buf.point_to_byte(lini_core::Point {
+            row: last_join + 1,
+            col: 0,
+        })
+    } else {
+        buf.len_bytes()
+    };
+    let block: String = buf.byte_slice(start..block_end).chunks().collect();
+    // A trailing terminator separates the joined block from the rest of the doc — preserve it.
+    let trailing_nl = block.ends_with('\n');
+    let content = if trailing_nl {
+        &block[..block.len() - 1]
+    } else {
+        &block[..]
+    };
+    let segs: Vec<&str> = content.split('\n').collect();
+    let count = segs.len();
+    let mut out = String::with_capacity(content.len());
+    let mut caret = start;
+    for (i, seg) in segs.iter().enumerate() {
+        // Trim leading ws for a right-of-terminator segment, trailing ws for a left-of-terminator one.
+        let mut s: &str = seg;
+        if i > 0 {
+            s = s.trim_start();
+        }
+        if i + 1 < count {
+            s = s.trim_end();
+        }
+        if i > 0 {
+            out.push(' ');
+        } else {
+            caret = start + s.len(); // caret lands at the first join boundary
+        }
+        out.push_str(s);
+    }
+    if trailing_nl {
+        out.push('\n');
+    }
+    let mut tx = Transaction::edit(buf.len_bytes(), start..block_end, &out, Origin::Command)?;
+    tx.selection = Some(Selection::cursor(caret));
     Ok(tx)
 }
 
@@ -508,6 +571,51 @@ mod tests {
         let tx = copy_line(&b, &sel, LineDir::Down).unwrap();
         b.apply(tx).unwrap();
         assert_eq!(b.text(), "a\nb\nb");
+    }
+
+    #[test]
+    fn join_collapses_break_to_single_space() {
+        let mut b = Buffer::new("foo\n   bar");
+        let sel = Selection::new(
+            vec![SelectionRange {
+                anchor: 0,
+                head: 10,
+            }],
+            0,
+        );
+        let tx = join_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "foo bar");
+    }
+
+    #[test]
+    fn join_bare_caret_joins_current_and_next() {
+        let mut b = Buffer::new("foo\nbar\nbaz");
+        let sel = Selection::cursor(0); // collapsed on row 0
+        let tx = join_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        // Only row 0 and row 1 join; row 2 ("baz") is untouched.
+        assert_eq!(b.text(), "foo bar\nbaz");
+    }
+
+    #[test]
+    fn join_on_last_line_is_noop() {
+        // Row 1 ("b") is the last line — no line below to join to → identity transaction.
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(2); // row 1 ("b")
+        let tx = join_lines(&b, &sel).unwrap();
+        assert!(tx.changes.is_identity());
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb");
+    }
+
+    #[test]
+    fn join_multi_line_selection_collapses_all_breaks() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::new(vec![SelectionRange { anchor: 0, head: 5 }], 0);
+        let tx = join_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a b c");
     }
 
     #[test]

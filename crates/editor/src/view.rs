@@ -11,10 +11,10 @@ use crate::element::EditorElement;
 use crate::input::{
     Backspace, Copy, CopyLineDown, CopyLineUp, Cut, DeleteForward, DeleteLine, DeleteWordLeft,
     DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd, DocStart, DuplicateLineDown,
-    DuplicateLineUp, InsertNewline, LineEnd, LineStart, MoveDown, MoveLeft, MoveLineDown,
-    MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo, SelectAll, SelectDown,
-    SelectLeft, SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Tab, Undo, WordLeft,
-    WordPartLeft, WordPartRight, WordRight,
+    DuplicateLineUp, InsertNewline, JoinLines, LineEnd, LineStart, MoveDown, MoveLeft,
+    MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo, SelectAll,
+    SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Tab, Undo,
+    WordLeft, WordPartLeft, WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -597,11 +597,22 @@ impl EditorView {
     }
 
     /// Copy Line Down (palette): duplicate the selection's line block, caret landing on the lower copy.
-    fn on_copy_line_down(&mut self, _: &CopyLineDown, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_copy_line_down(
+        &mut self,
+        _: &CopyLineDown,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.edit_with(
             |buf, sel| lini_text::copy_line(buf, sel, lini_text::LineDir::Down),
             cx,
         );
+    }
+
+    /// Ctrl-Shift-J: join the selection's lines (or the current line with the next) into one,
+    /// collapsing each interior break to a single space.
+    fn on_join_lines(&mut self, _: &JoinLines, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(lini_text::join_lines, cx);
     }
 
     /// Move left one grapheme.
@@ -1003,6 +1014,7 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_delete_line))
             .on_action(cx.listener(Self::on_copy_line_up))
             .on_action(cx.listener(Self::on_copy_line_down))
+            .on_action(cx.listener(Self::on_join_lines))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_move_up))
@@ -1312,6 +1324,19 @@ mod tests {
         });
         vcx.run_until_parked();
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\na\nb");
+    }
+
+    #[gpui::test]
+    fn join_lines_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("foo\nbar"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(0))); // row 0, collapsed
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("ctrl-shift-j");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "foo bar");
     }
 
     #[gpui::test]

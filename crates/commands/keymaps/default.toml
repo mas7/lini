@@ -214,6 +214,11 @@ command = "editor.deleteLine"
 when = "editorFocused"
 
 [[binding]]
+key = "ctrl-shift-j"
+command = "editor.joinLines"
+when = "editorFocused"
+
+[[binding]]
 key = "ctrl-z"
 command = "editor.undo"
 when = "editorFocused"
