@@ -219,6 +219,21 @@ command = "editor.joinLines"
 when = "editorFocused"
 
 [[binding]]
+key = "ctrl-t"
+command = "editor.transpose"
+when = "editorFocused"
+
+[[binding]]
+key = "cmd-enter"
+command = "editor.insertLineBelow"
+when = "editorFocused"
+
+[[binding]]
+key = "cmd-shift-enter"
+command = "editor.insertLineAbove"
+when = "editorFocused"
+
+[[binding]]
 key = "ctrl-z"
 command = "editor.undo"
 when = "editorFocused"

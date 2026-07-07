@@ -9,12 +9,14 @@ use std::rc::Rc;
 use crate::document::Document;
 use crate::element::EditorElement;
 use crate::input::{
-    Backspace, Copy, CopyLineDown, CopyLineUp, Cut, DeleteForward, DeleteLine, DeleteWordLeft,
-    DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd, DocStart, DuplicateLineDown,
-    DuplicateLineUp, InsertNewline, JoinLines, LineEnd, LineStart, MoveDown, MoveLeft,
-    MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo, SelectAll,
-    SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Tab, Undo,
-    WordLeft, WordPartLeft, WordPartRight, WordRight,
+    Backspace, CamelCase, Copy, CopyLineDown, CopyLineUp, Cut, DedupLines, DeleteForward,
+    DeleteLine, DeleteWordLeft, DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd,
+    DocStart, DuplicateLineDown, DuplicateLineUp, InsertFinalNewline, InsertLineAbove,
+    InsertLineBelow, InsertNewline, JoinLines, LineEnd, LineStart, LowerCase, MoveDown, MoveLeft,
+    MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo,
+    ReverseLines, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft,
+    SelectWordRight, SnakeCase, SortLinesAsc, SortLinesDesc, Tab, TitleCase, Transpose,
+    TrimTrailingWhitespace, Undo, UpperCase, WordLeft, WordPartLeft, WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -615,6 +617,129 @@ impl EditorView {
         self.edit_with(lini_text::join_lines, cx);
     }
 
+    /// Sort Lines Ascending (palette): sort the selection's line block lexicographically.
+    fn on_sort_lines_asc(
+        &mut self,
+        _: &SortLinesAsc,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(|buf, sel| lini_text::sort_lines(buf, sel, true), cx);
+    }
+
+    /// Sort Lines Descending (palette): reverse-sort the selection's line block lexicographically.
+    fn on_sort_lines_desc(
+        &mut self,
+        _: &SortLinesDesc,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(|buf, sel| lini_text::sort_lines(buf, sel, false), cx);
+    }
+
+    /// Reverse Lines (palette): reverse the order of the selection's line block.
+    fn on_reverse_lines(&mut self, _: &ReverseLines, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(lini_text::reverse_lines, cx);
+    }
+
+    /// Remove Duplicate Lines (palette): keep the first occurrence of each distinct line.
+    fn on_dedup_lines(&mut self, _: &DedupLines, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(lini_text::dedup_lines, cx);
+    }
+
+    /// Trim Trailing Whitespace (palette): strip trailing spaces/tabs from every line in the doc.
+    fn on_trim_trailing_whitespace(
+        &mut self,
+        _: &TrimTrailingWhitespace,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(|b, _| lini_text::trim_trailing_whitespace(b), cx);
+    }
+
+    /// Insert Final Newline (palette): ensure the document ends with exactly one trailing newline.
+    fn on_insert_final_newline(
+        &mut self,
+        _: &InsertFinalNewline,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(|b, _| lini_text::insert_final_newline(b), cx);
+    }
+
+    /// Upper Case (palette): upper-case the selection (or the word under the caret).
+    fn on_upper_case(&mut self, _: &UpperCase, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(
+            |buf, sel| lini_text::transform_case(buf, sel, lini_text::CaseKind::Upper),
+            cx,
+        );
+    }
+
+    /// Lower Case (palette): lower-case the selection (or the word under the caret).
+    fn on_lower_case(&mut self, _: &LowerCase, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(
+            |buf, sel| lini_text::transform_case(buf, sel, lini_text::CaseKind::Lower),
+            cx,
+        );
+    }
+
+    /// Title Case (palette): title-case the selection (or the word under the caret).
+    fn on_title_case(&mut self, _: &TitleCase, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(
+            |buf, sel| lini_text::transform_case(buf, sel, lini_text::CaseKind::Title),
+            cx,
+        );
+    }
+
+    /// snake_case (palette): snake-case the selection (or the word under the caret).
+    fn on_snake_case(&mut self, _: &SnakeCase, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(
+            |buf, sel| lini_text::transform_case(buf, sel, lini_text::CaseKind::Snake),
+            cx,
+        );
+    }
+
+    /// camelCase (palette): camel-case the selection (or the word under the caret).
+    fn on_camel_case(&mut self, _: &CamelCase, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(
+            |buf, sel| lini_text::transform_case(buf, sel, lini_text::CaseKind::Camel),
+            cx,
+        );
+    }
+
+    /// Ctrl-T: transpose the two graphemes on either side of the caret.
+    fn on_transpose(&mut self, _: &Transpose, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(lini_text::transpose, cx);
+    }
+
+    /// Cmd-Enter: open a new indented line below the caret's line and move onto it.
+    fn on_insert_line_below(
+        &mut self,
+        _: &InsertLineBelow,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.indent_cfg;
+        self.edit_with(
+            move |buf, sel| lini_text::insert_line_below(buf, sel, cfg.use_spaces, cfg.tab_width),
+            cx,
+        );
+    }
+
+    /// Cmd-Shift-Enter: open a new indented line above the caret's line and move onto it.
+    fn on_insert_line_above(
+        &mut self,
+        _: &InsertLineAbove,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.indent_cfg;
+        self.edit_with(
+            move |buf, sel| lini_text::insert_line_above(buf, sel, cfg.use_spaces, cfg.tab_width),
+            cx,
+        );
+    }
+
     /// Move left one grapheme.
     fn on_move_left(&mut self, _: &MoveLeft, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(crate::input::move_left, cx);
@@ -641,9 +766,9 @@ impl EditorView {
         );
     }
 
-    /// Move to start of line.
+    /// Home: smart-home — toggle between the first non-whitespace column and column 0.
     fn on_line_start(&mut self, _: &LineStart, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(crate::input::line_start, cx);
+        self.move_selection(crate::input::smart_home, cx);
     }
 
     /// Move to end of line.
@@ -1015,6 +1140,20 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_copy_line_up))
             .on_action(cx.listener(Self::on_copy_line_down))
             .on_action(cx.listener(Self::on_join_lines))
+            .on_action(cx.listener(Self::on_sort_lines_asc))
+            .on_action(cx.listener(Self::on_sort_lines_desc))
+            .on_action(cx.listener(Self::on_reverse_lines))
+            .on_action(cx.listener(Self::on_dedup_lines))
+            .on_action(cx.listener(Self::on_trim_trailing_whitespace))
+            .on_action(cx.listener(Self::on_insert_final_newline))
+            .on_action(cx.listener(Self::on_upper_case))
+            .on_action(cx.listener(Self::on_lower_case))
+            .on_action(cx.listener(Self::on_title_case))
+            .on_action(cx.listener(Self::on_snake_case))
+            .on_action(cx.listener(Self::on_camel_case))
+            .on_action(cx.listener(Self::on_transpose))
+            .on_action(cx.listener(Self::on_insert_line_below))
+            .on_action(cx.listener(Self::on_insert_line_above))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_move_up))
@@ -1326,6 +1465,167 @@ mod tests {
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\na\nb");
     }
 
+    /// Sort Lines is palette-only (no keybinding), so exercise the edit pipeline directly through
+    /// `edit_with` (the same call `on_sort_lines_asc` makes) and assert the block is sorted.
+    #[gpui::test]
+    fn sort_lines_via_dispatch(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("banana\napple\ncherry"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        doc.update(vcx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange {
+                    anchor: 0,
+                    head: d.snapshot().len_bytes(),
+                }],
+                0,
+            ))
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        view.update(vcx, |v, cx| {
+            v.edit_with(|buf, sel| lini_text::sort_lines(buf, sel, true), cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            doc.read_with(vcx, |d, _| d.snapshot().text()),
+            "apple\nbanana\ncherry"
+        );
+    }
+
+    /// Reverse Lines is palette-only; exercise the edit pipeline directly through `edit_with`.
+    #[gpui::test]
+    fn reverse_lines_via_dispatch(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("a\nb\nc"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        doc.update(vcx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange {
+                    anchor: 0,
+                    head: d.snapshot().len_bytes(),
+                }],
+                0,
+            ))
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        view.update(vcx, |v, cx| {
+            v.edit_with(lini_text::reverse_lines, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "c\nb\na");
+    }
+
+    /// Remove Duplicate Lines is palette-only; exercise the edit pipeline through `edit_with`.
+    #[gpui::test]
+    fn dedup_lines_via_dispatch(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("a\na\nb\na"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        doc.update(vcx, |d, _| {
+            d.set_selection(Selection::new(
+                vec![SelectionRange {
+                    anchor: 0,
+                    head: d.snapshot().len_bytes(),
+                }],
+                0,
+            ))
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        view.update(vcx, |v, cx| {
+            v.edit_with(lini_text::dedup_lines, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\nb");
+    }
+
+    /// Trim Trailing Whitespace is palette-only; exercise the edit pipeline through `edit_with`.
+    #[gpui::test]
+    fn trim_trailing_whitespace_via_dispatch(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("a  \nb\t\nc"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        view.update(vcx, |v, cx| {
+            v.edit_with(|b, _| lini_text::trim_trailing_whitespace(b), cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\nb\nc");
+    }
+
+    /// Insert Final Newline is palette-only; exercise the edit pipeline through `edit_with`.
+    #[gpui::test]
+    fn insert_final_newline_via_dispatch(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("abc"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        view.update(vcx, |v, cx| {
+            v.edit_with(|b, _| lini_text::insert_final_newline(b), cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "abc\n");
+    }
+
+    /// Case transforms are palette-only; exercise the edit pipeline through `edit_with`.
+    #[gpui::test]
+    fn upper_case_via_dispatch(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("fooBar"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        doc.update(vcx, |d, _| d.set_selection(Selection::cursor(0)));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        view.update(vcx, |v, cx| {
+            v.edit_with(
+                |buf, sel| lini_text::transform_case(buf, sel, lini_text::CaseKind::Upper),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "FOOBAR");
+    }
+
+    /// Transpose is keybound to ctrl-t: pressing it swaps the two graphemes around the caret.
+    #[gpui::test]
+    fn transpose_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("ab"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(1)));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("ctrl-t");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "ba");
+    }
+
+    /// Insert Line Below is keybound to cmd-enter: it opens an indented line below and moves onto it.
+    #[gpui::test]
+    fn insert_line_below_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("  foo"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(2)));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-enter");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "  foo\n  ");
+    }
+
+    /// Insert Line Above is keybound to cmd-shift-enter: it opens an indented line above.
+    #[gpui::test]
+    fn insert_line_above_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("  foo"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(2)));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-shift-enter");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "  \n  foo");
+    }
+
     #[gpui::test]
     fn join_lines_via_dispatch(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.bind_keys(default_keymap()));
@@ -1464,6 +1764,32 @@ mod tests {
             doc.read_with(vcx, |d, _| d.selection().primary().head),
             0,
             "home should be at line start"
+        );
+    }
+
+    /// Smart-home via the existing `home` binding: the first press lands on the first non-ws
+    /// column, a second press toggles to column 0.
+    #[gpui::test]
+    fn home_smart_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("    foo"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(7)));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("home");
+        vcx.run_until_parked();
+        assert_eq!(
+            doc.read_with(vcx, |d, _| d.selection().primary().head),
+            4,
+            "first home press lands on the first non-ws column"
+        );
+        vcx.simulate_keystrokes("home");
+        vcx.run_until_parked();
+        assert_eq!(
+            doc.read_with(vcx, |d, _| d.selection().primary().head),
+            0,
+            "second home press toggles to column 0"
         );
     }
 

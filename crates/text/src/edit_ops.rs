@@ -368,6 +368,331 @@ pub fn newline_with_indent(
     Ok(tx)
 }
 
+/// Sort the selection's lines lexicographically (ascending or descending).
+///
+/// The block covering every touched line is split on `\n`; the final row's missing terminator is
+/// handled by tracking whether the block ended in `\n` and re-appending it after the join, so a
+/// document with no trailing newline stays unterminated. The primary selection is re-anchored over
+/// the rewritten block.
+pub fn sort_lines(
+    buf: &Buffer,
+    sel: &Selection,
+    ascending: bool,
+) -> Result<Transaction, TextError> {
+    let (start, end, _f, _l) = line_block(buf, sel);
+    let block: String = buf.byte_slice(start..end).chunks().collect();
+    let trailing_nl = block.ends_with('\n');
+    let mut rows: Vec<&str> = block.split('\n').collect();
+    if trailing_nl {
+        rows.pop(); // drop the empty tail from the final '\n'
+    }
+    rows.sort_unstable();
+    if !ascending {
+        rows.reverse();
+    }
+    let mut out = rows.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    let mut tx = Transaction::edit(buf.len_bytes(), start..end, &out, Origin::Command)?;
+    tx.selection = Some(Selection::new(
+        vec![SelectionRange {
+            anchor: start,
+            head: start + out.len(),
+        }],
+        0,
+    ));
+    Ok(tx)
+}
+
+/// Reverse the order of the selection's lines. Uses the same split/rejoin convention as
+/// [`sort_lines`]: the block's trailing-terminator state is preserved so an unterminated final line
+/// stays unterminated. The primary selection is re-anchored over the rewritten block.
+pub fn reverse_lines(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let (start, end, _f, _l) = line_block(buf, sel);
+    let block: String = buf.byte_slice(start..end).chunks().collect();
+    let trailing_nl = block.ends_with('\n');
+    let mut rows: Vec<&str> = block.split('\n').collect();
+    if trailing_nl {
+        rows.pop();
+    }
+    rows.reverse();
+    let mut out = rows.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    let mut tx = Transaction::edit(buf.len_bytes(), start..end, &out, Origin::Command)?;
+    tx.selection = Some(Selection::new(
+        vec![SelectionRange {
+            anchor: start,
+            head: start + out.len(),
+        }],
+        0,
+    ));
+    Ok(tx)
+}
+
+/// Remove duplicate lines from the selection's block, keeping the **first** occurrence of each
+/// distinct line in its original position (global first-wins). Uses the same split/rejoin
+/// convention as [`sort_lines`], so the block's trailing-terminator state is preserved. The primary
+/// selection is re-anchored over the rewritten block.
+pub fn dedup_lines(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let (start, end, _f, _l) = line_block(buf, sel);
+    let block: String = buf.byte_slice(start..end).chunks().collect();
+    let trailing_nl = block.ends_with('\n');
+    let mut rows: Vec<&str> = block.split('\n').collect();
+    if trailing_nl {
+        rows.pop();
+    }
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|row| seen.insert(*row));
+    let mut out = rows.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    let mut tx = Transaction::edit(buf.len_bytes(), start..end, &out, Origin::Command)?;
+    tx.selection = Some(Selection::new(
+        vec![SelectionRange {
+            anchor: start,
+            head: start + out.len(),
+        }],
+        0,
+    ));
+    Ok(tx)
+}
+
+/// Strip trailing spaces and tabs from every line in the whole document (before each line's
+/// terminator; a `\r` in a CRLF terminator is preserved). Returns an identity (no-op) transaction
+/// when the document is already clean, so [`crate::Transaction::changes`]`.is_identity()` lets the
+/// caller skip the edit (no version bump, no phantom undo step). The caret collapses to its current
+/// head, clamped to the shortened document.
+pub fn trim_trailing_whitespace(buf: &Buffer) -> Result<Transaction, TextError> {
+    let text = buf.text();
+    let mut out = String::with_capacity(text.len());
+    for seg in text.split_inclusive('\n') {
+        // Split each segment into its content body and its terminator (`\n`, `\r\n`, or none for
+        // an unterminated final line), so only the body's trailing ' '/'\t' are removed.
+        let (body, term): (&str, &str) = match seg.strip_suffix('\n') {
+            Some(b) => match b.strip_suffix('\r') {
+                Some(b2) => (b2, "\r\n"),
+                None => (b, "\n"),
+            },
+            None => (seg, ""),
+        };
+        out.push_str(body.trim_end_matches([' ', '\t']));
+        out.push_str(term);
+    }
+    if out == text {
+        // Already clean — an empty edit is an identity transaction the caller skips.
+        return Transaction::edit(buf.len_bytes(), 0..0, "", Origin::Command);
+    }
+    let new_len = out.len();
+    let mut tx = Transaction::edit(buf.len_bytes(), 0..buf.len_bytes(), &out, Origin::Command)?;
+    let head = buf.selection().primary().head.min(new_len);
+    tx.selection = Some(Selection::cursor(head));
+    Ok(tx)
+}
+
+/// Append a single `\n` at the end of the document iff it is non-empty and does not already end in
+/// a newline. An empty document, or one already newline-terminated, yields an identity (no-op)
+/// transaction the caller skips. Appending at the end does not shift any existing byte offset, so
+/// the selection is left unchanged.
+pub fn insert_final_newline(buf: &Buffer) -> Result<Transaction, TextError> {
+    let len = buf.len_bytes();
+    if len == 0 || buf.text().ends_with('\n') {
+        return Transaction::edit(len, 0..0, "", Origin::Command);
+    }
+    Transaction::edit(len, len..len, "\n", Origin::Command)
+}
+
+/// The kind of case transformation to apply to a span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseKind {
+    /// Upper-case every character (`fooBar` → `FOOBAR`).
+    Upper,
+    /// Lower-case every character (`FooBar` → `foobar`).
+    Lower,
+    /// Title-case each word: upper the first letter, lower the rest (`foo bar` → `Foo Bar`).
+    Title,
+    /// snake_case: separate humps with `_` and lower-case (`fooBar` → `foo_bar`).
+    Snake,
+    /// camelCase: drop separators and upper-case the following letter (`foo_bar` → `fooBar`).
+    Camel,
+}
+
+/// The target span for a case transform: the selection when it is non-empty, else the word under
+/// the caret (delimited by the word-boundary classifier).
+fn case_span(buf: &Buffer, sel: &Selection) -> (usize, usize) {
+    let r = sel.primary();
+    let (lo, hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
+    if lo != hi {
+        return (lo, hi);
+    }
+    (
+        buf.prev_word_boundary(buf.next_word_boundary(lo)),
+        buf.next_word_boundary(buf.prev_word_boundary(lo)),
+    )
+}
+
+/// Title-case a string: the first alphanumeric of each word is upper-cased, the rest lower-cased;
+/// non-alphanumeric characters pass through unchanged and start a new word.
+fn title_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut at_word_start = true;
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            if at_word_start {
+                out.extend(c.to_uppercase());
+            } else {
+                out.extend(c.to_lowercase());
+            }
+            at_word_start = false;
+        } else {
+            out.push(c);
+            at_word_start = true;
+        }
+    }
+    out
+}
+
+/// Convert an identifier to `snake_case`: insert `_` before each upper-case hump (unless one is
+/// already there) and lower-case it; collapse `-`/space separators to a single `_`; other
+/// characters (including existing `_`) pass through.
+fn to_snake(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        if c.is_uppercase() {
+            if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.extend(c.to_lowercase());
+        } else if c == '-' || c == ' ' {
+            if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Convert an identifier to `camelCase`: drop `_`/`-`/space separators and upper-case the character
+/// that follows each; the first character's case is preserved.
+fn to_camel(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut upper_next = false;
+    for c in s.chars() {
+        if c == '_' || c == '-' || c == ' ' {
+            upper_next = true;
+        } else if upper_next {
+            out.extend(c.to_uppercase());
+            upper_next = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Transform the case of the selection (or the word under the caret) per `kind`. The rewritten span
+/// becomes the new primary selection.
+pub fn transform_case(
+    buf: &Buffer,
+    sel: &Selection,
+    kind: CaseKind,
+) -> Result<Transaction, TextError> {
+    let (lo, hi) = case_span(buf, sel);
+    let src: String = buf.byte_slice(lo..hi).chunks().collect();
+    let out = match kind {
+        CaseKind::Upper => src.to_uppercase(),
+        CaseKind::Lower => src.to_lowercase(),
+        CaseKind::Title => title_case(&src),
+        CaseKind::Snake => to_snake(&src),
+        CaseKind::Camel => to_camel(&src),
+    };
+    let mut tx = Transaction::edit(buf.len_bytes(), lo..hi, &out, Origin::Command)?;
+    tx.selection = Some(Selection::new(
+        vec![SelectionRange {
+            anchor: lo,
+            head: lo + out.len(),
+        }],
+        0,
+    ));
+    Ok(tx)
+}
+
+/// Transpose the two graphemes on either side of the caret (`ab|` with the caret between them
+/// becomes `ba` with the caret after both). A no-op (identity transaction) at the document start or
+/// end, where there is no grapheme on one side to swap. Grapheme-aware, so multibyte clusters swap
+/// whole. The caret lands just past the swapped pair.
+pub fn transpose(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let hi = sel.primary().head;
+    let len = buf.len_bytes();
+    if hi == 0 || hi >= len {
+        return Transaction::edit(len, 0..0, "", Origin::Command);
+    }
+    let lo = buf.prev_grapheme_boundary(hi);
+    let nx = buf.next_grapheme_boundary(hi);
+    let before: String = buf.byte_slice(lo..hi).chunks().collect();
+    let after: String = buf.byte_slice(hi..nx).chunks().collect();
+    let mut tx = Transaction::edit(len, lo..nx, &format!("{after}{before}"), Origin::Command)?;
+    tx.selection = Some(Selection::cursor(nx));
+    Ok(tx)
+}
+
+/// The leading whitespace (spaces/tabs) of the line containing `head`, used to continue the current
+/// line's indentation onto a newly opened line.
+fn line_indent(buf: &Buffer, head: usize) -> String {
+    let ls = buf.line_start(head);
+    let le = buf.line_end(head);
+    let line: String = buf.byte_slice(ls..le).chunks().collect();
+    line.chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect()
+}
+
+/// Open a new line **below** the caret's line, continuing that line's leading indentation, and move
+/// the caret onto the end of the new line (VS Code "Insert Line Below", ⌘⏎). `use_spaces`/`tab_width`
+/// are accepted for API symmetry with the other indent-aware ops; the new line reuses the current
+/// line's literal indent, so they do not affect the result today.
+pub fn insert_line_below(
+    buf: &Buffer,
+    sel: &Selection,
+    use_spaces: bool,
+    tab_width: usize,
+) -> Result<Transaction, TextError> {
+    let _ = (use_spaces, tab_width);
+    let head = sel.primary().head;
+    let le = buf.line_end(head);
+    let indent = line_indent(buf, head);
+    let insert = format!("\n{indent}");
+    let mut tx = Transaction::edit(buf.len_bytes(), le..le, &insert, Origin::Type)?;
+    tx.selection = Some(Selection::cursor(le + insert.len()));
+    Ok(tx)
+}
+
+/// Open a new line **above** the caret's line, continuing that line's leading indentation, and move
+/// the caret onto the end of the new (upper) line (VS Code "Insert Line Above", ⌘⇧⏎).
+/// `use_spaces`/`tab_width` are accepted for API symmetry; the new line reuses the current line's
+/// literal indent.
+pub fn insert_line_above(
+    buf: &Buffer,
+    sel: &Selection,
+    use_spaces: bool,
+    tab_width: usize,
+) -> Result<Transaction, TextError> {
+    let _ = (use_spaces, tab_width);
+    let head = sel.primary().head;
+    let ls = buf.line_start(head);
+    let indent = line_indent(buf, head);
+    let insert = format!("{indent}\n");
+    let mut tx = Transaction::edit(buf.len_bytes(), ls..ls, &insert, Origin::Type)?;
+    // Caret onto the end of the new upper line (just before the inserted '\n').
+    tx.selection = Some(Selection::cursor(ls + indent.len()));
+    Ok(tx)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -656,6 +981,135 @@ mod tests {
         assert_eq!(b.text(), "    foo {\n        "); // 4 continued + 4 extra
     }
 
+    #[test]
+    fn sort_lines_ascending() {
+        let mut b = Buffer::new("banana\napple\ncherry");
+        let sel = Selection::new(
+            vec![SelectionRange {
+                anchor: 0,
+                head: b.len_bytes(),
+            }],
+            0,
+        );
+        let tx = sort_lines(&b, &sel, true).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "apple\nbanana\ncherry");
+    }
+
+    #[test]
+    fn reverse_lines_flips_order() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::new(
+            vec![SelectionRange {
+                anchor: 0,
+                head: b.len_bytes(),
+            }],
+            0,
+        );
+        let tx = reverse_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "c\nb\na");
+    }
+
+    #[test]
+    fn dedup_removes_repeats() {
+        let mut b = Buffer::new("a\na\nb\na");
+        let sel = Selection::new(
+            vec![SelectionRange {
+                anchor: 0,
+                head: b.len_bytes(),
+            }],
+            0,
+        );
+        let tx = dedup_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb");
+    }
+
+    #[test]
+    fn trim_strips_line_trailing_ws_only() {
+        let mut b = Buffer::new("a  \nb\t\nc");
+        let tx = trim_trailing_whitespace(&b).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn trim_is_noop_when_clean() {
+        let b = Buffer::new("a\nb\nc");
+        let tx = trim_trailing_whitespace(&b).unwrap();
+        assert!(tx.changes.is_identity());
+    }
+
+    #[test]
+    fn final_newline_appends_one() {
+        let mut b = Buffer::new("abc");
+        let tx = insert_final_newline(&b).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "abc\n");
+        // Already terminated → identity (no-op).
+        let b2 = Buffer::new("abc\n");
+        let tx2 = insert_final_newline(&b2).unwrap();
+        assert!(tx2.changes.is_identity());
+    }
+
+    #[test]
+    fn case_transforms_selection_or_word() {
+        let mut b = Buffer::new("fooBar");
+        let sel = Selection::cursor(0); // no selection → word under caret
+        let up = transform_case(&b, &sel, CaseKind::Upper).unwrap();
+        b.apply(up).unwrap();
+        assert_eq!(b.text(), "FOOBAR");
+        let mut b2 = Buffer::new("foo_bar");
+        let sel2 = Selection::new(vec![SelectionRange { anchor: 0, head: 7 }], 0);
+        let cam = transform_case(&b2, &sel2, CaseKind::Camel).unwrap();
+        b2.apply(cam).unwrap();
+        assert_eq!(b2.text(), "fooBar");
+    }
+
+    #[test]
+    fn transpose_swaps_graphemes() {
+        let mut b = Buffer::new("ab");
+        let sel = Selection::cursor(1);
+        let tx = transpose(&b, &sel).unwrap();
+        assert_eq!(tx.selection.as_ref().unwrap().primary().head, 2);
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "ba");
+    }
+
+    #[test]
+    fn transpose_at_doc_bounds_is_noop() {
+        let b = Buffer::new("ab");
+        assert!(transpose(&b, &Selection::cursor(0))
+            .unwrap()
+            .changes
+            .is_identity());
+        assert!(transpose(&b, &Selection::cursor(2))
+            .unwrap()
+            .changes
+            .is_identity());
+    }
+
+    #[test]
+    fn insert_line_below_opens_indented_line() {
+        let mut b = Buffer::new("  foo");
+        let sel = Selection::cursor(2); // anywhere on the line
+        let tx = insert_line_below(&b, &sel, true, 4).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "  foo\n  "); // continues the line's indent
+    }
+
+    #[test]
+    fn insert_line_above_opens_indented_line() {
+        let mut b = Buffer::new("  foo");
+        let sel = Selection::cursor(2);
+        let tx = insert_line_above(&b, &sel, true, 4).unwrap();
+        // The caret lands at the end of the new (upper) line's indent.
+        assert_eq!(tx.selection.as_ref().unwrap().primary().head, 2);
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "  \n  foo");
+    }
+
     proptest::proptest! {
         /// Oracle: indenting every line by one soft-tab unit prepends exactly `tab_width`
         /// spaces to each line, and outdenting is its inverse (round-trips to the original).
@@ -802,6 +1256,43 @@ mod tests {
             };
             let expected = format!("{}{}{}", &text[..caret], expected_insert, &text[caret..]);
             proptest::prop_assert_eq!(b.text(), expected);
+        }
+
+        /// Oracle: sorting the selection's lines equals splitting the block on `\n`, sorting a
+        /// `Vec<&str>`, and re-joining — for both a terminated and an unterminated final line.
+        #[test]
+        fn sort_matches_vec_oracle(block in "[a-c\n]{0,20}") {
+            let mut b = Buffer::new(&block);
+            let whole = Selection::new(
+                vec![SelectionRange { anchor: 0, head: b.len_bytes() }],
+                0,
+            );
+            let tx = sort_lines(&b, &whole, true).unwrap();
+            b.apply(tx).unwrap();
+
+            // Independent Vec oracle over the same split/trailing-newline convention.
+            let trailing_nl = block.ends_with('\n');
+            let mut rows: Vec<&str> = block.split('\n').collect();
+            if trailing_nl { rows.pop(); }
+            rows.sort_unstable();
+            let mut expected = rows.join("\n");
+            if trailing_nl { expected.push('\n'); }
+            proptest::prop_assert_eq!(b.text(), expected);
+        }
+
+        /// `to_camel` is the left inverse of `to_snake` for identifiers that begin with a lowercase
+        /// letter and contain no separators (snake only inserts `_` before an upper-cased hump, and
+        /// camel drops each `_` while re-upper-casing the following letter).
+        #[test]
+        fn snake_camel_round_trip(x in "[a-z][a-zA-Z0-9]{0,10}") {
+            proptest::prop_assert_eq!(to_camel(&to_snake(&x)), x);
+        }
+
+        /// Upper- and lower-casing are idempotent: applying either twice equals applying it once.
+        #[test]
+        fn upper_lower_idempotent(s in "[a-zA-Z0-9 _]{0,12}") {
+            proptest::prop_assert_eq!(s.to_uppercase().to_uppercase(), s.to_uppercase());
+            proptest::prop_assert_eq!(s.to_lowercase().to_lowercase(), s.to_lowercase());
         }
     }
 }

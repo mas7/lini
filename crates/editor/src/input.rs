@@ -43,6 +43,20 @@ actions!(
         CopyLineUp,
         CopyLineDown,
         JoinLines,
+        SortLinesAsc,
+        SortLinesDesc,
+        ReverseLines,
+        DedupLines,
+        TrimTrailingWhitespace,
+        InsertFinalNewline,
+        UpperCase,
+        LowerCase,
+        TitleCase,
+        SnakeCase,
+        CamelCase,
+        Transpose,
+        InsertLineBelow,
+        InsertLineAbove,
         Undo,
         Redo,
         PageUp,
@@ -93,6 +107,9 @@ pub fn default_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("shift-alt-down", DuplicateLineDown, Some("Editor")),
         KeyBinding::new("cmd-shift-k", DeleteLine, Some("Editor")),
         KeyBinding::new("ctrl-shift-j", JoinLines, Some("Editor")),
+        KeyBinding::new("ctrl-t", Transpose, Some("Editor")),
+        KeyBinding::new("cmd-enter", InsertLineBelow, Some("Editor")),
+        KeyBinding::new("cmd-shift-enter", InsertLineAbove, Some("Editor")),
         KeyBinding::new("ctrl-z", Undo, Some("Editor")),
         KeyBinding::new("ctrl-shift-z", Redo, Some("Editor")),
         KeyBinding::new("pageup", PageUp, Some("Editor")),
@@ -146,6 +163,9 @@ pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Op
         "editor.duplicateLineDown" => KeyBinding::new(keystroke, DuplicateLineDown, context),
         "editor.deleteLine" => KeyBinding::new(keystroke, DeleteLine, context),
         "editor.joinLines" => KeyBinding::new(keystroke, JoinLines, context),
+        "editor.transpose" => KeyBinding::new(keystroke, Transpose, context),
+        "editor.insertLineBelow" => KeyBinding::new(keystroke, InsertLineBelow, context),
+        "editor.insertLineAbove" => KeyBinding::new(keystroke, InsertLineAbove, context),
         "editor.undo" => KeyBinding::new(keystroke, Undo, context),
         "editor.redo" => KeyBinding::new(keystroke, Redo, context),
         "editor.pageUp" => KeyBinding::new(keystroke, PageUp, context),
@@ -375,16 +395,35 @@ pub fn move_right(buf: &Buffer, sel: &Selection) -> Selection {
     )
 }
 
-/// Move the caret to the start of its line.
-pub fn line_start(buf: &Buffer, sel: &Selection) -> Selection {
-    let head = buf.line_start(sel.primary().head);
-    Selection::new(vec![SelectionRange { anchor: head, head }], 0)
-}
-
 /// Move the caret to the end of its line (before any trailing newline).
 pub fn line_end(buf: &Buffer, sel: &Selection) -> Selection {
     let head = buf.line_end(sel.primary().head);
     Selection::new(vec![SelectionRange { anchor: head, head }], 0)
+}
+
+/// Smart-home (WLE-D10): toggle between the first non-whitespace column and column 0. When the
+/// caret sits anywhere other than the first non-whitespace character it jumps there; when it is
+/// already at the first non-whitespace character it jumps to the true line start (column 0). A line
+/// that is entirely whitespace toggles between its end-of-content and its start.
+pub fn smart_home(buf: &Buffer, sel: &Selection) -> Selection {
+    let head = sel.primary().head;
+    let ls = buf.line_start(head);
+    let le = buf.line_end(head);
+    let line: String = buf.byte_slice(ls..le).chunks().collect();
+    let first_nonws = ls
+        + line
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+    let target = if head == first_nonws { ls } else { first_nonws };
+    Selection::new(
+        vec![SelectionRange {
+            anchor: target,
+            head: target,
+        }],
+        0,
+    )
 }
 
 /// Move the caret one row up (`delta = -1`) or down (`delta = +1`), preserving the **grapheme**
@@ -664,11 +703,14 @@ mod tests {
     }
 
     #[test]
-    fn line_start_moves_to_beginning_of_line() {
-        let b = Buffer::new("hello\nworld");
-        let sel = Selection::cursor(9); // in "world"
-        let next_sel = line_start(&b, &sel);
-        assert_eq!(next_sel.primary().head, 6); // start of "world"
+    fn smart_home_toggles_first_nonws_and_col0() {
+        let b = Buffer::new("    foo");
+        let at_end = Selection::cursor(7);
+        // first press → first non-ws (byte 4)
+        assert_eq!(smart_home(&b, &at_end).primary().head, 4);
+        let at_first = Selection::cursor(4);
+        // already at first non-ws → col 0
+        assert_eq!(smart_home(&b, &at_first).primary().head, 0);
     }
 
     #[test]
