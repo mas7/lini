@@ -493,6 +493,18 @@ pub fn trim_trailing_whitespace(buf: &Buffer) -> Result<Transaction, TextError> 
     Ok(tx)
 }
 
+/// Append a single `\n` at the end of the document iff it is non-empty and does not already end in
+/// a newline. An empty document, or one already newline-terminated, yields an identity (no-op)
+/// transaction the caller skips. Appending at the end does not shift any existing byte offset, so
+/// the selection is left unchanged.
+pub fn insert_final_newline(buf: &Buffer) -> Result<Transaction, TextError> {
+    let len = buf.len_bytes();
+    if len == 0 || buf.text().ends_with('\n') {
+        return Transaction::edit(len, 0..0, "", Origin::Command);
+    }
+    Transaction::edit(len, len..len, "\n", Origin::Command)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -839,6 +851,18 @@ mod tests {
         let b = Buffer::new("a\nb\nc");
         let tx = trim_trailing_whitespace(&b).unwrap();
         assert!(tx.changes.is_identity());
+    }
+
+    #[test]
+    fn final_newline_appends_one() {
+        let mut b = Buffer::new("abc");
+        let tx = insert_final_newline(&b).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "abc\n");
+        // Already terminated → identity (no-op).
+        let b2 = Buffer::new("abc\n");
+        let tx2 = insert_final_newline(&b2).unwrap();
+        assert!(tx2.changes.is_identity());
     }
 
     proptest::proptest! {

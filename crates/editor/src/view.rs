@@ -11,11 +11,11 @@ use crate::element::EditorElement;
 use crate::input::{
     Backspace, Copy, CopyLineDown, CopyLineUp, Cut, DedupLines, DeleteForward, DeleteLine,
     DeleteWordLeft, DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd, DocStart,
-    DuplicateLineDown, DuplicateLineUp, InsertNewline, JoinLines, LineEnd, LineStart, MoveDown,
-    MoveLeft, MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo,
-    ReverseLines, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft,
-    SelectWordRight, SortLinesAsc, SortLinesDesc, Tab, TrimTrailingWhitespace, Undo, WordLeft,
-    WordPartLeft, WordPartRight, WordRight,
+    DuplicateLineDown, DuplicateLineUp, InsertFinalNewline, InsertNewline, JoinLines, LineEnd,
+    LineStart, MoveDown, MoveLeft, MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown,
+    PageUp, Paste, Redo, ReverseLines, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp,
+    SelectWordLeft, SelectWordRight, SortLinesAsc, SortLinesDesc, Tab, TrimTrailingWhitespace,
+    Undo, WordLeft, WordPartLeft, WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -656,6 +656,16 @@ impl EditorView {
         self.edit_with(|b, _| lini_text::trim_trailing_whitespace(b), cx);
     }
 
+    /// Insert Final Newline (palette): ensure the document ends with exactly one trailing newline.
+    fn on_insert_final_newline(
+        &mut self,
+        _: &InsertFinalNewline,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(|b, _| lini_text::insert_final_newline(b), cx);
+    }
+
     /// Move left one grapheme.
     fn on_move_left(&mut self, _: &MoveLeft, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(crate::input::move_left, cx);
@@ -1061,6 +1071,7 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_reverse_lines))
             .on_action(cx.listener(Self::on_dedup_lines))
             .on_action(cx.listener(Self::on_trim_trailing_whitespace))
+            .on_action(cx.listener(Self::on_insert_final_newline))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_move_up))
@@ -1457,6 +1468,20 @@ mod tests {
         });
         vcx.run_until_parked();
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\nb\nc");
+    }
+
+    /// Insert Final Newline is palette-only; exercise the edit pipeline through `edit_with`.
+    #[gpui::test]
+    fn insert_final_newline_via_dispatch(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("abc"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        view.update(vcx, |v, cx| {
+            v.edit_with(|b, _| lini_text::insert_final_newline(b), cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "abc\n");
     }
 
     #[gpui::test]
