@@ -20,6 +20,228 @@ fn line_block(buf: &Buffer, sel: &Selection) -> (usize, usize, usize, usize) {
     (start, end, first, last)
 }
 
+/// Direction for line-wise operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineDir {
+    /// Toward the top of the document.
+    Up,
+    /// Toward the bottom of the document.
+    Down,
+}
+
+/// Concatenated as `first ++ second`, guarantee `first` carries a trailing `\n` so the two stay on
+/// separate lines, moving the sole document terminator to whichever fragment becomes non-final. When
+/// `first` is already terminated the fragments are returned unchanged; otherwise `first` (which had
+/// been the document's unterminated final line) gains a `\n` and `second`'s trailing `\n` is dropped
+/// (it now becomes the document's final line), preserving the total terminator count.
+fn normalize_swap(first: &str, second: &str) -> (String, String) {
+    if first.ends_with('\n') {
+        (first.to_string(), second.to_string())
+    } else {
+        let moved = second.strip_suffix('\n').unwrap_or(second).to_string();
+        (format!("{first}\n"), moved)
+    }
+}
+
+/// Offset the primary selection range by a signed byte `delta`, clamped at 0. Collapses to a single
+/// primary caret/range (line ops act on `primary()` today).
+fn shift_selection(sel: &Selection, delta: isize) -> Selection {
+    let r = sel.primary();
+    let shift = |x: usize| -> usize { (x as isize + delta).max(0) as usize };
+    Selection::new(
+        vec![SelectionRange {
+            anchor: shift(r.anchor),
+            head: shift(r.head),
+        }],
+        0,
+    )
+}
+
+/// Swap the selection's line block with the neighboring row in `dir`. No-op (an identity
+/// transaction) at the boundary: the first line cannot move up, the last cannot move down.
+pub fn move_lines(buf: &Buffer, sel: &Selection, dir: LineDir) -> Result<Transaction, TextError> {
+    let (start, end, first, last) = line_block(buf, sel);
+    let n = buf.len_lines();
+    match dir {
+        LineDir::Up if first == 0 => {
+            Transaction::edit(buf.len_bytes(), start..start, "", Origin::Command)
+        }
+        LineDir::Down if last + 1 >= n => {
+            Transaction::edit(buf.len_bytes(), start..start, "", Origin::Command)
+        }
+        LineDir::Up => {
+            let prev_start = buf.point_to_byte(lini_core::Point {
+                row: first - 1,
+                col: 0,
+            });
+            let block: String = buf.byte_slice(start..end).chunks().collect();
+            let prev: String = buf.byte_slice(prev_start..start).chunks().collect();
+            let (b_body, moved) = normalize_swap(&block, &prev);
+            let mut tx = Transaction::edit(
+                buf.len_bytes(),
+                prev_start..end,
+                &format!("{b_body}{moved}"),
+                Origin::Command,
+            )?;
+            let shift = start - prev_start;
+            tx.selection = Some(shift_selection(sel, -(shift as isize)));
+            Ok(tx)
+        }
+        LineDir::Down => {
+            let next_end = if last + 2 < n {
+                buf.point_to_byte(lini_core::Point {
+                    row: last + 2,
+                    col: 0,
+                })
+            } else {
+                buf.len_bytes()
+            };
+            let block: String = buf.byte_slice(start..end).chunks().collect();
+            let next: String = buf.byte_slice(end..next_end).chunks().collect();
+            let (n_body, moved) = normalize_swap(&next, &block);
+            let mut tx = Transaction::edit(
+                buf.len_bytes(),
+                start..next_end,
+                &format!("{n_body}{moved}"),
+                Origin::Command,
+            )?;
+            let shift = next.len();
+            tx.selection = Some(shift_selection(sel, shift as isize));
+            Ok(tx)
+        }
+    }
+}
+
+/// Duplicate the selection's line block above or below itself. The inserted copy is byte-identical
+/// to the source block; when the block is the document's unterminated final line a `\n` is
+/// synthesized between the two copies so they stay on separate rows (no data-losing concatenation).
+/// For [`LineDir::Down`] the caret rides down onto the lower (original) instance; for
+/// [`LineDir::Up`] it stays on the upper instance.
+pub fn duplicate_lines(
+    buf: &Buffer,
+    sel: &Selection,
+    dir: LineDir,
+) -> Result<Transaction, TextError> {
+    let (start, end, _f, last) = line_block(buf, sel);
+    let mut block: String = buf.byte_slice(start..end).chunks().collect();
+    let final_line = last + 1 >= buf.len_lines();
+    if final_line && !block.ends_with('\n') {
+        block.push('\n'); // synthesize a break between copies
+    }
+    let caret_shift = match dir {
+        LineDir::Up => 0isize,
+        LineDir::Down => block.len() as isize,
+    };
+    let mut tx = Transaction::edit(buf.len_bytes(), start..start, &block, Origin::Command)?;
+    tx.selection = Some(shift_selection(sel, caret_shift));
+    Ok(tx)
+}
+
+/// Copy the selection's line block above or below itself and land the caret on the **new copy** in
+/// `dir` (VS Code "Copy Line Up/Down"). The text edit mirrors [`duplicate_lines`] — the copy is
+/// inserted above the block, and for the document's unterminated final line a `\n` is synthesized
+/// between the two copies so they never concatenate (no data loss) — but the caret is placed
+/// explicitly: for [`LineDir::Up`] it stays on the upper copy (byte offsets unchanged), for
+/// [`LineDir::Down`] it rides down onto the lower copy (shifted past the inserted block).
+pub fn copy_line(buf: &Buffer, sel: &Selection, dir: LineDir) -> Result<Transaction, TextError> {
+    let (start, end, _f, last) = line_block(buf, sel);
+    let mut block: String = buf.byte_slice(start..end).chunks().collect();
+    if last + 1 >= buf.len_lines() && !block.ends_with('\n') {
+        block.push('\n'); // synthesize a break so the copies stay on separate rows
+    }
+    let caret_shift = match dir {
+        LineDir::Up => 0isize, // caret on the upper (newly inserted) copy
+        LineDir::Down => block.len() as isize, // caret rides onto the lower copy
+    };
+    let mut tx = Transaction::edit(buf.len_bytes(), start..start, &block, Origin::Command)?;
+    tx.selection = Some(shift_selection(sel, caret_shift));
+    Ok(tx)
+}
+
+/// Delete the selection's line block. When the block is the document's unterminated final line the
+/// preceding `\n` is consumed too, so no dangling blank line is left behind (the terminator that
+/// separated the block from the line above goes with it). Deleting the sole line clears the buffer
+/// to empty. The caret collapses to the block's start, clamped to the shortened buffer.
+pub fn delete_lines(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let (start, end, _first, last) = line_block(buf, sel);
+    let block: String = buf.byte_slice(start..end).chunks().collect();
+    let final_block = last + 1 >= buf.len_lines();
+    // For the unterminated final block, also swallow the preceding break (if any) so the line
+    // above does not gain a trailing newline it never had.
+    let del_start = if final_block && !block.ends_with('\n') && start > 0 {
+        start - 1
+    } else {
+        start
+    };
+    let new_len = buf.len_bytes() - (end - del_start);
+    let mut tx = Transaction::edit(buf.len_bytes(), del_start..end, "", Origin::Command)?;
+    tx.selection = Some(Selection::cursor(start.min(new_len)));
+    Ok(tx)
+}
+
+/// Join the selection's lines: each interior line terminator over the block is replaced by a single
+/// space, trimming the trailing whitespace of the line above and the leading whitespace of the line
+/// below (so `"foo\n   bar"` becomes `"foo bar"`). A bare caret (collapsed selection), or a selection
+/// that stays within one line, joins the current line with the one **below** it. On the last line —
+/// with no line below to join to — the result is an identity (no-op) transaction.
+///
+/// The terminator that separates the joined block from the rest of the document is preserved (a
+/// `\r` before it survives, keeping CRLF documents intact); the first line's leading indentation and
+/// the last line's trailing content are left untouched, since only whitespace adjacent to a
+/// collapsed interior terminator is trimmed. The caret collapses to the first join boundary.
+pub fn join_lines(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let (start, _end, first, last) = line_block(buf, sel);
+    let n = buf.len_lines();
+    // A single-row block (bare caret or a within-one-line selection) joins with the NEXT line.
+    let last_join = if first == last { first + 1 } else { last };
+    if last_join >= n {
+        // No line below to join to — identity transaction, caret unchanged.
+        return Transaction::edit(buf.len_bytes(), start..start, "", Origin::Command);
+    }
+    let block_end = if last_join + 1 < n {
+        buf.point_to_byte(lini_core::Point {
+            row: last_join + 1,
+            col: 0,
+        })
+    } else {
+        buf.len_bytes()
+    };
+    let block: String = buf.byte_slice(start..block_end).chunks().collect();
+    // A trailing terminator separates the joined block from the rest of the doc — preserve it.
+    let trailing_nl = block.ends_with('\n');
+    let content = if trailing_nl {
+        &block[..block.len() - 1]
+    } else {
+        &block[..]
+    };
+    let segs: Vec<&str> = content.split('\n').collect();
+    let count = segs.len();
+    let mut out = String::with_capacity(content.len());
+    let mut caret = start;
+    for (i, seg) in segs.iter().enumerate() {
+        // Trim leading ws for a right-of-terminator segment, trailing ws for a left-of-terminator one.
+        let mut s: &str = seg;
+        if i > 0 {
+            s = s.trim_start();
+        }
+        if i + 1 < count {
+            s = s.trim_end();
+        }
+        if i > 0 {
+            out.push(' ');
+        } else {
+            caret = start + s.len(); // caret lands at the first join boundary
+        }
+        out.push_str(s);
+    }
+    if trailing_nl {
+        out.push('\n');
+    }
+    let mut tx = Transaction::edit(buf.len_bytes(), start..block_end, &out, Origin::Command)?;
+    tx.selection = Some(Selection::cursor(caret));
+    Ok(tx)
+}
+
 /// Indent every line the selection touches by one unit.
 pub fn indent_lines(
     buf: &Buffer,
@@ -231,6 +453,201 @@ mod tests {
     }
 
     #[test]
+    fn move_line_down_swaps_with_next() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(0); // row 0 ("a")
+        let tx = move_lines(&b, &sel, LineDir::Down).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "b\na\nc");
+    }
+
+    #[test]
+    fn move_line_up_at_top_is_noop() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(0); // row 0, cannot move up
+        let tx = move_lines(&b, &sel, LineDir::Up).unwrap();
+        assert!(tx.changes.is_identity());
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn move_line_down_at_bottom_is_noop() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(4); // row 2 ("c"), cannot move down
+        let tx = move_lines(&b, &sel, LineDir::Down).unwrap();
+        assert!(tx.changes.is_identity());
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn move_line_up_swaps_with_prev() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(2); // row 1 ("b")
+        let tx = move_lines(&b, &sel, LineDir::Up).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "b\na\nc");
+    }
+
+    #[test]
+    fn move_last_line_up_preserves_terminators() {
+        // Row 2 ("c") has no trailing newline; moving it up must keep exactly one internal break.
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(4); // row 2 ("c")
+        let tx = move_lines(&b, &sel, LineDir::Up).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nc\nb");
+    }
+
+    #[test]
+    fn move_penultimate_line_down_preserves_terminators() {
+        // Row 1 ("b") moved down past the unterminated final row ("c").
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(2); // row 1 ("b")
+        let tx = move_lines(&b, &sel, LineDir::Down).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nc\nb");
+    }
+
+    #[test]
+    fn duplicate_line_down_copies_block() {
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(0);
+        let tx = duplicate_lines(&b, &sel, LineDir::Down).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\na\nb");
+    }
+
+    #[test]
+    fn duplicate_line_up_copies_block() {
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(0); // row 0 ("a")
+        let tx = duplicate_lines(&b, &sel, LineDir::Up).unwrap();
+        b.apply(tx).unwrap();
+        // The copy lands above; the caret stays on the upper instance (offset 0).
+        assert_eq!(b.text(), "a\na\nb");
+    }
+
+    #[test]
+    fn duplicate_last_line_without_newline_keeps_a_break() {
+        // Row 1 ("b") is the unterminated final line; duplicating must synthesize one break so
+        // the two copies stay on separate lines (no data-losing concatenation into "bb").
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(2); // row 1 ("b")
+        let tx = duplicate_lines(&b, &sel, LineDir::Down).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb\nb");
+    }
+
+    #[test]
+    fn copy_line_up_moves_caret_to_copy() {
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(0); // row 0 ("a")
+        let tx = copy_line(&b, &sel, LineDir::Up).unwrap();
+        // The caret head sits on the UPPER copy (byte 0, within the newly inserted "a\n").
+        assert_eq!(tx.selection.as_ref().unwrap().primary().head, 0);
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\na\nb");
+    }
+
+    #[test]
+    fn copy_line_down_moves_caret_to_lower_copy() {
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(0); // row 0 ("a")
+        let tx = copy_line(&b, &sel, LineDir::Down).unwrap();
+        // The caret rides down onto the LOWER copy (byte 2, start of the shifted-down "a").
+        assert_eq!(tx.selection.as_ref().unwrap().primary().head, 2);
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\na\nb");
+    }
+
+    #[test]
+    fn copy_line_last_line_without_newline_keeps_a_break() {
+        // Row 1 ("b") is the unterminated final line; copying it must synthesize one break so the
+        // two copies stay on separate lines (no data-losing concatenation into "bb").
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(2); // row 1 ("b")
+        let tx = copy_line(&b, &sel, LineDir::Down).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb\nb");
+    }
+
+    #[test]
+    fn join_collapses_break_to_single_space() {
+        let mut b = Buffer::new("foo\n   bar");
+        let sel = Selection::new(
+            vec![SelectionRange {
+                anchor: 0,
+                head: 10,
+            }],
+            0,
+        );
+        let tx = join_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "foo bar");
+    }
+
+    #[test]
+    fn join_bare_caret_joins_current_and_next() {
+        let mut b = Buffer::new("foo\nbar\nbaz");
+        let sel = Selection::cursor(0); // collapsed on row 0
+        let tx = join_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        // Only row 0 and row 1 join; row 2 ("baz") is untouched.
+        assert_eq!(b.text(), "foo bar\nbaz");
+    }
+
+    #[test]
+    fn join_on_last_line_is_noop() {
+        // Row 1 ("b") is the last line — no line below to join to → identity transaction.
+        let mut b = Buffer::new("a\nb");
+        let sel = Selection::cursor(2); // row 1 ("b")
+        let tx = join_lines(&b, &sel).unwrap();
+        assert!(tx.changes.is_identity());
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb");
+    }
+
+    #[test]
+    fn join_multi_line_selection_collapses_all_breaks() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::new(vec![SelectionRange { anchor: 0, head: 5 }], 0);
+        let tx = join_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a b c");
+    }
+
+    #[test]
+    fn delete_line_removes_the_block() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(2); // row 1 ("b")
+        let tx = delete_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nc");
+    }
+
+    #[test]
+    fn delete_last_line_consumes_preceding_break() {
+        // Row 2 ("c") is the unterminated final line; deleting it must also swallow the preceding
+        // `\n` so no dangling blank line remains (result stays a clean two-line document).
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::cursor(4); // row 2 ("c")
+        let tx = delete_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a\nb");
+    }
+
+    #[test]
+    fn delete_only_line_clears_to_empty() {
+        let mut b = Buffer::new("abc");
+        let sel = Selection::cursor(1);
+        let tx = delete_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "");
+    }
+
+    #[test]
     fn newline_continues_indent_and_opens_block() {
         let mut b = Buffer::new("    foo {");
         let sel = Selection::cursor(9); // end of line, right of '{'
@@ -271,6 +688,79 @@ mod tests {
             let tx = outdent_lines(&b, &whole2, tab_width).unwrap();
             b.apply(tx).unwrap();
             proptest::prop_assert_eq!(b.text(), original);
+        }
+
+        /// Oracle: moving a single line up/down is the same as swapping it with its neighbor in a
+        /// `Vec<String>` of the document's lines, then re-joining with `\n`. No-op at the boundary.
+        #[test]
+        fn move_line_matches_vec_swap_oracle(
+            lines in proptest::collection::vec("[a-z]{1,4}", 1..7),
+            row in 0usize..7,
+            down in proptest::bool::ANY,
+        ) {
+            let original = lines.join("\n");
+            let row = row % lines.len();
+            let mut b = Buffer::new(&original);
+            // Caret at the start of `row`.
+            let caret = b.point_to_byte(lini_core::Point { row, col: 0 });
+            let sel = Selection::cursor(caret);
+            let dir = if down { LineDir::Down } else { LineDir::Up };
+            let tx = move_lines(&b, &sel, dir).unwrap();
+            b.apply(tx).unwrap();
+
+            // Independent Vec<String> oracle.
+            let mut oracle = lines.clone();
+            let boundary = if down { row + 1 >= oracle.len() } else { row == 0 };
+            if !boundary {
+                let other = if down { row + 1 } else { row - 1 };
+                oracle.swap(row, other);
+            }
+            proptest::prop_assert_eq!(b.text(), oracle.join("\n"));
+        }
+
+        /// Oracle: duplicating a single line is the same as cloning that entry in a `Vec<String>`
+        /// of the document's lines (inserting the copy at the same index) then re-joining with `\n`.
+        /// The resulting text is identical for both directions; only the caret differs.
+        #[test]
+        fn duplicate_line_matches_vec_clone_oracle(
+            lines in proptest::collection::vec("[a-z]{1,4}", 1..7),
+            row in 0usize..7,
+            down in proptest::bool::ANY,
+        ) {
+            let original = lines.join("\n");
+            let row = row % lines.len();
+            let mut b = Buffer::new(&original);
+            let caret = b.point_to_byte(lini_core::Point { row, col: 0 });
+            let sel = Selection::cursor(caret);
+            let dir = if down { LineDir::Down } else { LineDir::Up };
+            let tx = duplicate_lines(&b, &sel, dir).unwrap();
+            b.apply(tx).unwrap();
+
+            // Independent Vec<String> oracle: clone the entry at `row`.
+            let mut oracle = lines.clone();
+            oracle.insert(row, lines[row].clone());
+            proptest::prop_assert_eq!(b.text(), oracle.join("\n"));
+        }
+
+        /// Oracle: deleting a single line is the same as removing that entry from a `Vec<String>`
+        /// of the document's lines, then re-joining with `\n`. Deleting the sole line yields "".
+        #[test]
+        fn delete_line_matches_vec_remove_oracle(
+            lines in proptest::collection::vec("[a-z]{1,4}", 1..7),
+            row in 0usize..7,
+        ) {
+            let original = lines.join("\n");
+            let row = row % lines.len();
+            let mut b = Buffer::new(&original);
+            let caret = b.point_to_byte(lini_core::Point { row, col: 0 });
+            let sel = Selection::cursor(caret);
+            let tx = delete_lines(&b, &sel).unwrap();
+            b.apply(tx).unwrap();
+
+            // Independent Vec<String> oracle: drop the entry at `row`.
+            let mut oracle = lines.clone();
+            oracle.remove(row);
+            proptest::prop_assert_eq!(b.text(), oracle.join("\n"));
         }
 
         /// Oracle: the inserted line's leading whitespace equals the source line's leading

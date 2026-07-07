@@ -9,11 +9,12 @@ use std::rc::Rc;
 use crate::document::Document;
 use crate::element::EditorElement;
 use crate::input::{
-    Backspace, Copy, Cut, DeleteForward, DeleteWordLeft, DeleteWordPartLeft, DeleteWordPartRight,
-    DeleteWordRight, DocEnd, DocStart, InsertNewline, LineEnd, LineStart, MoveDown, MoveLeft,
-    MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo, SelectAll, SelectDown, SelectLeft,
-    SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Tab, Undo, WordLeft, WordPartLeft,
-    WordPartRight, WordRight,
+    Backspace, Copy, CopyLineDown, CopyLineUp, Cut, DeleteForward, DeleteLine, DeleteWordLeft,
+    DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd, DocStart, DuplicateLineDown,
+    DuplicateLineUp, InsertNewline, JoinLines, LineEnd, LineStart, MoveDown, MoveLeft,
+    MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo, SelectAll,
+    SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft, SelectWordRight, Tab, Undo,
+    WordLeft, WordPartLeft, WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -535,6 +536,85 @@ impl EditorView {
         );
     }
 
+    /// Alt-Up: swap the selection's line block with the row above (no-op at the top).
+    fn on_move_line_up(&mut self, _: &MoveLineUp, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(
+            |buf, sel| lini_text::move_lines(buf, sel, lini_text::LineDir::Up),
+            cx,
+        );
+    }
+
+    /// Alt-Down: swap the selection's line block with the row below (no-op at the bottom).
+    fn on_move_line_down(
+        &mut self,
+        _: &MoveLineDown,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(
+            |buf, sel| lini_text::move_lines(buf, sel, lini_text::LineDir::Down),
+            cx,
+        );
+    }
+
+    /// Shift-Alt-Up: duplicate the selection's line block, caret staying on the upper copy.
+    fn on_duplicate_line_up(
+        &mut self,
+        _: &DuplicateLineUp,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(
+            |buf, sel| lini_text::duplicate_lines(buf, sel, lini_text::LineDir::Up),
+            cx,
+        );
+    }
+
+    /// Shift-Alt-Down: duplicate the selection's line block, caret riding onto the lower copy.
+    fn on_duplicate_line_down(
+        &mut self,
+        _: &DuplicateLineDown,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(
+            |buf, sel| lini_text::duplicate_lines(buf, sel, lini_text::LineDir::Down),
+            cx,
+        );
+    }
+
+    /// Cmd-Shift-K: delete the selection's line block (the final line drops its preceding break).
+    fn on_delete_line(&mut self, _: &DeleteLine, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(lini_text::delete_lines, cx);
+    }
+
+    /// Copy Line Up (palette): duplicate the selection's line block, caret landing on the upper copy.
+    fn on_copy_line_up(&mut self, _: &CopyLineUp, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(
+            |buf, sel| lini_text::copy_line(buf, sel, lini_text::LineDir::Up),
+            cx,
+        );
+    }
+
+    /// Copy Line Down (palette): duplicate the selection's line block, caret landing on the lower copy.
+    fn on_copy_line_down(
+        &mut self,
+        _: &CopyLineDown,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_with(
+            |buf, sel| lini_text::copy_line(buf, sel, lini_text::LineDir::Down),
+            cx,
+        );
+    }
+
+    /// Ctrl-Shift-J: join the selection's lines (or the current line with the next) into one,
+    /// collapsing each interior break to a single space.
+    fn on_join_lines(&mut self, _: &JoinLines, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(lini_text::join_lines, cx);
+    }
+
     /// Move left one grapheme.
     fn on_move_left(&mut self, _: &MoveLeft, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(crate::input::move_left, cx);
@@ -927,6 +1007,14 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_insert_newline))
             .on_action(cx.listener(Self::on_tab))
             .on_action(cx.listener(Self::on_outdent))
+            .on_action(cx.listener(Self::on_move_line_up))
+            .on_action(cx.listener(Self::on_move_line_down))
+            .on_action(cx.listener(Self::on_duplicate_line_up))
+            .on_action(cx.listener(Self::on_duplicate_line_down))
+            .on_action(cx.listener(Self::on_delete_line))
+            .on_action(cx.listener(Self::on_copy_line_up))
+            .on_action(cx.listener(Self::on_copy_line_down))
+            .on_action(cx.listener(Self::on_join_lines))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_move_up))
@@ -1178,6 +1266,77 @@ mod tests {
             doc.read_with(vcx, |d, _| d.snapshot().text()),
             "    ab\n    "
         );
+    }
+
+    #[gpui::test]
+    fn move_line_down_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("a\nb\nc"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(0))); // row 0
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("alt-down");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "b\na\nc");
+    }
+
+    #[gpui::test]
+    fn duplicate_line_down_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("a\nb"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(0))); // row 0
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("shift-alt-down");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\na\nb");
+    }
+
+    #[gpui::test]
+    fn delete_line_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("a\nb\nc"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(2))); // row 1 ("b")
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-shift-k");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\nc");
+    }
+
+    /// Copy Line Up is palette-only (no keybinding), so exercise the edit pipeline directly through
+    /// `edit_with` (the same call the `on_copy_line_up` handler makes) and assert the buffer changed.
+    #[gpui::test]
+    fn copy_line_up_via_dispatch(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("a\nb"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(0))); // row 0 ("a")
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        view.update(vcx, |v, cx| {
+            v.edit_with(
+                |buf, sel| lini_text::copy_line(buf, sel, lini_text::LineDir::Up),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "a\na\nb");
+    }
+
+    #[gpui::test]
+    fn join_lines_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("foo\nbar"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(0))); // row 0, collapsed
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("ctrl-shift-j");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "foo bar");
     }
 
     #[gpui::test]
