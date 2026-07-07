@@ -405,6 +405,33 @@ pub fn sort_lines(
     Ok(tx)
 }
 
+/// Reverse the order of the selection's lines. Uses the same split/rejoin convention as
+/// [`sort_lines`]: the block's trailing-terminator state is preserved so an unterminated final line
+/// stays unterminated. The primary selection is re-anchored over the rewritten block.
+pub fn reverse_lines(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let (start, end, _f, _l) = line_block(buf, sel);
+    let block: String = buf.byte_slice(start..end).chunks().collect();
+    let trailing_nl = block.ends_with('\n');
+    let mut rows: Vec<&str> = block.split('\n').collect();
+    if trailing_nl {
+        rows.pop();
+    }
+    rows.reverse();
+    let mut out = rows.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    let mut tx = Transaction::edit(buf.len_bytes(), start..end, &out, Origin::Command)?;
+    tx.selection = Some(Selection::new(
+        vec![SelectionRange {
+            anchor: start,
+            head: start + out.len(),
+        }],
+        0,
+    ));
+    Ok(tx)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -706,6 +733,21 @@ mod tests {
         let tx = sort_lines(&b, &sel, true).unwrap();
         b.apply(tx).unwrap();
         assert_eq!(b.text(), "apple\nbanana\ncherry");
+    }
+
+    #[test]
+    fn reverse_lines_flips_order() {
+        let mut b = Buffer::new("a\nb\nc");
+        let sel = Selection::new(
+            vec![SelectionRange {
+                anchor: 0,
+                head: b.len_bytes(),
+            }],
+            0,
+        );
+        let tx = reverse_lines(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "c\nb\na");
     }
 
     proptest::proptest! {

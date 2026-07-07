@@ -45,6 +45,7 @@ actions!(
         JoinLines,
         SortLinesAsc,
         SortLinesDesc,
+        ReverseLines,
         Undo,
         Redo,
         PageUp,
