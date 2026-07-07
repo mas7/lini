@@ -38,6 +38,46 @@ pub fn indent_config(lang: LanguageId) -> IndentConfig {
     }
 }
 
+/// Line/block comment delimiters for a language. `line` is the single-line prefix (e.g. `//`);
+/// `block` is the `(open, close)` pair for a wrapped block comment (e.g. `("/*", "*/")`). Either
+/// may be `None` when the language lacks that comment form (CSS has no line comment; JSON/Markdown
+/// have neither).
+#[derive(Debug, Clone, Copy)]
+pub struct CommentConfig {
+    /// The line-comment prefix (e.g. `//`), or `None` when the language has no line comment.
+    pub line: Option<&'static str>,
+    /// The `(open, close)` block-comment pair, or `None` when the language has no block comment.
+    pub block: Option<(&'static str, &'static str)>,
+}
+
+/// The comment delimiters for `lang`. The curly-brace family shares `//` + `/* */`; Python uses
+/// `#`; CSS/HTML are block-only; JSON/Markdown have no comment syntax.
+pub fn comment_config(lang: LanguageId) -> CommentConfig {
+    use LanguageId::*;
+    match lang {
+        Rust | JavaScript | TypeScript | Tsx | Go | C | Php => CommentConfig {
+            line: Some("//"),
+            block: Some(("/*", "*/")),
+        },
+        Python => CommentConfig {
+            line: Some("#"),
+            block: None,
+        },
+        Css => CommentConfig {
+            line: None,
+            block: Some(("/*", "*/")),
+        },
+        Html => CommentConfig {
+            line: None,
+            block: Some(("<!--", "-->")),
+        },
+        Json | Markdown => CommentConfig {
+            line: None,
+            block: None,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -56,6 +96,13 @@ mod tests {
         assert!(c.use_spaces);
         assert!(c.colon_blocks);
         assert_eq!(c.tab_width, 4);
+    }
+
+    #[test]
+    fn comment_tokens_per_language() {
+        assert_eq!(comment_config(LanguageId::Rust).line, Some("//"));
+        assert_eq!(comment_config(LanguageId::Python).line, Some("#"));
+        assert_eq!(comment_config(LanguageId::Css).block, Some(("/*", "*/")));
     }
 
     #[test]
