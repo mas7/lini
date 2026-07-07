@@ -15,8 +15,8 @@ use crate::input::{
     LineEnd, LineStart, LowerCase, MoveDown, MoveLeft, MoveLineDown, MoveLineUp, MoveRight, MoveUp,
     Outdent, PageDown, PageUp, Paste, Redo, ReverseLines, SelectAll, SelectDown, SelectLeft,
     SelectRight, SelectUp, SelectWordLeft, SelectWordRight, SnakeCase, SortLinesAsc, SortLinesDesc,
-    Tab, TitleCase, TrimTrailingWhitespace, Undo, UpperCase, WordLeft, WordPartLeft, WordPartRight,
-    WordRight,
+    Tab, TitleCase, Transpose, TrimTrailingWhitespace, Undo, UpperCase, WordLeft, WordPartLeft,
+    WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -707,6 +707,11 @@ impl EditorView {
         );
     }
 
+    /// Ctrl-T: transpose the two graphemes on either side of the caret.
+    fn on_transpose(&mut self, _: &Transpose, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_with(lini_text::transpose, cx);
+    }
+
     /// Move left one grapheme.
     fn on_move_left(&mut self, _: &MoveLeft, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(crate::input::move_left, cx);
@@ -1118,6 +1123,7 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_title_case))
             .on_action(cx.listener(Self::on_snake_case))
             .on_action(cx.listener(Self::on_camel_case))
+            .on_action(cx.listener(Self::on_transpose))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_move_up))
@@ -1546,6 +1552,20 @@ mod tests {
         });
         vcx.run_until_parked();
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "FOOBAR");
+    }
+
+    /// Transpose is keybound to ctrl-t: pressing it swaps the two graphemes around the caret.
+    #[gpui::test]
+    fn transpose_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("ab"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(1)));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("ctrl-t");
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "ba");
     }
 
     #[gpui::test]

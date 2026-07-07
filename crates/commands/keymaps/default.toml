@@ -219,6 +219,11 @@ command = "editor.joinLines"
 when = "editorFocused"
 
 [[binding]]
+key = "ctrl-t"
+command = "editor.transpose"
+when = "editorFocused"
+
+[[binding]]
 key = "ctrl-z"
 command = "editor.undo"
 when = "editorFocused"

@@ -622,6 +622,25 @@ pub fn transform_case(
     Ok(tx)
 }
 
+/// Transpose the two graphemes on either side of the caret (`ab|` with the caret between them
+/// becomes `ba` with the caret after both). A no-op (identity transaction) at the document start or
+/// end, where there is no grapheme on one side to swap. Grapheme-aware, so multibyte clusters swap
+/// whole. The caret lands just past the swapped pair.
+pub fn transpose(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
+    let hi = sel.primary().head;
+    let len = buf.len_bytes();
+    if hi == 0 || hi >= len {
+        return Transaction::edit(len, 0..0, "", Origin::Command);
+    }
+    let lo = buf.prev_grapheme_boundary(hi);
+    let nx = buf.next_grapheme_boundary(hi);
+    let before: String = buf.byte_slice(lo..hi).chunks().collect();
+    let after: String = buf.byte_slice(hi..nx).chunks().collect();
+    let mut tx = Transaction::edit(len, lo..nx, &format!("{after}{before}"), Origin::Command)?;
+    tx.selection = Some(Selection::cursor(nx));
+    Ok(tx)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -994,6 +1013,29 @@ mod tests {
         let cam = transform_case(&b2, &sel2, CaseKind::Camel).unwrap();
         b2.apply(cam).unwrap();
         assert_eq!(b2.text(), "fooBar");
+    }
+
+    #[test]
+    fn transpose_swaps_graphemes() {
+        let mut b = Buffer::new("ab");
+        let sel = Selection::cursor(1);
+        let tx = transpose(&b, &sel).unwrap();
+        assert_eq!(tx.selection.as_ref().unwrap().primary().head, 2);
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "ba");
+    }
+
+    #[test]
+    fn transpose_at_doc_bounds_is_noop() {
+        let b = Buffer::new("ab");
+        assert!(transpose(&b, &Selection::cursor(0))
+            .unwrap()
+            .changes
+            .is_identity());
+        assert!(transpose(&b, &Selection::cursor(2))
+            .unwrap()
+            .changes
+            .is_identity());
     }
 
     proptest::proptest! {
