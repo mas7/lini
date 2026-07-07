@@ -15,8 +15,9 @@ use crate::input::{
     InsertLineBelow, InsertNewline, JoinLines, LineEnd, LineStart, LowerCase, MoveDown, MoveLeft,
     MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo,
     ReverseLines, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft,
-    SelectWordRight, SnakeCase, SortLinesAsc, SortLinesDesc, Tab, TitleCase, Transpose,
-    TrimTrailingWhitespace, Undo, UpperCase, WordLeft, WordPartLeft, WordPartRight, WordRight,
+    SelectWordRight, SnakeCase, SortLinesAsc, SortLinesDesc, Tab, TitleCase, ToggleBlockComment,
+    ToggleLineComment, Transpose, TrimTrailingWhitespace, Undo, UpperCase, WordLeft, WordPartLeft,
+    WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -79,6 +80,11 @@ pub struct EditorView {
     /// Tab/Shift-Tab and auto-indent. Derived from the language in [`Self::with_language`]; defaults
     /// (4-space soft tabs) in plain-text mode.
     indent_cfg: lini_syntax::IndentConfig,
+    /// Resolved line/block comment delimiters for this view's language, driving the toggle-comment
+    /// actions. Derived from the language in [`Self::with_language`]; both fields are `None` in
+    /// plain-text mode (or for a language with no comment syntax), which makes the toggle actions
+    /// build an identity transaction that [`Self::edit_with`] skips.
+    comment: lini_syntax::CommentConfig,
     /// Buffer-local find-bar match highlights (byte ranges), painted behind the text by the element
     /// through the same per-visible-row quad path as the selection highlight (spec §3.5 decoration
     /// path). Empty when the find bar is closed or has no matches. Driven by the pane's `FindView`.
@@ -123,6 +129,13 @@ impl EditorView {
         .detach();
         let theme = Rc::new(theme);
         let indent_cfg = language.map(lini_syntax::indent_config).unwrap_or_default();
+        let comment =
+            language
+                .map(lini_syntax::comment_config)
+                .unwrap_or(lini_syntax::CommentConfig {
+                    line: None,
+                    block: None,
+                });
         let syntax = language.and_then(|l| match EditorSyntax::new(l, &theme) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -140,6 +153,7 @@ impl EditorView {
             syntax,
             theme,
             indent_cfg,
+            comment,
             find_highlights: Vec::new(),
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
@@ -740,6 +754,54 @@ impl EditorView {
         );
     }
 
+    /// Cmd-/: toggle a line comment over the touched lines. Prefers the language's line-comment
+    /// token, falling back to its block delimiters (e.g. CSS, which has no line comment); with no
+    /// comment syntax at all it builds an identity tx so [`Self::edit_with`] skips it.
+    fn on_toggle_line_comment(
+        &mut self,
+        _: &ToggleLineComment,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.comment;
+        self.edit_with(
+            move |buf, sel| {
+                if let Some(line) = cfg.line {
+                    lini_text::toggle_line_comment(buf, sel, line)
+                } else if let Some((open, close)) = cfg.block {
+                    lini_text::toggle_block_comment(buf, sel, open, close)
+                } else {
+                    Transaction::edit(buf.len_bytes(), 0..0, "", lini_text::Origin::Command)
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Shift-Alt-A: toggle a block comment around the selection (a bare caret wraps the current
+    /// line). Prefers the language's block delimiters, falling back to its line token (e.g. Python,
+    /// which has no block comment); with no comment syntax it builds an identity tx that is skipped.
+    fn on_toggle_block_comment(
+        &mut self,
+        _: &ToggleBlockComment,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.comment;
+        self.edit_with(
+            move |buf, sel| {
+                if let Some((open, close)) = cfg.block {
+                    lini_text::toggle_block_comment(buf, sel, open, close)
+                } else if let Some(line) = cfg.line {
+                    lini_text::toggle_line_comment(buf, sel, line)
+                } else {
+                    Transaction::edit(buf.len_bytes(), 0..0, "", lini_text::Origin::Command)
+                }
+            },
+            cx,
+        );
+    }
+
     /// Move left one grapheme.
     fn on_move_left(&mut self, _: &MoveLeft, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(crate::input::move_left, cx);
@@ -1154,6 +1216,8 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_transpose))
             .on_action(cx.listener(Self::on_insert_line_below))
             .on_action(cx.listener(Self::on_insert_line_above))
+            .on_action(cx.listener(Self::on_toggle_line_comment))
+            .on_action(cx.listener(Self::on_toggle_block_comment))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_move_up))
@@ -1624,6 +1688,32 @@ mod tests {
         vcx.simulate_keystrokes("cmd-shift-enter");
         vcx.run_until_parked();
         assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "  \n  foo");
+    }
+
+    /// Toggle Line Comment is keybound to cmd-/: on a Rust doc it prefixes the line with `// `.
+    #[gpui::test]
+    fn toggle_line_comment_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("foo"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(0)));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-/");
+        vcx.run_until_parked();
+        assert!(
+            doc.read_with(vcx, |d, _| d.snapshot().text())
+                .starts_with("// "),
+            "cmd-/ on a Rust doc should prefix the line with `// `"
+        );
     }
 
     #[gpui::test]

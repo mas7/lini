@@ -789,6 +789,43 @@ pub fn toggle_line_comment(
     Ok(tx)
 }
 
+/// Toggle a block comment around the selection (VS Code ⇧⌥A). A bare caret (collapsed selection)
+/// wraps the caret's whole line (content only, before any terminator). When the target span is
+/// already exactly `open`..`close`-wrapped the delimiters are stripped; otherwise the span is
+/// wrapped with `open` before and `close` after. One contiguous `Buffer::apply` rewrites the span,
+/// and the primary selection is re-anchored over the result.
+pub fn toggle_block_comment(
+    buf: &Buffer,
+    sel: &Selection,
+    open: &str,
+    close: &str,
+) -> Result<Transaction, TextError> {
+    let r = sel.primary();
+    let (mut lo, mut hi) = (r.anchor.min(r.head), r.anchor.max(r.head));
+    if lo == hi {
+        // A bare caret wraps the current line's content (before its terminator).
+        lo = buf.line_start(r.head);
+        hi = buf.line_end(r.head);
+    }
+    let span: String = buf.byte_slice(lo..hi).chunks().collect();
+    let wrapped =
+        span.len() >= open.len() + close.len() && span.starts_with(open) && span.ends_with(close);
+    let out = if wrapped {
+        span[open.len()..span.len() - close.len()].to_string()
+    } else {
+        format!("{open}{span}{close}")
+    };
+    let mut tx = Transaction::edit(buf.len_bytes(), lo..hi, &out, Origin::Command)?;
+    tx.selection = Some(Selection::new(
+        vec![SelectionRange {
+            anchor: lo,
+            head: lo + out.len(),
+        }],
+        0,
+    ));
+    Ok(tx)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1229,6 +1266,25 @@ mod tests {
         let off = toggle_line_comment(&b, &sel2, "//").unwrap();
         b.apply(off).unwrap();
         assert_eq!(b.text(), "  foo\n  bar");
+    }
+
+    #[test]
+    fn toggle_block_comment_wraps_and_unwraps() {
+        let mut b = Buffer::new("foo");
+        let sel = Selection::new(vec![SelectionRange { anchor: 0, head: 3 }], 0);
+        let on = toggle_block_comment(&b, &sel, "/*", "*/").unwrap();
+        b.apply(on).unwrap();
+        assert_eq!(b.text(), "/*foo*/");
+        let sel2 = Selection::new(
+            vec![SelectionRange {
+                anchor: 0,
+                head: b.len_bytes(),
+            }],
+            0,
+        );
+        let off = toggle_block_comment(&b, &sel2, "/*", "*/").unwrap();
+        b.apply(off).unwrap();
+        assert_eq!(b.text(), "foo");
     }
 
     proptest::proptest! {
