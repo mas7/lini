@@ -184,6 +184,12 @@ fn main() {
         }
     };
 
+    // Test hook: when `LINI_TEST_NOACTIVATE` is set, open the window UNFOCUSED and skip the
+    // app-level `activate`, so an automated harness can launch + drive lini (via events posted to
+    // its PID) and screenshot its window without stealing the user's focus or foregrounding lini.
+    // No effect on a normal launch.
+    let no_activate = std::env::var_os("LINI_TEST_NOACTIVATE").is_some();
+
     application().run(move |cx: &mut App| {
         // Register the full composed keymap exactly once, before any window opens.
         // The user layer (if any) is appended after the bundled default (last-layer-wins).
@@ -218,6 +224,9 @@ fn main() {
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // `focus: false` under the test hook opens the window without making it key, so it
+                // never steals focus (still `show`n, so the harness can capture it by window id).
+                focus: !no_activate,
                 ..Default::default()
             },
             {
@@ -334,7 +343,10 @@ fn main() {
             }
         }
 
-        cx.activate(true);
+        // Skip foregrounding lini under the test hook (see `no_activate` above).
+        if !no_activate {
+            cx.activate(true);
+        }
     });
 }
 
