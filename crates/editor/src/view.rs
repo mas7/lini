@@ -738,9 +738,9 @@ impl EditorView {
         );
     }
 
-    /// Move to start of line.
+    /// Home: smart-home — toggle between the first non-whitespace column and column 0.
     fn on_line_start(&mut self, _: &LineStart, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(crate::input::line_start, cx);
+        self.move_selection(crate::input::smart_home, cx);
     }
 
     /// Move to end of line.
@@ -1706,6 +1706,32 @@ mod tests {
             doc.read_with(vcx, |d, _| d.selection().primary().head),
             0,
             "home should be at line start"
+        );
+    }
+
+    /// Smart-home via the existing `home` binding: the first press lands on the first non-ws
+    /// column, a second press toggles to column 0.
+    #[gpui::test]
+    fn home_smart_via_dispatch(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let doc = cx.new(|_cx| Document::from_str("    foo"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(7)));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("home");
+        vcx.run_until_parked();
+        assert_eq!(
+            doc.read_with(vcx, |d, _| d.selection().primary().head),
+            4,
+            "first home press lands on the first non-ws column"
+        );
+        vcx.simulate_keystrokes("home");
+        vcx.run_until_parked();
+        assert_eq!(
+            doc.read_with(vcx, |d, _| d.selection().primary().head),
+            0,
+            "second home press toggles to column 0"
         );
     }
 

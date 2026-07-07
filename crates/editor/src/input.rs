@@ -389,16 +389,35 @@ pub fn move_right(buf: &Buffer, sel: &Selection) -> Selection {
     )
 }
 
-/// Move the caret to the start of its line.
-pub fn line_start(buf: &Buffer, sel: &Selection) -> Selection {
-    let head = buf.line_start(sel.primary().head);
-    Selection::new(vec![SelectionRange { anchor: head, head }], 0)
-}
-
 /// Move the caret to the end of its line (before any trailing newline).
 pub fn line_end(buf: &Buffer, sel: &Selection) -> Selection {
     let head = buf.line_end(sel.primary().head);
     Selection::new(vec![SelectionRange { anchor: head, head }], 0)
+}
+
+/// Smart-home (WLE-D10): toggle between the first non-whitespace column and column 0. When the
+/// caret sits anywhere other than the first non-whitespace character it jumps there; when it is
+/// already at the first non-whitespace character it jumps to the true line start (column 0). A line
+/// that is entirely whitespace toggles between its end-of-content and its start.
+pub fn smart_home(buf: &Buffer, sel: &Selection) -> Selection {
+    let head = sel.primary().head;
+    let ls = buf.line_start(head);
+    let le = buf.line_end(head);
+    let line: String = buf.byte_slice(ls..le).chunks().collect();
+    let first_nonws = ls
+        + line
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+    let target = if head == first_nonws { ls } else { first_nonws };
+    Selection::new(
+        vec![SelectionRange {
+            anchor: target,
+            head: target,
+        }],
+        0,
+    )
 }
 
 /// Move the caret one row up (`delta = -1`) or down (`delta = +1`), preserving the **grapheme**
@@ -678,11 +697,14 @@ mod tests {
     }
 
     #[test]
-    fn line_start_moves_to_beginning_of_line() {
-        let b = Buffer::new("hello\nworld");
-        let sel = Selection::cursor(9); // in "world"
-        let next_sel = line_start(&b, &sel);
-        assert_eq!(next_sel.primary().head, 6); // start of "world"
+    fn smart_home_toggles_first_nonws_and_col0() {
+        let b = Buffer::new("    foo");
+        let at_end = Selection::cursor(7);
+        // first press → first non-ws (byte 4)
+        assert_eq!(smart_home(&b, &at_end).primary().head, 4);
+        let at_first = Selection::cursor(4);
+        // already at first non-ws → col 0
+        assert_eq!(smart_home(&b, &at_first).primary().head, 0);
     }
 
     #[test]
