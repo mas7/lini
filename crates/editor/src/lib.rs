@@ -6,6 +6,9 @@
 pub mod diag;
 pub mod projection;
 
+mod gutter;
+pub use gutter::{GutterLayout, LineNumberMode};
+
 mod heights;
 pub use heights::HeightMap;
 

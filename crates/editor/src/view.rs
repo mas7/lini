@@ -122,6 +122,12 @@ pub struct EditorView {
     /// through the same per-visible-row quad path as the selection highlight (spec §3.5 decoration
     /// path). Empty when the find bar is closed or has no matches. Driven by the pane's `FindView`.
     find_highlights: Vec<std::ops::Range<usize>>,
+    /// Active line-number display mode for this editor pane (Workstream C).
+    /// Initialized to [`crate::LineNumberMode::Off`] in the `with_language` constructor so
+    /// existing pixel-coordinate view tests (which use hard-coded x positions) are unaffected
+    /// by the gutter inset. The workbench sets this to `On` (or the user's preference) during
+    /// the editor pane setup; call [`Self::set_line_number_mode`] after construction.
+    line_number_mode: crate::LineNumberMode,
     /// Frame-time histogram (pure, no clock) fed by the render callback. Used by the dev-hud
     /// overlay (`dev-hud` feature) to display p50/p99 latency. The clock read lives here (shell),
     /// keeping `core::latency` pure per spec D5.
@@ -196,6 +202,7 @@ impl EditorView {
             comment,
             marked: None,
             find_highlights: Vec::new(),
+            line_number_mode: crate::LineNumberMode::Off,
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
             #[cfg(feature = "dev-hud")]
@@ -1310,6 +1317,15 @@ impl EditorView {
     pub fn find_highlights(&self) -> &[std::ops::Range<usize>] {
         &self.find_highlights
     }
+
+    /// Set the line-number display mode for this editor pane and schedule a repaint.
+    ///
+    /// Changing the mode switches between Off (no gutter), On (absolute 1-based numbers),
+    /// Relative (distance from caret), and Interval(n) (every nth line only).
+    pub fn set_line_number_mode(&mut self, mode: crate::LineNumberMode, cx: &mut Context<Self>) {
+        self.line_number_mode = mode;
+        cx.notify();
+    }
 }
 
 impl Focusable for EditorView {
@@ -1712,19 +1728,33 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_shrink_selection))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(EditorElement::new(
-                self.document.clone(),
-                self.scroll.top_lines,
-                Rc::clone(&self.viewport_rows),
-                syntax_runs,
-                theme,
-                on_mouse,
-                Some(cx.entity().downgrade()),
-                self.find_highlights.clone(),
-                Rc::clone(&self.drop_at),
-                self.focus.clone(),
-                self.marked.clone(),
-            ));
+            .child({
+                // Build the GutterLayout from the document's current line count so the width is
+                // always sized to the widest number at the current line count. The char_advance is
+                // measured per-frame by the element (space_advance_px); the view stores only the
+                // mode. We pass width=0 here — the element recomputes the real width via
+                // `gutter_width` in `prepaint` using the live `space_advance_px`.  The field on
+                // `GutterLayout` is available as a convenience for callers that pre-compute it;
+                // the element ignores `GutterLayout::width` and derives it fresh each frame.
+                let gutter = crate::GutterLayout {
+                    width: 0.0,
+                    mode: self.line_number_mode,
+                };
+                EditorElement::new(
+                    self.document.clone(),
+                    self.scroll.top_lines,
+                    Rc::clone(&self.viewport_rows),
+                    syntax_runs,
+                    theme,
+                    on_mouse,
+                    Some(cx.entity().downgrade()),
+                    self.find_highlights.clone(),
+                    Rc::clone(&self.drop_at),
+                    self.focus.clone(),
+                    self.marked.clone(),
+                    gutter,
+                )
+            });
         // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
         // shipped in normal builds). The HUD reads `frame_hist` which is fed above.
         #[cfg(feature = "dev-hud")]

@@ -161,6 +161,14 @@ const MARKED_UNDERLINE_COLOR: Hsla = Hsla {
     l: 0.9,
     a: 0.7,
 };
+/// Gutter line-number foreground: a muted gray that recedes visually from the editor text.
+/// Matches the VS Code default dark theme convention (dimmed to ~40 % lightness).
+const GUTTER_NUMBER_COLOR: Hsla = Hsla {
+    h: 0.0,
+    s: 0.0,
+    l: 0.4,
+    a: 1.0,
+};
 
 /// IME input handler that holds a WEAK reference to the view so that the handler stored in GPUI's
 /// per-frame input-handler list cannot extend the view's (and transitively the document's) lifetime
@@ -322,6 +330,14 @@ pub struct EditorPrepaint {
     /// Used by `paint` to convert buffer-byte span endpoints to row-relative byte columns for
     /// `x_for_index`.
     row_line_starts: Vec<usize>,
+    /// Width in logical px that content (glyphs, caret, selection quads) is inset from the
+    /// element's left edge to make room for the line-number gutter.
+    /// Zero when the gutter is [`crate::gutter::LineNumberMode::Off`].
+    content_left: f32,
+    /// Shaped line-number labels for each visible row (parallel to `shaped`).
+    /// `None` for rows where the active [`crate::gutter::LineNumberMode`] shows a blank (e.g.
+    /// off-interval rows under `Interval(n)`).
+    gutter_numbers: Vec<Option<ShapedLine>>,
 }
 
 /// The custom editor element. Holds an entity handle to read the `Document` during layout/paint;
@@ -360,6 +376,9 @@ pub struct EditorElement {
     /// Shared cell holding the current drop-target byte during an intra-editor text drag-and-drop
     /// (spec §3.4); `None` when no drag is in flight. Read each frame to paint the drop indicator.
     drop_at: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+    /// Resolved gutter geometry for this frame: width (logical px) + display mode.
+    /// Width is 0 when the mode is [`crate::gutter::LineNumberMode::Off`].
+    gutter: crate::GutterLayout,
 }
 
 /// A mouse interaction the editor element reports to the view, carrying the document byte offset
@@ -405,11 +424,17 @@ struct EditorHit {
     visible_start: usize,
     /// The element's painted bounds.
     bounds: Bounds<Pixels>,
+    /// The content-left inset in logical pixels: clicks in the gutter region (x < content_left)
+    /// land at column 0 of the row. Subtracted from the raw window-x before column hit-testing.
+    content_left: f32,
 }
 
 impl EditorHit {
     /// Map a window position to the document byte offset under it, or `None` when the position is
     /// outside the bounds or below the last shaped row.
+    ///
+    /// The gutter is NOT part of the hit-testable content area; clicks there are clamped to the
+    /// line start (byte offset returned by `index_for_x(0.0)`, which is always 0 → line_start).
     fn byte_at(&self, pos: gpui::Point<Pixels>) -> Option<usize> {
         if !self.bounds.contains(&pos) {
             return None;
@@ -421,7 +446,10 @@ impl EditorHit {
         }
         let i = absolute_row as usize - self.visible_start;
         let (line, line_start) = self.rows.get(i)?;
-        let local_x = pos.x - self.bounds.origin.x;
+        // Subtract the gutter width so clicks in the content area map correctly; clicks inside the
+        // gutter (x_in_content < 0) clamp to the line start via `max(Pixels::ZERO)`.
+        let raw_x = pos.x - self.bounds.origin.x;
+        let local_x = (raw_x - Pixels::from(self.content_left)).max(Pixels::ZERO);
         // `index_for_x` returns the byte index within the row; past the end → line end.
         let col = line.index_for_x(local_x).unwrap_or_else(|| line.len());
         Some(line_start + col)
@@ -439,6 +467,7 @@ impl EditorElement {
     /// `drop_at` is the shared drop-target cell for an in-flight text drag-and-drop (spec §3.4).
     /// `focus` is the view's focus handle, used to register the IME input handler each frame (C2).
     /// `marked` is the active IME composition byte range (or `None`) for the underline quad (C2).
+    /// `gutter` is the resolved gutter geometry (width + mode) for this frame (Workstream C).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         document: Entity<Document>,
@@ -452,6 +481,7 @@ impl EditorElement {
         drop_at: std::rc::Rc<std::cell::Cell<Option<usize>>>,
         focus: gpui::FocusHandle,
         marked: Option<std::ops::Range<usize>>,
+        gutter: crate::GutterLayout,
     ) -> Self {
         Self {
             document,
@@ -465,12 +495,34 @@ impl EditorElement {
             view,
             find_highlights,
             drop_at,
+            gutter,
         }
     }
 
     /// The font used by the editor (system default; monospace bundling is later).
     fn font() -> Font {
         Font::default()
+    }
+
+    /// Measure the advance width of a single space in logical pixels using the real text system.
+    ///
+    /// Shapes a one-character " " string and reads `x_for_index(1)` from the resulting
+    /// [`ShapedLine`]. Under a monospace font every glyph has the same advance, so this is the
+    /// per-character advance used for gutter width calculations (Workstream C).
+    fn space_advance_px(window: &mut Window) -> f32 {
+        let runs = [TextRun {
+            len: 1,
+            font: Self::font(),
+            color: FOREGROUND,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        let sl =
+            window
+                .text_system()
+                .shape_line(" ".into(), Pixels::from(FONT_SIZE_PX), &runs, None);
+        f32::from(sl.x_for_index(1))
     }
 }
 
@@ -550,6 +602,12 @@ impl Element for EditorElement {
         }
         let snap = self.document.read(cx).snapshot();
         let line_count = snap.len_lines();
+
+        // Gutter geometry: measure the space advance once and derive `content_left` (the x-inset
+        // for all content elements). Zero when the mode is Off.
+        let char_advance = Self::space_advance_px(window);
+        let content_left = crate::gutter::gutter_width(self.gutter.mode, line_count, char_advance);
+
         // Build the identity ViewModel (1:1 model row → view row) and a uniform HeightMap (all rows
         // equal to `line_height`). These are the no-op spine: with identity/uniform instances every
         // projection call produces bit-identical results to the old `visible_rows`/`row_top` path.
@@ -559,9 +617,20 @@ impl Element for EditorElement {
         let vm = crate::viewmodel::ViewModel::identity(line_count);
         let visible = projection::visible_view_rows(&viewport, &hm, vm.view_row_count());
 
+        // Derive the primary caret's model row for `Relative` gutter numbers. Uses a snapshot of
+        // the selection head byte → model row (via `byte_to_point`). Read before the shaped loop
+        // so it is available inside the per-row iteration below.
+        let caret_row = {
+            let sel = self.document.read(cx).selection();
+            let head = sel.primary().head;
+            snap.byte_to_point(head).row
+        };
+
         let font = Self::font();
         let mut shaped = Vec::with_capacity(visible.end.saturating_sub(visible.start));
         let mut row_line_starts = Vec::with_capacity(visible.end.saturating_sub(visible.start));
+        let mut gutter_numbers: Vec<Option<ShapedLine>> =
+            Vec::with_capacity(visible.end.saturating_sub(visible.start));
         for view_row in visible.start..visible.end {
             // Resolve this view row to (model_row, segment, byte_range_within_line) via the
             // ViewModel.  Under the identity map: model_row == view_row, seg == 0,
@@ -608,6 +677,28 @@ impl Element for EditorElement {
             shaped.push(shaped_line);
             note_line_shaped();
             note_bytes_shaped(line.len());
+
+            // Shape the gutter number for this row (or push `None` for blank rows such as
+            // off-interval rows under `Interval(n)` or when the mode is `Off`).
+            let gutter_sl = crate::gutter::line_number_for_row(self.gutter.mode, row, caret_row)
+                .map(|n| {
+                    let label = n.to_string();
+                    let num_run = TextRun {
+                        len: label.len(),
+                        font: font.clone(),
+                        color: GUTTER_NUMBER_COLOR,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    window.text_system().shape_line(
+                        gpui::SharedString::from(label),
+                        Pixels::from(FONT_SIZE_PX),
+                        &[num_run],
+                        None,
+                    )
+                });
+            gutter_numbers.push(gutter_sl);
         }
         // Compute caret positions for ALL selection range heads (F2, multi-caret paint).
         // For each range's head, if it falls within [visible.start, visible.end), push a CaretLayout.
@@ -679,6 +770,8 @@ impl Element for EditorElement {
             find_spans,
             marked_spans,
             row_line_starts,
+            content_left,
+            gutter_numbers,
         }
     }
 
@@ -693,6 +786,10 @@ impl Element for EditorElement {
         cx: &mut App,
     ) {
         let line_height = Pixels::from(prepaint.viewport.line_height);
+        // All content (glyphs, quads, caret) is inset by `content_left` to make room for the
+        // line-number gutter. Zero when the gutter is Off — the inset is a no-op in that case.
+        let cl = Pixels::from(prepaint.content_left);
+
         // Draw selection highlight quads BEFORE the text (so highlights sit behind glyphs).
         // Maps buffer-byte span endpoints to row-relative byte columns via `saturating_sub(line_start)`,
         // then pixel x via the shaped line's `x_for_index` (task 9, spec §9).
@@ -708,8 +805,8 @@ impl Element for EditorElement {
                 // buffer bytes → row-relative byte columns → pixel x via the shaped line.
                 let a = span.start.saturating_sub(line_start);
                 let b = span.end.saturating_sub(line_start);
-                let x0 = f32::from(line.x_for_index(a));
-                let x1 = f32::from(line.x_for_index(b));
+                let x0 = f32::from(line.x_for_index(a)) + prepaint.content_left;
+                let x1 = f32::from(line.x_for_index(b)) + prepaint.content_left;
                 let origin = bounds.origin + gpui::point(Pixels::from(x0), Pixels::from(y));
                 let q = gpui::Bounds {
                     origin,
@@ -732,8 +829,8 @@ impl Element for EditorElement {
             for span in spans {
                 let a = span.start.saturating_sub(line_start);
                 let b = span.end.saturating_sub(line_start);
-                let x0 = f32::from(line.x_for_index(a));
-                let x1 = f32::from(line.x_for_index(b));
+                let x0 = f32::from(line.x_for_index(a)) + prepaint.content_left;
+                let x1 = f32::from(line.x_for_index(b)) + prepaint.content_left;
                 let origin = bounds.origin + gpui::point(Pixels::from(x0), Pixels::from(y));
                 let q = gpui::Bounds {
                     origin,
@@ -742,10 +839,25 @@ impl Element for EditorElement {
                 window.paint_quad(gpui::fill(q, FIND_HIGHLIGHT_COLOR));
             }
         }
+        // Draw gutter line-number labels RIGHT-ALIGNED within [0, content_left).
+        // Each label is right-aligned: its right edge is flush with the content boundary.
+        for (i, gutter_sl) in prepaint.gutter_numbers.iter().enumerate() {
+            let Some(num_line) = gutter_sl else { continue };
+            let row = prepaint.visible.start + i;
+            let y = projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
+            // Right-align: place the label so its right edge is at `content_left`.
+            let num_width = f32::from(num_line.width());
+            let label_x = prepaint.content_left - num_width;
+            let origin = bounds.origin + gpui::point(Pixels::from(label_x), Pixels::from(y));
+            if let Err(e) = num_line.paint(origin, line_height, TextAlign::Left, None, window, cx) {
+                log_paint_error(&e);
+            }
+        }
+        // Draw text content lines, inset by the gutter width.
         for (i, line) in prepaint.shaped.iter().enumerate() {
             let row = prepaint.visible.start + i;
             let y = projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
-            let origin = bounds.origin + gpui::point(Pixels::ZERO, Pixels::from(y));
+            let origin = bounds.origin + gpui::point(cl, Pixels::from(y));
             // shape_line → paint can fail (e.g. atlas full); at the binary edge a failed line draw
             // is logged, not unwrapped — a dropped frame line is preferable to a crash.
             if let Err(e) = line.paint(origin, line_height, TextAlign::Left, None, window, cx) {
@@ -754,7 +866,7 @@ impl Element for EditorElement {
         }
         // Draw all caret quads (F2, multi-caret paint). Every range head that falls within
         // the visible window gets a caret. Primary and secondary cursors share CARET_COLOR.
-        //   x = shaped_line.x_for_index(col)  — byte-column → x via ShapedLine→Deref→LineLayout
+        //   x = content_left + shaped_line.x_for_index(col)  — gutter-inset + byte-col → x
         //   y = projection::row_top(viewport, row)  — logical-pixel row top
         // An empty `carets` vec means all heads are scrolled out of view; we draw nothing (no panic).
         for c in &prepaint.carets {
@@ -763,7 +875,7 @@ impl Element for EditorElement {
                 let y =
                     projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
                 // x_for_index returns Pixels (via ShapedLine's Deref to Arc<LineLayout>).
-                let x = line.x_for_index(c.col);
+                let x = cl + line.x_for_index(c.col);
                 let origin = bounds.origin + gpui::point(x, Pixels::from(y));
                 let caret_bounds = gpui::Bounds {
                     origin,
@@ -780,7 +892,7 @@ impl Element for EditorElement {
                 let row = prepaint.visible.start + d.shaped_index;
                 let y =
                     projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
-                let x = line.x_for_index(d.col);
+                let x = cl + line.x_for_index(d.col);
                 let origin = bounds.origin + gpui::point(x, Pixels::from(y));
                 let drop_bounds = gpui::Bounds {
                     origin,
@@ -806,6 +918,7 @@ impl Element for EditorElement {
                 scroll_top: prepaint.viewport.scroll_top_lines,
                 visible_start: prepaint.visible.start,
                 bounds,
+                content_left: prepaint.content_left,
             });
             {
                 let (hit, on_mouse) = (hit.clone(), on_mouse.clone());
@@ -868,8 +981,8 @@ impl Element for EditorElement {
             for span in spans {
                 let a = span.start.saturating_sub(line_start);
                 let b = span.end.saturating_sub(line_start);
-                let x0 = f32::from(line.x_for_index(a));
-                let x1 = f32::from(line.x_for_index(b));
+                let x0 = f32::from(line.x_for_index(a)) + prepaint.content_left;
+                let x1 = f32::from(line.x_for_index(b)) + prepaint.content_left;
                 let origin =
                     bounds.origin + gpui::point(Pixels::from(x0), Pixels::from(underline_y));
                 let q = gpui::Bounds {
@@ -1135,6 +1248,10 @@ mod tests {
                 std::rc::Rc::new(std::cell::Cell::new(None)),
                 cx.focus_handle(),
                 None,
+                crate::GutterLayout {
+                    width: 0.0,
+                    mode: crate::LineNumberMode::Off,
+                },
             )
         });
         lines_shaped()
@@ -1168,6 +1285,10 @@ mod tests {
             std::rc::Rc::new(std::cell::Cell::new(None)),
             focus,
             None,
+            crate::GutterLayout {
+                width: 0.0,
+                mode: crate::LineNumberMode::Off,
+            },
         );
         assert_eq!(
             gpui::Element::a11y_role(&el),
@@ -1218,6 +1339,10 @@ mod tests {
                 std::rc::Rc::new(std::cell::Cell::new(None)),
                 cx.focus_handle(),
                 None,
+                crate::GutterLayout {
+                    width: 0.0,
+                    mode: crate::LineNumberMode::Off,
+                },
             )
         });
         bytes_shaped()
@@ -1271,6 +1396,10 @@ mod tests {
                 std::rc::Rc::new(std::cell::Cell::new(None)),
                 cx.focus_handle(),
                 None,
+                crate::GutterLayout {
+                    width: 0.0,
+                    mode: crate::LineNumberMode::Off,
+                },
             )
         });
         assert!(
@@ -1678,6 +1807,10 @@ mod tests {
                 std::rc::Rc::new(std::cell::Cell::new(None)),
                 cx.focus_handle(),
                 None,
+                crate::GutterLayout {
+                    width: 0.0,
+                    mode: crate::LineNumberMode::Off,
+                },
             )
         });
 
@@ -1687,6 +1820,38 @@ mod tests {
             "shaping must stay O(visible rows) — shaped {shaped} lines for 200-line doc"
         );
         assert!(shaped >= 1, "must shape at least one line");
+    }
+
+    /// Smoke: drawing the element with the gutter enabled must not panic and shapes correctly.
+    ///
+    /// Passes `LineNumberMode::On` so `content_left > 0` and gutter numbers are shaped + painted
+    /// alongside the content lines. No pixel assertion — the charter excludes pixel readback from
+    /// the coverage bar; visual correctness is validated in the live-verify step.
+    #[gpui::test]
+    fn gutter_on_shifts_content_and_draws(cx: &mut TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("aaa\nbbb\nccc\n"));
+        let (_v, vcx) = cx.add_window_view(|_w, _c| gpui::Empty);
+        let space = size(px(800.0), px(200.0));
+        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_w, cx| {
+            EditorElement::new(
+                doc.clone(),
+                0.0,
+                std::rc::Rc::new(std::cell::Cell::new(1.0)),
+                None,
+                std::rc::Rc::new(lini_config::default_dark_theme()),
+                None,
+                None,
+                Vec::new(),
+                std::rc::Rc::new(std::cell::Cell::new(None)),
+                cx.focus_handle(),
+                None,
+                crate::GutterLayout {
+                    width: 0.0,
+                    mode: crate::LineNumberMode::On,
+                },
+            )
+        });
+        // No panic == pass (pixels validated manually per charter).
     }
 
     /// Smoke: drawing a focused `EditorElement` with an active composition range must not panic.

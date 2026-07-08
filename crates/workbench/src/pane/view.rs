@@ -231,7 +231,12 @@ impl Pane {
         // Build a new editor surface for this document + language.
         let language = self.store.read(cx).language(path);
         let editor = cx.new(|cx| {
-            EditorView::with_language(doc.clone(), language, default_dark_theme(), window, cx)
+            let mut ev =
+                EditorView::with_language(doc.clone(), language, default_dark_theme(), window, cx);
+            // Show the line-number gutter by default in the app (the editor-crate default is Off so
+            // its coordinate-precise mouse tests stay gutter-free; the workbench opts in here).
+            ev.set_line_number_mode(lini_editor::LineNumberMode::On, cx);
+            ev
         });
 
         // Observe the document so any edit triggers a re-render of the pane. The
