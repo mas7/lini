@@ -131,6 +131,12 @@ pub struct EditorView {
     /// Column positions (in characters) at which to draw 1 px vertical ruler guides.
     /// Empty by default — rulers are opt-in; use [`Self::set_rulers`] to configure.
     rulers: Vec<usize>,
+    /// `DecorationId` → `DecorationStyle` side table for this editor pane (Workstream F).
+    ///
+    /// Consumers (e.g. find-highlight, diff-gutter) call [`Self::set_decoration_table`] to install
+    /// their visual payloads. Cloned into `OverviewRuler` each frame — cheap because the table only
+    /// grows when decorations are registered, and the clone is a `HashMap` clone.
+    decoration_table: crate::DecorationTable,
     /// Frame-time histogram (pure, no clock) fed by the render callback. Used by the dev-hud
     /// overlay (`dev-hud` feature) to display p50/p99 latency. The clock read lives here (shell),
     /// keeping `core::latency` pure per spec D5.
@@ -207,6 +213,7 @@ impl EditorView {
             find_highlights: Vec::new(),
             line_number_mode: crate::LineNumberMode::Off,
             rulers: Vec::new(),
+            decoration_table: crate::DecorationTable::default(),
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
             #[cfg(feature = "dev-hud")]
@@ -1339,6 +1346,16 @@ impl EditorView {
         self.rulers = cols;
         cx.notify();
     }
+
+    /// Replace the decoration style table for this editor pane and schedule a repaint.
+    ///
+    /// The table maps `DecorationId` → `DecorationStyle` (background/overview/minimap colors).
+    /// Consumers (find-highlight decorator, diff-gutter, LSP diagnostics) call this to install
+    /// or refresh their visual payloads. An empty table hides all overview tick marks.
+    pub fn set_decoration_table(&mut self, table: crate::DecorationTable, cx: &mut Context<Self>) {
+        self.decoration_table = table;
+        cx.notify();
+    }
 }
 
 impl Focusable for EditorView {
@@ -1669,9 +1686,17 @@ impl Render for EditorView {
 
         // `mut` is needed only when `dev-hud` is active (to append the HUD child); suppress the
         // lint when the feature is off so `-D warnings` stays clean.
+        //
+        // Layout: the outer container is a horizontal flex row so the overview ruler (F1, Workstream F)
+        // sits as a fixed-width sliver on the right while the editor content fills the remainder.
+        // The ruler takes `RULER_WIDTH_PX` (12 px) and the editor takes all remaining width via
+        // `div().flex_1()`. This keeps the EditorElement's width at `(total_width - ruler_width)`,
+        // preserving mouse hit-test accuracy and glyph/caret pixel positions.
         #[cfg_attr(not(feature = "dev-hud"), allow(unused_mut))]
         let mut el = div()
             .size_full()
+            .flex()
+            .flex_row()
             .track_focus(&self.focus)
             .key_context("Editor")
             .on_action(cx.listener(Self::on_backspace))
@@ -1741,35 +1766,49 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_shrink_selection))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_key_down(cx.listener(Self::on_key_down))
-            .child({
-                // Build the GutterLayout from the document's current line count so the width is
-                // always sized to the widest number at the current line count. The char_advance is
-                // measured per-frame by the element (space_advance_px); the view stores only the
-                // mode. We pass width=0 here — the element recomputes the real width via
-                // `gutter_width` in `prepaint` using the live `space_advance_px`.  The field on
-                // `GutterLayout` is available as a convenience for callers that pre-compute it;
-                // the element ignores `GutterLayout::width` and derives it fresh each frame.
-                let gutter = crate::GutterLayout {
-                    width: 0.0,
-                    mode: self.line_number_mode,
-                };
-                let mut el = EditorElement::new(
-                    self.document.clone(),
-                    self.scroll.top_lines,
-                    Rc::clone(&self.viewport_rows),
-                    syntax_runs,
-                    theme,
-                    on_mouse,
-                    Some(cx.entity().downgrade()),
-                    self.find_highlights.clone(),
-                    Rc::clone(&self.drop_at),
-                    self.focus.clone(),
-                    self.marked.clone(),
-                    gutter,
-                );
-                el.rulers = self.rulers.clone();
-                el
-            });
+            .child(
+                // The editor content area is a flex-1 div so it takes all remaining width after
+                // the overview ruler claims its RULER_WIDTH_PX sliver. The EditorElement fills
+                // this div via `Style { size: Size::full() }` in its own `request_layout`, so
+                // mouse hit-test and caret/glyph pixel positions remain accurate.
+                div().flex_1().h_full().child({
+                    // Build the GutterLayout from the document's current line count so the width is
+                    // always sized to the widest number at the current line count. The char_advance is
+                    // measured per-frame by the element (space_advance_px); the view stores only the
+                    // mode. We pass width=0 here — the element recomputes the real width via
+                    // `gutter_width` in `prepaint` using the live `space_advance_px`.  The field on
+                    // `GutterLayout` is available as a convenience for callers that pre-compute it;
+                    // the element ignores `GutterLayout::width` and derives it fresh each frame.
+                    let gutter = crate::GutterLayout {
+                        width: 0.0,
+                        mode: self.line_number_mode,
+                    };
+                    let mut editor_el = EditorElement::new(
+                        self.document.clone(),
+                        self.scroll.top_lines,
+                        Rc::clone(&self.viewport_rows),
+                        syntax_runs,
+                        theme,
+                        on_mouse,
+                        Some(cx.entity().downgrade()),
+                        self.find_highlights.clone(),
+                        Rc::clone(&self.drop_at),
+                        self.focus.clone(),
+                        self.marked.clone(),
+                        gutter,
+                    );
+                    editor_el.rulers = self.rulers.clone();
+                    editor_el
+                }),
+            )
+            // Overview ruler (Workstream F): a 12 px fixed-width strip on the right edge showing
+            // decoration ticks + a translucent viewport indicator rectangle.
+            .child(crate::overview::OverviewRuler::new(
+                self.document.clone(),
+                self.decoration_table.clone(),
+                self.scroll.top_lines,
+                self.viewport_rows.get(),
+            ));
         // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
         // shipped in normal builds). The HUD reads `frame_hist` which is fed above.
         #[cfg(feature = "dev-hud")]

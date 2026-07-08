@@ -50,3 +50,6 @@ pub use indent::{active_indent_column, indent_columns};
 
 mod whitespace;
 pub use whitespace::WhitespaceMode;
+
+mod overview;
+pub use overview::OverviewRuler;
