@@ -131,6 +131,8 @@ pub struct EditorView {
     /// Column positions (in characters) at which to draw 1 px vertical ruler guides.
     /// Empty by default — rulers are opt-in; use [`Self::set_rulers`] to configure.
     rulers: Vec<usize>,
+    /// Whether soft word-wrap is enabled. Default `false`. Use [`Self::set_wrap_enabled`] to toggle.
+    wrap_enabled: bool,
     /// `DecorationId` → `DecorationStyle` side table for this editor pane (Workstream F).
     ///
     /// Consumers (e.g. find-highlight, diff-gutter) call [`Self::set_decoration_table`] to install
@@ -213,6 +215,7 @@ impl EditorView {
             find_highlights: Vec::new(),
             line_number_mode: crate::LineNumberMode::Off,
             rulers: Vec::new(),
+            wrap_enabled: false,
             decoration_table: crate::DecorationTable::default(),
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
@@ -1356,6 +1359,15 @@ impl EditorView {
         self.decoration_table = table;
         cx.notify();
     }
+
+    /// Enable or disable soft word-wrap for this editor pane and schedule a repaint.
+    ///
+    /// When `true`, `prepaint` measures each visible model line, computes greedy break offsets via
+    /// [`crate::wrap_breaks`], and renders each segment as its own view row. Default `false`.
+    pub fn set_wrap_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.wrap_enabled = enabled;
+        cx.notify();
+    }
 }
 
 impl Focusable for EditorView {
@@ -1798,6 +1810,7 @@ impl Render for EditorView {
                         gutter,
                     );
                     editor_el.rulers = self.rulers.clone();
+                    editor_el.wrap_enabled = self.wrap_enabled;
                     editor_el
                 }),
             )

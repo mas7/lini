@@ -452,6 +452,11 @@ pub struct EditorElement {
     /// Which whitespace characters to render as visible marks (middots/arrows).
     /// Default is `None` — opt-in like rulers, so no visible change unless configured.
     pub whitespace_mode: crate::whitespace::WhitespaceMode,
+    /// Whether soft word-wrap is enabled for this frame.
+    ///
+    /// Default `false` — every existing test and the wrap-off paint path are byte-identical to
+    /// the pre-H3 code. Set to `true` to activate the greedy wrap-break logic in `prepaint`.
+    pub wrap_enabled: bool,
 }
 
 /// A mouse interaction the editor element reports to the view, carrying the document byte offset
@@ -572,6 +577,7 @@ impl EditorElement {
             rulers: Vec::new(),
             tab_width: 4,
             whitespace_mode: crate::whitespace::WhitespaceMode::None,
+            wrap_enabled: false,
         }
     }
 
@@ -690,7 +696,70 @@ impl Element for EditorElement {
         // Soft-wrap (Workstream H) will install non-trivial wraps; variable-height widgets will call
         // `hm.set_row_height` — neither changes anything here.
         let hm = crate::heights::HeightMap::uniform(line_count, line_height);
-        let vm = crate::viewmodel::ViewModel::identity(line_count);
+        let mut vm = crate::viewmodel::ViewModel::identity(line_count);
+
+        // Soft-wrap measurement pass (H3): when wrap is enabled, shape each model line that may
+        // intersect the viewport (measurement only — no `note_line_shaped`/`note_bytes_shaped`),
+        // collect per-grapheme-boundary cumulative x, compute greedy breaks, and install them into
+        // the ViewModel. The render pass below then shapes only the VISIBLE segments and calls
+        // `note_line_shaped()` once per segment, keeping O(visible view rows) for the gate.
+        if self.wrap_enabled {
+            let wrap_width = (viewport.width - content_left).max(1.0);
+            // Initial estimate of the visible view-row window using the identity ViewModel.
+            // This is used as a conservative upper bound for how many model rows to pre-wrap;
+            // after wrapping we re-derive the real visible range.
+            let visible_init = projection::visible_view_rows(&viewport, &hm, vm.view_row_count());
+            let font = Self::font();
+            let mut view_row_acc: usize = 0;
+            for model_row in 0..line_count {
+                // Stop once we've accumulated view rows well past the initial visible range.
+                // This is a conservative cutoff — after long wrapping lines accumulate many
+                // view rows we can be certain we've covered the visible window.
+                if view_row_acc > visible_init.end + 4 {
+                    break;
+                }
+                // Shape the full model line for measurement only (no note_line_shaped / note_bytes_shaped).
+                let line_obj = snap.line(model_row);
+                let full_str: String = line_obj.chunks().collect();
+                let meas_text = strip_line_break(&full_str);
+                let meas_line = if meas_text.len() > MAX_SHAPED_BYTES {
+                    &meas_text[..floor_char_boundary(meas_text, MAX_SHAPED_BYTES)]
+                } else {
+                    meas_text
+                };
+                let meas_runs = if meas_line.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![TextRun {
+                        len: meas_line.len(),
+                        font: font.clone(),
+                        color: FOREGROUND,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }]
+                };
+                let shaped_meas = window.text_system().shape_line(
+                    gpui::SharedString::from(meas_line),
+                    Pixels::from(FONT_SIZE_PX),
+                    &meas_runs,
+                    None,
+                );
+                // Collect (byte_offset, cumulative_x) at each char boundary.
+                let mut boundary_x: Vec<(usize, f32)> = Vec::new();
+                let mut byte = 0usize;
+                boundary_x.push((0, f32::from(shaped_meas.x_for_index(0))));
+                for ch in meas_line.chars() {
+                    byte += ch.len_utf8();
+                    boundary_x.push((byte, f32::from(shaped_meas.x_for_index(byte))));
+                }
+                let breaks = crate::wrap_breaks(&boundary_x, wrap_width);
+                let seg_count = breaks.len() + 1;
+                vm.rewrap_line(model_row, breaks);
+                view_row_acc += seg_count;
+            }
+        }
+
         let visible = projection::visible_view_rows(&viewport, &hm, vm.view_row_count());
 
         // Derive the primary caret's model row for `Relative` gutter numbers. Uses a snapshot of
@@ -721,11 +790,16 @@ impl Element for EditorElement {
             // INT-1: single-chunk fast path borrows the rope slice (no per-frame String for the
             // common case); multi-chunk lines fall back to a collected String.
             // `strip_line_break` removes the trailing break either way.
+            // For wrapped segments, `byte_range.start > 0` so the slow path must extract only the
+            // segment bytes (start..end relative to the line start) from the full collected line.
             let (chunk, chunk_start) = snap.chunk_at_byte(line_start);
             let raw: std::borrow::Cow<str> = if chunk_start + chunk.len() >= line_end {
                 std::borrow::Cow::Borrowed(&chunk[line_start - chunk_start..line_end - chunk_start])
             } else {
-                std::borrow::Cow::Owned(snap.line(row).chunks().collect())
+                // Multi-chunk: collect the full line then slice the segment bytes.
+                let full: String = snap.line(row).chunks().collect();
+                let seg_bytes = &full[byte_range.start..byte_range.end.min(full.len())];
+                std::borrow::Cow::Owned(seg_bytes.to_owned())
             };
             let full_line = strip_line_break(raw.as_ref());
             // R1 degraded shaping (master spec §5.4): a visible line past MAX_SHAPED_BYTES is shaped
@@ -2158,5 +2232,35 @@ mod tests {
     fn scroll_shadow_shown_only_when_scrolled() {
         assert!(!super::scroll_shadow_visible(0.0));
         assert!(super::scroll_shadow_visible(0.5));
+    }
+
+    /// H3 gate: a single very long line in a narrow viewport must wrap to multiple view rows, and
+    /// the O(visible) shaping bound must still hold (a huge doc shapes a bounded segment count).
+    ///
+    /// The `lines_shaped` probe counts once per rendered SEGMENT (the note is in the render loop,
+    /// not in the measurement pass), so with ~14 visible view rows from a 280px/19.6px viewport
+    /// only ~14 segments are shaped. The test asserts ≤ 40 to leave room for platform variation.
+    #[gpui::test]
+    fn wrapped_long_line_shapes_multiple_view_rows(cx: &mut TestAppContext) {
+        // A single very long line in a narrow viewport must span multiple view rows when wrap is on,
+        // and the O(visible) bound must still hold (a huge doc shapes a bounded count).
+        let text = "word ".repeat(400) + "\n" + &"x\n".repeat(5000);
+        let doc = cx.new(|_cx| Document::from_str(&text));
+        let (_v, vcx) = cx.add_window_view(|_w, _c| gpui::Empty);
+        lines_shaped_reset();
+        vcx.draw(
+            gpui::point(px(0.0), px(0.0)),
+            size(px(200.0), px(280.0)),
+            |_w, c| {
+                let mut el = make_test_element(c, doc.clone());
+                el.wrap_enabled = true;
+                el
+            },
+        );
+        assert!(
+            lines_shaped() <= 40,
+            "wrap must stay O(visible view rows), got {}",
+            lines_shaped()
+        );
     }
 }

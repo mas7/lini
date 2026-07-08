@@ -55,3 +55,6 @@ mod overview;
 pub use overview::OverviewRuler;
 
 mod minimap;
+
+mod wrap;
+pub use wrap::wrap_breaks;

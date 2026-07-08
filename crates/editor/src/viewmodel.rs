@@ -148,4 +148,41 @@ mod tests {
             prop_assert_eq!(back.row, row);
         }
     }
+
+    #[test]
+    fn wrapped_line_spans_multiple_view_rows() {
+        let snap = Buffer::new("abcdefghij\nk\n").snapshot(); // row 0 = 10 chars
+        let mut vm = ViewModel::identity(snap.len_lines());
+        vm.rewrap_line(0, vec![4, 8]); // breaks at byte 4 and 8 => 3 view rows for model row 0
+        assert_eq!(
+            vm.view_row_count(),
+            3 /*row0 segs*/ + 1 /*row1*/ + 1 /*trailing empty line*/
+        );
+        // model (row 0, col 6) is in segment 1 (bytes 4..8), col within row = 2.
+        let vp = vm.model_to_view(&snap, Point { row: 0, col: 6 });
+        assert_eq!(
+            vp,
+            ViewPoint {
+                view_row: 1,
+                col: 2
+            }
+        );
+        assert_eq!(vm.view_to_model(&snap, vp), Point { row: 0, col: 6 });
+    }
+
+    proptest! {
+        #[test]
+        fn wrapped_round_trip(cols in proptest::collection::vec(1usize..9, 0..3)) {
+            let snap = Buffer::new("abcdefghij\n").snapshot();
+            let mut vm = ViewModel::identity(snap.len_lines());
+            let mut brks: Vec<usize> = cols.into_iter().scan(0, |a, d| { *a += d; Some(*a) })
+                .filter(|&b| b < 10).collect();
+            brks.dedup();
+            vm.rewrap_line(0, brks);
+            for col in 0..=10usize {
+                let vp = vm.model_to_view(&snap, Point { row: 0, col });
+                prop_assert_eq!(vm.view_to_model(&snap, vp), Point { row: 0, col });
+            }
+        }
+    }
 }
