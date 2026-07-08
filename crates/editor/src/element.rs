@@ -169,6 +169,39 @@ const GUTTER_NUMBER_COLOR: Hsla = Hsla {
     l: 0.4,
     a: 1.0,
 };
+/// Current-line highlight: a dim, full-width quad behind the caret row(s). Always on — no mode
+/// toggle. The alpha is kept low so the text and selection quads remain readable on top.
+const CURRENT_LINE_COLOR: Hsla = Hsla {
+    h: 0.0,
+    s: 0.0,
+    l: 1.0,
+    a: 0.04,
+};
+/// Ruler (column guide) color: a subtle 1 px vertical line at the configured column positions.
+/// Opt-in: rulers are empty by default, so this color is never used unless rulers are configured.
+const RULER_COLOR: Hsla = Hsla {
+    h: 0.0,
+    s: 0.0,
+    l: 1.0,
+    a: 0.12,
+};
+/// Height of the top scroll shadow in logical pixels (D3).
+const SCROLL_SHADOW_PX: f32 = 6.0;
+/// Color of the top scroll shadow: a translucent black gradient effect approximated as a flat quad.
+const SCROLL_SHADOW_COLOR: Hsla = Hsla {
+    h: 0.0,
+    s: 0.0,
+    l: 0.0,
+    a: 0.25,
+};
+
+/// Whether to paint the top scroll shadow (content has been scrolled below the top).
+///
+/// Returns `true` when `scroll_top_lines > 0.0` — i.e. there is content scrolled above the
+/// viewport. Extracted as a pure function so it can be unit-tested without a GPU context.
+pub(crate) fn scroll_shadow_visible(scroll_top_lines: f32) -> bool {
+    scroll_top_lines > 0.0
+}
 
 /// IME input handler that holds a WEAK reference to the view so that the handler stored in GPUI's
 /// per-frame input-handler list cannot extend the view's (and transitively the document's) lifetime
@@ -338,6 +371,9 @@ pub struct EditorPrepaint {
     /// `None` for rows where the active [`crate::gutter::LineNumberMode`] shows a blank (e.g.
     /// off-interval rows under `Interval(n)`).
     gutter_numbers: Vec<Option<ShapedLine>>,
+    /// Monospace character advance width in logical px (the width of one " " space glyph).
+    /// Used in `paint` to convert ruler column indices to pixel x positions.
+    char_advance: f32,
 }
 
 /// The custom editor element. Holds an entity handle to read the `Document` during layout/paint;
@@ -379,6 +415,10 @@ pub struct EditorElement {
     /// Resolved gutter geometry for this frame: width (logical px) + display mode.
     /// Width is 0 when the mode is [`crate::gutter::LineNumberMode::Off`].
     gutter: crate::GutterLayout,
+    /// Column positions (in characters) at which to draw 1 px vertical ruler guides.
+    /// Empty by default — rulers are opt-in (set after construction via this public field).
+    /// `view.rs` threads the view's `rulers` vec here each frame.
+    pub rulers: Vec<usize>,
 }
 
 /// A mouse interaction the editor element reports to the view, carrying the document byte offset
@@ -496,6 +536,7 @@ impl EditorElement {
             find_highlights,
             drop_at,
             gutter,
+            rulers: Vec::new(),
         }
     }
 
@@ -772,6 +813,7 @@ impl Element for EditorElement {
             row_line_starts,
             content_left,
             gutter_numbers,
+            char_advance,
         }
     }
 
@@ -789,6 +831,38 @@ impl Element for EditorElement {
         // All content (glyphs, quads, caret) is inset by `content_left` to make room for the
         // line-number gutter. Zero when the gutter is Off — the inset is a no-op in that case.
         let cl = Pixels::from(prepaint.content_left);
+
+        // Draw current-line highlight quads (D1): one full-width quad from `content_left` to the
+        // right edge, behind ALL other decorations, for each view row that contains a caret head.
+        // Always on — no mode toggle. The alpha is kept dim so glyphs and selection quads remain
+        // readable on top.
+        {
+            let snap = self.document.read(cx).snapshot();
+            let sel = self.document.read(cx).selection();
+            let vm = crate::viewmodel::ViewModel::identity(snap.len_lines());
+            let cl_rows = crate::projection::current_line_view_rows(&snap, sel, &vm);
+            let content_right = f32::from(bounds.size.width);
+            for view_row in cl_rows {
+                if view_row < prepaint.visible.start || view_row >= prepaint.visible.end {
+                    continue;
+                }
+                let y = projection::view_row_top(
+                    &prepaint.hm,
+                    view_row,
+                    prepaint.viewport.scroll_top_lines,
+                );
+                let origin = bounds.origin
+                    + gpui::point(Pixels::from(prepaint.content_left), Pixels::from(y));
+                let q = gpui::Bounds {
+                    origin,
+                    size: gpui::size(
+                        Pixels::from((content_right - prepaint.content_left).max(0.0)),
+                        line_height,
+                    ),
+                };
+                window.paint_quad(gpui::fill(q, CURRENT_LINE_COLOR));
+            }
+        }
 
         // Draw selection highlight quads BEFORE the text (so highlights sit behind glyphs).
         // Maps buffer-byte span endpoints to row-relative byte columns via `saturating_sub(line_start)`,
@@ -864,6 +938,18 @@ impl Element for EditorElement {
                 log_paint_error(&e);
             }
         }
+        // Draw column ruler guides (D2): 1 px vertical quads at `content_left + col * advance`
+        // spanning the full element height. Empty by default — opt-in via `self.rulers`.
+        for &col in &self.rulers {
+            let x = prepaint.content_left + col as f32 * prepaint.char_advance;
+            let origin = bounds.origin + gpui::point(Pixels::from(x), Pixels::ZERO);
+            let q = gpui::Bounds {
+                origin,
+                size: gpui::size(Pixels::from(1.0), bounds.size.height),
+            };
+            window.paint_quad(gpui::fill(q, RULER_COLOR));
+        }
+
         // Draw all caret quads (F2, multi-caret paint). Every range head that falls within
         // the visible window gets a caret. Primary and secondary cursors share CARET_COLOR.
         //   x = content_left + shaped_line.x_for_index(col)  — gutter-inset + byte-col → x
@@ -1009,6 +1095,18 @@ impl Element for EditorElement {
                 },
                 cx,
             );
+        }
+
+        // Draw the top scroll shadow (D3): a translucent full-width quad at the very top of the
+        // element, painted LAST so it sits on top of all other decorations and text. Automatic —
+        // shown whenever content has been scrolled past the top (`scroll_top_lines > 0`).
+        if scroll_shadow_visible(self.scroll_top_lines) {
+            let origin = bounds.origin;
+            let q = gpui::Bounds {
+                origin,
+                size: gpui::size(bounds.size.width, Pixels::from(SCROLL_SHADOW_PX)),
+            };
+            window.paint_quad(gpui::fill(q, SCROLL_SHADOW_COLOR));
         }
     }
 }
@@ -1178,6 +1276,29 @@ mod tests {
     use super::*;
     use crate::projection::Viewport;
     use gpui::{px, size, AppContext as _, AvailableSpace, TestAppContext, VisualContext as _};
+
+    /// Build a minimal [`EditorElement`] for headless draw tests. Avoids repeating the long
+    /// constructor argument list in every test. Returns an element with gutter OFF, no syntax,
+    /// no mouse handler — suitable for smoke tests that only care about the draw path not panicking.
+    fn make_test_element(cx: &mut gpui::App, doc: Entity<Document>) -> EditorElement {
+        EditorElement::new(
+            doc,
+            0.0,
+            std::rc::Rc::new(std::cell::Cell::new(1.0)),
+            None,
+            std::rc::Rc::new(lini_config::default_dark_theme()),
+            None,
+            None,
+            Vec::new(),
+            std::rc::Rc::new(std::cell::Cell::new(None)),
+            cx.focus_handle(),
+            None,
+            crate::GutterLayout {
+                width: 0.0,
+                mode: crate::LineNumberMode::Off,
+            },
+        )
+    }
 
     #[test]
     fn strip_line_break_handles_all_endings() {
@@ -1877,5 +1998,32 @@ mod tests {
             cx.notify();
         });
         vcx.run_until_parked();
+    }
+
+    /// Smoke: drawing an element with rulers set must not panic.
+    ///
+    /// Rulers are painted as 1 px vertical quads; a panic here would indicate the ruler x-math
+    /// or the `paint_quad` call is broken. No pixel assertion — visual correctness is validated
+    /// in the live-verify step per the charter.
+    #[gpui::test]
+    fn rulers_draw_without_panic(cx: &mut TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("let x = 1;\n"));
+        let (_v, vcx) = cx.add_window_view(|_w, _c| gpui::Empty);
+        vcx.draw(
+            gpui::point(px(0.0), px(0.0)),
+            size(px(800.0), px(200.0)),
+            |_w, c| {
+                let mut el = make_test_element(c, doc.clone());
+                el.rulers = vec![80, 120];
+                el
+            },
+        );
+    }
+
+    /// Pure predicate: the scroll shadow is only visible when the scroll offset is positive.
+    #[test]
+    fn scroll_shadow_shown_only_when_scrolled() {
+        assert!(!super::scroll_shadow_visible(0.0));
+        assert!(super::scroll_shadow_visible(0.5));
     }
 }

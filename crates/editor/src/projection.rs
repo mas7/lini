@@ -125,6 +125,30 @@ fn row_byte_bounds(snap: &Snapshot, row: usize, line_count: usize) -> (usize, us
     (line_start, line_end)
 }
 
+/// The view rows containing any selection head (for the current-line highlight). Returns a sorted,
+/// dedup'd list of view-row indices so the element can paint one full-width quad per caret row
+/// without worrying about duplicate rows from collapsed multi-carets on the same line.
+///
+/// Called once per frame, O(ranges): maps each selection head byte → model `Point` → `ViewPoint`
+/// via the ViewModel. Under the identity map this is identical to the model row.
+pub fn current_line_view_rows(
+    snap: &Snapshot,
+    sel: &lini_text::Selection,
+    vm: &crate::viewmodel::ViewModel,
+) -> Vec<usize> {
+    let mut rows: Vec<usize> = sel
+        .ranges()
+        .iter()
+        .map(|r| {
+            let p = snap.byte_to_point(r.head);
+            vm.model_to_view(snap, p).view_row
+        })
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    rows
+}
+
 // ── View-model-aware helpers (Workstream B3) ────────────────────────────────────────────────────
 //
 // These functions replace the legacy `visible_rows` / `row_top` path when a `HeightMap` is
@@ -269,6 +293,17 @@ mod tests {
             prop_assert!((s1 - s2).abs() < 1e-3, "not idempotent: {s1} -> {s2}");
             prop_assert!(s1 >= 0.0);
         }
+    }
+
+    #[test]
+    fn current_line_rows_track_caret_heads() {
+        use crate::viewmodel::ViewModel;
+        let b = Buffer::new("aa\nbb\ncc");
+        let snap = b.snapshot();
+        let vm = ViewModel::identity(snap.len_lines());
+        let sel =
+            lini_text::Selection::new(vec![lini_text::SelectionRange { anchor: 4, head: 4 }], 0); // row 1
+        assert_eq!(current_line_view_rows(&snap, &sel, &vm), vec![1]);
     }
 
     #[test]

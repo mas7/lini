@@ -128,6 +128,9 @@ pub struct EditorView {
     /// by the gutter inset. The workbench sets this to `On` (or the user's preference) during
     /// the editor pane setup; call [`Self::set_line_number_mode`] after construction.
     line_number_mode: crate::LineNumberMode,
+    /// Column positions (in characters) at which to draw 1 px vertical ruler guides.
+    /// Empty by default — rulers are opt-in; use [`Self::set_rulers`] to configure.
+    rulers: Vec<usize>,
     /// Frame-time histogram (pure, no clock) fed by the render callback. Used by the dev-hud
     /// overlay (`dev-hud` feature) to display p50/p99 latency. The clock read lives here (shell),
     /// keeping `core::latency` pure per spec D5.
@@ -203,6 +206,7 @@ impl EditorView {
             marked: None,
             find_highlights: Vec::new(),
             line_number_mode: crate::LineNumberMode::Off,
+            rulers: Vec::new(),
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
             #[cfg(feature = "dev-hud")]
@@ -1326,6 +1330,15 @@ impl EditorView {
         self.line_number_mode = mode;
         cx.notify();
     }
+
+    /// Set the column ruler positions for this editor pane and schedule a repaint.
+    ///
+    /// Each value is a character column index (0-based) at which to draw a 1 px vertical guide.
+    /// Pass an empty slice to hide all rulers (the default).
+    pub fn set_rulers(&mut self, cols: Vec<usize>, cx: &mut Context<Self>) {
+        self.rulers = cols;
+        cx.notify();
+    }
 }
 
 impl Focusable for EditorView {
@@ -1740,7 +1753,7 @@ impl Render for EditorView {
                     width: 0.0,
                     mode: self.line_number_mode,
                 };
-                EditorElement::new(
+                let mut el = EditorElement::new(
                     self.document.clone(),
                     self.scroll.top_lines,
                     Rc::clone(&self.viewport_rows),
@@ -1753,7 +1766,9 @@ impl Render for EditorView {
                     self.focus.clone(),
                     self.marked.clone(),
                     gutter,
-                )
+                );
+                el.rulers = self.rulers.clone();
+                el
             });
         // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
         // shipped in normal builds). The HUD reads `frame_hist` which is fed above.
