@@ -29,6 +29,7 @@ use lini_config::Theme;
 use lini_core::latency::{DurationNanos, LatencyHistogram};
 use lini_syntax::LanguageId;
 use lini_text::{ChangeSet, Snapshot, Transaction};
+use std::ops::Range;
 
 /// The outcome of a background reparse (or degraded-mode check).
 ///
@@ -97,6 +98,10 @@ pub struct EditorView {
     /// plain-text mode (or for a language with no comment syntax), which makes the toggle actions
     /// build an identity transaction that [`Self::edit_with`] skips.
     comment: lini_syntax::CommentConfig,
+    /// IME composition range (byte offsets): `Some(lo..hi)` while a composition is in progress
+    /// (between `replace_and_mark_text_in_range` and `replace_text_in_range`/`unmark_text`);
+    /// `None` at rest. Painted as a thin underline by the element (C2).
+    pub(crate) marked: Option<Range<usize>>,
     /// Buffer-local find-bar match highlights (byte ranges), painted behind the text by the element
     /// through the same per-visible-row quad path as the selection highlight (spec §3.5 decoration
     /// path). Empty when the find bar is closed or has no matches. Driven by the pane's `FindView`.
@@ -169,6 +174,7 @@ impl EditorView {
             theme,
             indent_cfg,
             comment,
+            marked: None,
             find_highlights: Vec::new(),
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
@@ -1058,6 +1064,12 @@ impl EditorView {
         if ch.is_empty() {
             return;
         }
+        // While an IME composition is in progress, the platform drives text insertion through the
+        // `EntityInputHandler` callbacks (`replace_and_mark_text_in_range` / `replace_text_in_range`).
+        // Keystroke events during composition must NOT be double-inserted here (EDIT-D8).
+        if self.marked.is_some() {
+            return;
+        }
         // The Tab key is bound to the `Tab`/`Outdent` actions; its key_char is a literal `\t`, which
         // this catch-all must NOT insert (that would defeat soft-tab indentation).
         if ch == "\t" {
@@ -1098,10 +1110,14 @@ impl EditorView {
             match outcome {
                 Some(BracketOutcome::Edit(tx)) => {
                     self.edit_with(move |_, _| Ok(tx), cx);
+                    // Consume the event: prevent the registered IME handler from also
+                    // inserting the character via `dispatch_input` in tests (and on macOS).
+                    cx.stop_propagation();
                     return;
                 }
                 Some(BracketOutcome::Move(ns)) => {
                     self.move_selection(move |_, _| ns, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 None => {}
@@ -1112,6 +1128,9 @@ impl EditorView {
             move |buf, sel| crate::input::insert_text(buf, sel, &text),
             cx,
         );
+        // Consume the event so the IME handler's `dispatch_input` does not also insert the
+        // character (the GPUI test harness fires both paths when an input handler is registered).
+        cx.stop_propagation();
     }
 
     /// Swap the active theme and re-apply syntax colors without a restart (live theme reload, D8/D10).
@@ -1182,6 +1201,151 @@ impl EditorView {
 impl Focusable for EditorView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+impl gpui::EntityInputHandler for EditorView {
+    /// Return the UTF-16 text for `range` (units: UTF-16 code units). Adjusts to the nearest
+    /// valid UTF-8 boundary and reports the adjusted range back to the platform.
+    fn text_for_range(
+        &mut self,
+        range16: Range<usize>,
+        adj: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let snap = self.document.read(cx).snapshot();
+        let lo = snap.utf16_to_byte(range16.start);
+        let hi = snap.utf16_to_byte(range16.end);
+        *adj = Some(snap.byte_to_utf16(lo)..snap.byte_to_utf16(hi));
+        Some(snap.byte_slice(lo..hi).chunks().collect())
+    }
+
+    /// Return the selection as a UTF-16 range + reversed flag. `ignore_disabled_input` is unused
+    /// (we always report the selection when focused).
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::UTF16Selection> {
+        let doc = self.document.read(cx);
+        let snap = doc.snapshot();
+        let r = doc.selection().primary();
+        Some(gpui::UTF16Selection {
+            range: snap.byte_to_utf16(r.min())..snap.byte_to_utf16(r.max()),
+            reversed: r.head < r.anchor,
+        })
+    }
+
+    /// Return the active marked (composition) range as UTF-16 code units, or `None` when no
+    /// composition is in progress.
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let snap = self.document.read(cx).snapshot();
+        self.marked
+            .clone()
+            .map(|r| snap.byte_to_utf16(r.start)..snap.byte_to_utf16(r.end))
+    }
+
+    /// Clear the active composition mark (called when the platform commits without a range).
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
+    }
+
+    /// Commit `text` over the optional UTF-16 `range` (falls back to the marked range, then the
+    /// primary selection). Clears the composition mark on success.
+    fn replace_text_in_range(
+        &mut self,
+        range16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (lo, hi) = self.byte_range_for_ime(range16, cx);
+        self.marked = None;
+        let text = text.to_owned();
+        self.edit_with(
+            move |buf, _sel| {
+                Transaction::edit(buf.len_bytes(), lo..hi, &text, lini_text::Origin::Type)
+            },
+            cx,
+        );
+    }
+
+    /// Insert `new_text` as a provisional composition step over the optional UTF-16 `range`.
+    /// Sets the marked range to the byte span of the inserted text so subsequent compose steps
+    /// replace it, and triggers a repaint for the underline.
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (lo, hi) = self.byte_range_for_ime(range16, cx);
+        let new_text = new_text.to_owned();
+        let new_len = new_text.len();
+        self.edit_with(
+            move |buf, _sel| {
+                Transaction::edit(buf.len_bytes(), lo..hi, &new_text, lini_text::Origin::Type)
+            },
+            cx,
+        );
+        self.marked = Some(lo..lo + new_len);
+        cx.notify();
+    }
+
+    /// Return the pixel bounds for a UTF-16 range (best-effort; returns the element bounds when
+    /// the range cannot be precisely located this frame, which is acceptable for the candidate
+    /// window positioning use-case).
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: gpui::Bounds<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        Some(element_bounds)
+    }
+
+    /// Map a pixel point to a UTF-16 character index. Not implemented (returns `None`); the
+    /// platform uses this only for touch-bar / accessibility hit-testing, which is out of scope.
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui::Point<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+impl EditorView {
+    /// Resolve the byte range to replace for an IME operation. Preference order:
+    /// 1. Explicit UTF-16 range from the platform.
+    /// 2. Current composition (marked) byte range.
+    /// 3. Primary selection range (collapsed caret → zero-width insert point).
+    fn byte_range_for_ime(
+        &self,
+        range16: Option<Range<usize>>,
+        cx: &Context<Self>,
+    ) -> (usize, usize) {
+        let doc = self.document.read(cx);
+        let snap = doc.snapshot();
+        if let Some(r) = range16 {
+            return (snap.utf16_to_byte(r.start), snap.utf16_to_byte(r.end));
+        }
+        if let Some(m) = &self.marked {
+            return (m.start, m.end);
+        }
+        let r = doc.selection().primary();
+        (r.min(), r.max())
     }
 }
 
@@ -1390,6 +1554,8 @@ impl Render for EditorView {
                 Some(cx.entity().downgrade()),
                 self.find_highlights.clone(),
                 Rc::clone(&self.drop_at),
+                self.focus.clone(),
+                self.marked.clone(),
             ));
         // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
         // shipped in normal builds). The HUD reads `frame_hist` which is fed above.
@@ -1440,7 +1606,48 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::input::default_keymap;
+    use gpui::EntityInputHandler as _;
     use lini_text::{Selection, SelectionRange};
+
+    /// Calling `replace_text_in_range` over a collapsed caret inserts the text at that position.
+    #[gpui::test]
+    fn ime_replace_text_in_range_commits(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("ab"));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(1)));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.run_until_parked();
+        // Drive the EntityInputHandler method through update_in (which provides &mut Window).
+        view.update_in(vcx, |v, window, cx| {
+            v.replace_text_in_range(Some(1..1), "X", window, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "aXb");
+    }
+
+    /// Simulates a three-step IME composition ("n" → "ni" → commit "你"): each
+    /// `replace_and_mark_text_in_range` step replaces the previous provisional text using the
+    /// stored `marked` byte range, and the final `replace_text_in_range` commits and clears it.
+    #[gpui::test]
+    fn ime_composition_then_commit(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str(""));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.run_until_parked();
+        // Step 1: provisional "n" inserted at cursor; marked = Some(0..1).
+        view.update_in(vcx, |v, window, cx| {
+            v.replace_and_mark_text_in_range(None, "n", None, window, cx);
+        });
+        // Step 2: provisional "ni" replaces the marked "n"; marked = Some(0..2).
+        view.update_in(vcx, |v, window, cx| {
+            v.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+        });
+        // Step 3: commit "你" over the marked "ni"; marked cleared.
+        view.update_in(vcx, |v, window, cx| {
+            v.replace_text_in_range(None, "你", window, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(doc.read_with(vcx, |d, _| d.snapshot().text()), "你");
+        assert!(view.read_with(vcx, |v, _| v.marked.is_none()));
+    }
 
     #[gpui::test]
     fn view_renders_without_panic(cx: &mut gpui::TestAppContext) {

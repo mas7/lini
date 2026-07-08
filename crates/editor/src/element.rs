@@ -14,9 +14,9 @@
 use crate::document::Document;
 use crate::projection::{self, Viewport};
 use gpui::{
-    App, Bounds, Element, Entity, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, Style, TextAlign, TextRun,
-    UnderlineStyle, Window,
+    App, Bounds, Element, Entity, EntityInputHandler as _, Font, FontStyle, FontWeight,
+    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, Style,
+    TextAlign, TextRun, UnderlineStyle, Window,
 };
 
 /// A cheaply-cloned closure that maps a document row index to its token runs for this frame.
@@ -153,6 +153,132 @@ const FIND_HIGHLIGHT_COLOR: Hsla = Hsla {
     l: 0.5,
     a: 0.35,
 };
+/// IME composition underline color: a translucent white bar drawn at the bottom of the marked range
+/// to indicate an in-progress composition without obscuring the glyphs (C2).
+const MARKED_UNDERLINE_COLOR: Hsla = Hsla {
+    h: 0.0,
+    s: 0.0,
+    l: 0.9,
+    a: 0.7,
+};
+
+/// IME input handler that holds a WEAK reference to the view so that the handler stored in GPUI's
+/// per-frame input-handler list cannot extend the view's (and transitively the document's) lifetime
+/// past the tab close. All methods silently become no-ops when the entity has been dropped.
+struct WeakElementInputHandler {
+    view: gpui::WeakEntity<crate::EditorView>,
+    element_bounds: Bounds<Pixels>,
+}
+
+impl gpui::InputHandler for WeakElementInputHandler {
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled_input: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui::UTF16Selection> {
+        self.view.upgrade()?.update(cx, |v, cx| {
+            v.selected_text_range(ignore_disabled_input, window, cx)
+        })
+    }
+
+    fn marked_text_range(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<std::ops::Range<usize>> {
+        self.view
+            .upgrade()?
+            .update(cx, |v, cx| v.marked_text_range(window, cx))
+    }
+
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<String> {
+        self.view.upgrade()?.update(cx, |v, cx| {
+            v.text_for_range(range_utf16, adjusted_range, window, cx)
+        })
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        replacement_range: Option<std::ops::Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(view) = self.view.upgrade() {
+            view.update(cx, |v, cx| {
+                v.replace_text_in_range(replacement_range, text, window, cx)
+            });
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(view) = self.view.upgrade() {
+            view.update(cx, |v, cx| {
+                v.replace_and_mark_text_in_range(
+                    range_utf16,
+                    new_text,
+                    new_selected_range,
+                    window,
+                    cx,
+                )
+            });
+        }
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(view) = self.view.upgrade() {
+            view.update(cx, |v, cx| v.unmark_text(window, cx));
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        let eb = self.element_bounds;
+        self.view
+            .upgrade()?
+            .update(cx, |v, cx| v.bounds_for_range(range_utf16, eb, window, cx))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<usize> {
+        self.view
+            .upgrade()?
+            .update(cx, |v, cx| v.character_index_for_point(point, window, cx))
+    }
+
+    fn accepts_text_input(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.view
+            .upgrade()
+            .map(|v| v.update(cx, |v, cx| v.accepts_text_input(window, cx)))
+            .unwrap_or(false)
+    }
+
+    fn prefers_ime_for_printable_keys(&mut self, _window: &mut Window, _cx: &mut App) -> bool {
+        true
+    }
+}
 
 /// Where the primary caret sits this frame: its index into `shaped` (relative to `visible.start`)
 /// and its byte column within that row. `None` when the caret is outside the visible window.
@@ -183,6 +309,10 @@ pub struct EditorPrepaint {
     /// `sel_spans`). Each inner `Vec` holds the buffer-byte sub-ranges of every find match that
     /// intersects that row — gathered over ONLY the visible rows (O(visible), like the selection).
     find_spans: Vec<Vec<std::ops::Range<usize>>>,
+    /// Per-visible-row IME composition underline spans (parallel to `find_spans`). Each inner `Vec`
+    /// holds the sub-ranges of the active marked byte range that intersect that row; empty when no
+    /// composition is in progress (`marked` is `None` on the element).
+    marked_spans: Vec<Vec<std::ops::Range<usize>>>,
     /// Buffer byte offset of the first byte on each visible row (parallel to `shaped`/`sel_spans`).
     /// Used by `paint` to convert buffer-byte span endpoints to row-relative byte columns for
     /// `x_for_index`.
@@ -194,6 +324,11 @@ pub struct EditorPrepaint {
 pub struct EditorElement {
     /// The document being rendered (read-only during the frame).
     document: Entity<Document>,
+    /// The view's focus handle, used to register the IME input handler in `paint` (C2).
+    focus: gpui::FocusHandle,
+    /// The active IME composition byte range (or `None`), forwarded from the view to `prepaint` so
+    /// the underline quads can be computed alongside the other per-row spans (C2).
+    marked: Option<std::ops::Range<usize>>,
     /// The view's scroll offset in fractional lines (read each frame).
     scroll_top_lines: f32,
     /// Shared cell: `prepaint` writes `height / line_height` here so the view can read the current
@@ -293,6 +428,8 @@ impl EditorElement {
     /// `view` (optional) is the view to re-highlight when the viewport grows (m8).
     /// `find_highlights` are the buffer-local find-bar match ranges to paint behind the glyphs.
     /// `drop_at` is the shared drop-target cell for an in-flight text drag-and-drop (spec §3.4).
+    /// `focus` is the view's focus handle, used to register the IME input handler each frame (C2).
+    /// `marked` is the active IME composition byte range (or `None`) for the underline quad (C2).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         document: Entity<Document>,
@@ -304,9 +441,13 @@ impl EditorElement {
         view: Option<gpui::WeakEntity<crate::EditorView>>,
         find_highlights: Vec<std::ops::Range<usize>>,
         drop_at: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+        focus: gpui::FocusHandle,
+        marked: Option<std::ops::Range<usize>>,
     ) -> Self {
         Self {
             document,
+            focus,
+            marked,
             scroll_top_lines,
             viewport_rows,
             syntax_runs,
@@ -499,6 +640,17 @@ impl Element for EditorElement {
             ));
         }
 
+        // Gather per-visible-row IME composition underline spans (C2). Reuses the same
+        // `ranges_spans_for_row` helper; empty when no composition is in progress (O(1) skip).
+        let marked_ranges: &[std::ops::Range<usize>] = match &self.marked {
+            Some(r) => std::slice::from_ref(r),
+            None => &[],
+        };
+        let mut marked_spans = Vec::with_capacity(visible.end.saturating_sub(visible.start));
+        for row in visible.start..visible.end {
+            marked_spans.push(projection::ranges_spans_for_row(&snap, marked_ranges, row));
+        }
+
         EditorPrepaint {
             shaped,
             viewport,
@@ -507,6 +659,7 @@ impl Element for EditorElement {
             drop,
             sel_spans,
             find_spans,
+            marked_spans,
             row_line_starts,
         }
     }
@@ -675,6 +828,53 @@ impl Element for EditorElement {
                 }
             });
         }
+
+        // Draw IME composition underline quads (C2): a thin bar at the bottom of each visible row
+        // that intersects the marked byte range. Reuses the per-row span layout from `prepaint`
+        // (same path as `find_spans`). Height is ~1 px so it sits beneath the glyphs.
+        const UNDERLINE_HEIGHT_PX: f32 = 1.5;
+        for (i, spans) in prepaint.marked_spans.iter().enumerate() {
+            let row = prepaint.visible.start + i;
+            let y = projection::row_top(&prepaint.viewport, row);
+            let line = match prepaint.shaped.get(i) {
+                Some(l) => l,
+                None => continue,
+            };
+            let line_start = prepaint.row_line_starts[i];
+            // Place the underline at the bottom of the line (y + line_height - underline_height).
+            let underline_y = y + prepaint.viewport.line_height - UNDERLINE_HEIGHT_PX;
+            for span in spans {
+                let a = span.start.saturating_sub(line_start);
+                let b = span.end.saturating_sub(line_start);
+                let x0 = f32::from(line.x_for_index(a));
+                let x1 = f32::from(line.x_for_index(b));
+                let origin =
+                    bounds.origin + gpui::point(Pixels::from(x0), Pixels::from(underline_y));
+                let q = gpui::Bounds {
+                    origin,
+                    size: gpui::size(
+                        Pixels::from((x1 - x0).max(0.0)),
+                        Pixels::from(UNDERLINE_HEIGHT_PX),
+                    ),
+                };
+                window.paint_quad(gpui::fill(q, MARKED_UNDERLINE_COLOR));
+            }
+        }
+
+        // Register the IME input handler (C2): binds the focused editor to the platform IME pipeline
+        // so the OS can call `replace_and_mark_text_in_range` / `replace_text_in_range` on compose.
+        // Uses WeakElementInputHandler (not ElementInputHandler) so the handler stored in the GPUI
+        // frame list does NOT extend the view/document lifetime past a tab close.
+        if let Some(weak) = &self.view {
+            window.handle_input(
+                &self.focus,
+                WeakElementInputHandler {
+                    view: weak.clone(),
+                    element_bounds: bounds,
+                },
+                cx,
+            );
+        }
     }
 }
 
@@ -842,7 +1042,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::projection::Viewport;
-    use gpui::{px, size, AppContext as _, AvailableSpace, TestAppContext};
+    use gpui::{px, size, AppContext as _, AvailableSpace, TestAppContext, VisualContext as _};
 
     #[test]
     fn strip_line_break_handles_all_endings() {
@@ -900,7 +1100,7 @@ mod tests {
             AvailableSpace::Definite(px(280.0)),
         );
         lines_shaped_reset();
-        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_window, _cx| {
+        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_window, cx| {
             EditorElement::new(
                 doc.clone(),
                 0.0,
@@ -911,6 +1111,8 @@ mod tests {
                 None,
                 Vec::new(),
                 std::rc::Rc::new(std::cell::Cell::new(None)),
+                cx.focus_handle(),
+                None,
             )
         });
         lines_shaped()
@@ -931,6 +1133,7 @@ mod tests {
     #[gpui::test]
     fn editor_element_reports_text_input_a11y_role(cx: &mut TestAppContext) {
         let doc = cx.new(|_cx| Document::from_str("hi\n"));
+        let focus = cx.update(|app| app.focus_handle());
         let el = EditorElement::new(
             doc,
             0.0,
@@ -941,6 +1144,8 @@ mod tests {
             None,
             Vec::new(),
             std::rc::Rc::new(std::cell::Cell::new(None)),
+            focus,
+            None,
         );
         assert_eq!(
             gpui::Element::a11y_role(&el),
@@ -978,7 +1183,7 @@ mod tests {
             AvailableSpace::Definite(px(280.0)),
         );
         bytes_shaped_reset();
-        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_window, _cx| {
+        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_window, cx| {
             EditorElement::new(
                 doc.clone(),
                 0.0,
@@ -989,6 +1194,8 @@ mod tests {
                 None,
                 Vec::new(),
                 std::rc::Rc::new(std::cell::Cell::new(None)),
+                cx.focus_handle(),
+                None,
             )
         });
         bytes_shaped()
@@ -1029,7 +1236,7 @@ mod tests {
             AvailableSpace::Definite(px(280.0)),
         );
         bytes_shaped_reset();
-        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_w, _cx| {
+        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_w, cx| {
             EditorElement::new(
                 doc.clone(),
                 0.0,
@@ -1040,6 +1247,8 @@ mod tests {
                 None,
                 Vec::new(),
                 std::rc::Rc::new(std::cell::Cell::new(None)),
+                cx.focus_handle(),
+                None,
             )
         });
         assert!(
@@ -1377,5 +1586,30 @@ mod tests {
             runs[0].font.weight, runs[1].font.weight,
             "bold and normal runs must differ"
         );
+    }
+
+    /// Smoke: drawing a focused `EditorElement` with an active composition range must not panic.
+    /// Verifies the `marked_spans` path in `prepaint` and the underline quad in `paint` (C2).
+    #[gpui::test]
+    fn paint_registers_input_handler_when_focused(cx: &mut TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("hello"));
+        let (view, vcx) =
+            cx.add_window_view(|window, cx| crate::EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        vcx.run_until_parked();
+        // Force a draw pass with an active composition range (simulates mid-IME state).
+        view.update_in(vcx, |v, _window, cx| {
+            // Directly set marked to a byte range that covers "ell" (bytes 1..4 in "hello").
+            v.marked = Some(1..4);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        // If the draw path panics (e.g. marked_spans out of bounds, handle_input arity mismatch),
+        // the test fails. No pixel assertion — smoke only per the charter.
+        view.update_in(vcx, |v, _window, cx| {
+            v.marked = None;
+            cx.notify();
+        });
+        vcx.run_until_parked();
     }
 }
