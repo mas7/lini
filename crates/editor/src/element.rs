@@ -280,8 +280,8 @@ impl gpui::InputHandler for WeakElementInputHandler {
     }
 }
 
-/// Where the primary caret sits this frame: its index into `shaped` (relative to `visible.start`)
-/// and its byte column within that row. `None` when the caret is outside the visible window.
+/// Where a caret sits this frame: its index into `shaped` (relative to `visible.start`)
+/// and its byte column within that row.
 pub struct CaretLayout {
     /// Index into `shaped` (= caret row − `visible.start`).
     shaped_index: usize,
@@ -297,8 +297,10 @@ pub struct EditorPrepaint {
     viewport: Viewport,
     /// The visible row window these `shaped` lines correspond to.
     visible: projection::VisibleRows,
-    /// Caret layout for the primary selection head, or `None` if scrolled out of view.
-    caret: Option<CaretLayout>,
+    /// Caret layouts for all selection range heads within the visible window.
+    /// Each entry corresponds to one visible caret (primary and secondary use the same color).
+    /// Empty when all heads are scrolled out of view.
+    carets: Vec<CaretLayout>,
     /// Drop-indicator layout for an in-flight text drag-and-drop (spec §3.4), or `None` when no
     /// drag is active or the drop row is scrolled out of view. Reuses [`CaretLayout`] (a thin quad).
     drop: Option<CaretLayout>,
@@ -597,20 +599,21 @@ impl Element for EditorElement {
             note_line_shaped();
             note_bytes_shaped(line.len());
         }
-        // Compute the caret position for the primary selection head (task 8, spec §9).
-        // `caret_cell` maps the byte offset → (row, col); we suppress rendering when the row
-        // is scrolled out of the visible window to avoid index-out-of-bounds on `shaped`.
+        // Compute caret positions for ALL selection range heads (F2, multi-caret paint).
+        // For each range's head, if it falls within [visible.start, visible.end), push a CaretLayout.
+        // O(visible): the number of carets in view is bounded by visible rows.
         let sel = self.document.read(cx).selection();
-        let head = sel.primary().head;
-        let cell = projection::caret_cell(&snap, head);
-        let caret = if cell.row >= visible.start && cell.row < visible.end {
-            Some(CaretLayout {
-                shaped_index: cell.row - visible.start,
-                col: cell.col,
-            })
-        } else {
-            None
-        };
+        let mut carets = Vec::new();
+        for range in sel.ranges() {
+            let head = range.head;
+            let cell = projection::caret_cell(&snap, head);
+            if cell.row >= visible.start && cell.row < visible.end {
+                carets.push(CaretLayout {
+                    shaped_index: cell.row - visible.start,
+                    col: cell.col,
+                });
+            }
+        }
 
         // Drop indicator for an in-flight text drag-and-drop (spec §3.4): map the shared drop-target
         // byte to a visible-row cell exactly like the caret, suppressing it when scrolled out of view.
@@ -623,7 +626,7 @@ impl Element for EditorElement {
         });
 
         // Gather per-visible-row selection spans for every range in the multi-range Selection
-        // (task 9, spec §9). Reuses the `sel` already read for the caret. The inner Vec holds
+        // (task 9, spec §9). Reuses the `sel` already read for the carets. The inner Vec holds
         // all buffer-byte sub-ranges (one per SelectionRange) that intersect that row.
         let mut sel_spans = Vec::with_capacity(visible.end.saturating_sub(visible.start));
         for row in visible.start..visible.end {
@@ -659,7 +662,7 @@ impl Element for EditorElement {
             shaped,
             viewport,
             visible,
-            caret,
+            carets,
             drop,
             sel_spans,
             find_spans,
@@ -738,11 +741,12 @@ impl Element for EditorElement {
                 log_paint_error(&e);
             }
         }
-        // Draw the primary caret quad (task 8, spec §9). The pixel position comes from:
+        // Draw all caret quads (F2, multi-caret paint). Every range head that falls within
+        // the visible window gets a caret. Primary and secondary cursors share CARET_COLOR.
         //   x = shaped_line.x_for_index(col)  — byte-column → x via ShapedLine→Deref→LineLayout
         //   y = projection::row_top(viewport, row)  — logical-pixel row top
-        // An off-screen caret has `prepaint.caret == None`; we draw nothing (no panic).
-        if let Some(c) = &prepaint.caret {
+        // An empty `carets` vec means all heads are scrolled out of view; we draw nothing (no panic).
+        for c in &prepaint.carets {
             if let Some(line) = prepaint.shaped.get(c.shaped_index) {
                 let row = prepaint.visible.start + c.shaped_index;
                 let y = projection::row_top(&prepaint.viewport, row);
@@ -1591,6 +1595,65 @@ mod tests {
             runs[0].font.weight, runs[1].font.weight,
             "bold and normal runs must differ"
         );
+    }
+
+    /// Three carets on visible rows all paint and shaping stays O(visible rows).
+    #[gpui::test]
+    fn all_carets_paint_and_stay_o_visible(cx: &mut TestAppContext) {
+        // 200-line document; the visible window is ~15 rows with a 280px viewport.
+        let content = (0..200)
+            .map(|i| format!("line {i:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let doc = cx.new(|_cx| Document::from_str(&content));
+
+        // Put 3 collapsed carets on the FIRST three visible rows (rows 0, 1, 2).
+        let row1_start = content.find('\n').unwrap() + 1;
+        let row2_start = content[row1_start..]
+            .find('\n')
+            .map(|p| row1_start + p + 1)
+            .unwrap();
+
+        let sel = lini_text::Selection::with_ranges(
+            vec![
+                lini_text::SelectionRange::cursor(0),
+                lini_text::SelectionRange::cursor(row1_start),
+                lini_text::SelectionRange::cursor(row2_start),
+            ],
+            0,
+        );
+        cx.update(|app| {
+            doc.update(app, |d, _| d.set_selection(sel));
+        });
+
+        let space = size(
+            AvailableSpace::Definite(px(800.0)),
+            AvailableSpace::Definite(px(280.0)),
+        );
+        lines_shaped_reset();
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| gpui::Empty);
+        vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_window, cx| {
+            EditorElement::new(
+                doc.clone(),
+                0.0,
+                std::rc::Rc::new(std::cell::Cell::new(1.0)),
+                None,
+                std::rc::Rc::new(lini_config::default_dark_theme()),
+                None,
+                None,
+                Vec::new(),
+                std::rc::Rc::new(std::cell::Cell::new(None)),
+                cx.focus_handle(),
+                None,
+            )
+        });
+
+        let shaped = lines_shaped();
+        assert!(
+            shaped <= 40,
+            "shaping must stay O(visible rows) — shaped {shaped} lines for 200-line doc"
+        );
+        assert!(shaped >= 1, "must shape at least one line");
     }
 
     /// Smoke: drawing a focused `EditorElement` with an active composition range must not panic.

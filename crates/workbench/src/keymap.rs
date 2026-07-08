@@ -306,6 +306,49 @@ mod tests {
             None,
         ));
         expected.push(KeyBinding::new("cmd-shift-f", actions::FocusSearch, None));
+        // Six multi-cursor / smart-select bindings (Phase 1, Workstream F). These are NOT in any
+        // retired hardcoded keymap, so we cannot pull them from `retired_hardcoded_union()`.
+        // Build them through `lini_editor::bind_command` — the same table the data-driven path
+        // uses — so the oracle stays in sync with the registration table automatically.
+        #[allow(clippy::unwrap_used)]
+        {
+            expected.push(
+                lini_editor::bind_command("editor.addCursorAbove", "cmd-alt-up", Some("Editor"))
+                    .unwrap(),
+            );
+            expected.push(
+                lini_editor::bind_command("editor.addCursorBelow", "cmd-alt-down", Some("Editor"))
+                    .unwrap(),
+            );
+            expected.push(
+                lini_editor::bind_command(
+                    "editor.addSelectionToNextMatch",
+                    "cmd-d",
+                    Some("Editor"),
+                )
+                .unwrap(),
+            );
+            expected.push(
+                lini_editor::bind_command("editor.selectAllMatches", "cmd-shift-l", Some("Editor"))
+                    .unwrap(),
+            );
+            expected.push(
+                lini_editor::bind_command(
+                    "editor.expandSelection",
+                    "ctrl-shift-cmd-right",
+                    Some("Editor"),
+                )
+                .unwrap(),
+            );
+            expected.push(
+                lini_editor::bind_command(
+                    "editor.shrinkSelection",
+                    "ctrl-shift-cmd-left",
+                    Some("Editor"),
+                )
+                .unwrap(),
+            );
+        }
         let expected_set = binding_set(&expected);
 
         // Total binding count is exactly 62 (37 retired + 2 overlays + 4 ⌘F find bindings
@@ -315,8 +358,9 @@ mod tests {
         // + 1 cmd-shift-k delete-line binding + 1 ctrl-shift-j join-lines binding
         // + 1 ctrl-t transpose binding
         // + 2 cmd-enter/cmd-shift-enter open-line bindings
-        // + 2 cmd-//shift-alt-a toggle-comment bindings).
-        const EXPECTED_BINDING_COUNT: usize = 67;
+        // + 2 cmd-//shift-alt-a toggle-comment bindings
+        // + 6 multi-cursor/smart-select bindings (oracle → 73).
+        const EXPECTED_BINDING_COUNT: usize = 73;
         assert_eq!(
             expected_set.len(),
             EXPECTED_BINDING_COUNT,

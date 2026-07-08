@@ -1850,4 +1850,21 @@ mod tests {
         // primary is head row (row0, index 0)
         assert_eq!(sel.primary().head, sel.ranges()[0].head);
     }
+
+    #[test]
+    fn bind_command_covers_new_cursor_commands() {
+        for id in [
+            "editor.addCursorAbove",
+            "editor.addCursorBelow",
+            "editor.addSelectionToNextMatch",
+            "editor.selectAllMatches",
+            "editor.expandSelection",
+            "editor.shrinkSelection",
+        ] {
+            assert!(
+                bind_command(id, "cmd-d", Some("Editor")).is_some(),
+                "{id} unbound"
+            );
+        }
+    }
 }

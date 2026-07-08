@@ -386,3 +386,36 @@ when = "findFocused"
 key = "escape"
 command = "pane.findDismiss"
 when = "findFocused"
+
+# ── Multi-cursor / smart-select (Phase 1, Workstream F) ──────────────────────────
+# New bindings added to the data-driven keymap; not present in any retired hardcoded keymap.
+
+[[binding]]
+key = "cmd-alt-up"
+command = "editor.addCursorAbove"
+when = "editorFocused"
+
+[[binding]]
+key = "cmd-alt-down"
+command = "editor.addCursorBelow"
+when = "editorFocused"
+
+[[binding]]
+key = "cmd-d"
+command = "editor.addSelectionToNextMatch"
+when = "editorFocused"
+
+[[binding]]
+key = "cmd-shift-l"
+command = "editor.selectAllMatches"
+when = "editorFocused"
+
+[[binding]]
+key = "ctrl-shift-cmd-right"
+command = "editor.expandSelection"
+when = "editorFocused"
+
+[[binding]]
+key = "ctrl-shift-cmd-left"
+command = "editor.shrinkSelection"
+when = "editorFocused"
