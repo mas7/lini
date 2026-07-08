@@ -23,3 +23,6 @@ pub use lang_config::{comment_config, indent_config, CommentConfig, IndentConfig
 
 mod brackets;
 pub use brackets::{bracket_pairs, BracketPair, DEFAULT_PAIRS};
+
+mod select;
+pub use select::syntactic_expand;

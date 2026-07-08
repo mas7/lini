@@ -71,7 +71,9 @@ actions!(
         AddCursorAbove,
         AddCursorBelow,
         AddSelectionToNextMatch,
-        SelectAllMatches
+        SelectAllMatches,
+        ExpandSelection,
+        ShrinkSelection
     ]
 );
 
@@ -191,6 +193,8 @@ pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Op
             KeyBinding::new(keystroke, AddSelectionToNextMatch, context)
         }
         "editor.selectAllMatches" => KeyBinding::new(keystroke, SelectAllMatches, context),
+        "editor.expandSelection" => KeyBinding::new(keystroke, ExpandSelection, context),
+        "editor.shrinkSelection" => KeyBinding::new(keystroke, ShrinkSelection, context),
         _ => return None,
     })
 }

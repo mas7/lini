@@ -12,13 +12,13 @@ use crate::input::{
     AddCursorAbove, AddCursorBelow, AddSelectionToNextMatch, Backspace, CamelCase, Copy,
     CopyLineDown, CopyLineUp, Cut, DedupLines, DeleteForward, DeleteLine, DeleteWordLeft,
     DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd, DocStart, DuplicateLineDown,
-    DuplicateLineUp, InsertFinalNewline, InsertLineAbove, InsertLineBelow, InsertNewline,
-    JoinLines, LineEnd, LineStart, LowerCase, MoveDown, MoveLeft, MoveLineDown, MoveLineUp,
-    MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo, ReverseLines, SelectAll,
+    DuplicateLineUp, ExpandSelection, InsertFinalNewline, InsertLineAbove, InsertLineBelow,
+    InsertNewline, JoinLines, LineEnd, LineStart, LowerCase, MoveDown, MoveLeft, MoveLineDown,
+    MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo, ReverseLines, SelectAll,
     SelectAllMatches, SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft,
-    SelectWordRight, SnakeCase, SortLinesAsc, SortLinesDesc, Tab, TitleCase, ToggleBlockComment,
-    ToggleLineComment, Transpose, TrimTrailingWhitespace, Undo, UpperCase, WordLeft, WordPartLeft,
-    WordPartRight, WordRight,
+    SelectWordRight, ShrinkSelection, SnakeCase, SortLinesAsc, SortLinesDesc, Tab, TitleCase,
+    ToggleBlockComment, ToggleLineComment, Transpose, TrimTrailingWhitespace, Undo, UpperCase,
+    WordLeft, WordPartLeft, WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -96,6 +96,10 @@ pub struct EditorView {
     /// `Some(col)` survives traversal through shorter intermediate lines; `None` means "compute
     /// fresh from head on next vertical move". Cleared on any horizontal motion or edit.
     goal_columns: Vec<Option<usize>>,
+    /// Undo stack for smart-select expand/shrink (E2). Each `ExpandSelection` pushes the
+    /// *previous* selection so `ShrinkSelection` can pop it back. Cleared by any non-smart
+    /// selection change (`move_selection`, `edit_with`) so an ordinary motion resets the history.
+    smart_select_stack: Vec<lini_text::Selection>,
     /// The per-buffer syntax state: compiled query, highlight map, token cache, and generation
     /// counter. `None` for plain-text mode (unknown language or failed query compile).
     syntax: Option<EditorSyntax>,
@@ -185,6 +189,7 @@ impl EditorView {
             box_anchor: Rc::new(Cell::new(None)),
             box_started: Rc::new(Cell::new(false)),
             goal_columns: Vec::new(),
+            smart_select_stack: Vec::new(),
             syntax,
             theme,
             indent_cfg,
@@ -353,6 +358,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.goal_columns.clear();
+        self.smart_select_stack.clear();
         // Carry the applied change + snapshots out of the document.update closure.
         let mut applied: Option<(ChangeSet, Snapshot, Snapshot)> = None;
         self.document.update(cx, |doc, cx| {
@@ -423,6 +429,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.goal_columns.clear();
+        self.smart_select_stack.clear();
         self.document.update(cx, |doc, cx| {
             let buf = doc.buffer_ref();
             let sel = buf.selection().clone();
@@ -1104,6 +1111,62 @@ impl EditorView {
         self.move_selection(crate::input::select_all_occurrences, cx);
     }
 
+    /// Syntactic-expand: grow the primary selection to the next enclosing tree-sitter node (E2).
+    ///
+    /// Pushes the current selection onto [`Self::smart_select_stack`] before expanding, so
+    /// `ShrinkSelection` can restore the exact previous state. No-ops when no parse tree is
+    /// available (plain-text mode) or when the selection already covers the whole document.
+    fn on_expand_selection(
+        &mut self,
+        _: &ExpandSelection,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(syntax) = self.syntax.as_ref() else {
+            return;
+        };
+        let cur = self.document.read(cx).selection().clone();
+        let r = cur.primary();
+        let expanded_range =
+            syntax.with_tree(|t| lini_syntax::syntactic_expand(t, r.min()..r.max()));
+        let Some(Some(expanded)) = expanded_range else {
+            return;
+        };
+        // Push the current selection before expanding (allows shrink to restore it exactly).
+        self.smart_select_stack.push(cur.clone());
+        let mut ranges = cur.ranges().to_vec();
+        let pi = cur.primary_index();
+        ranges[pi] = lini_text::SelectionRange {
+            anchor: expanded.start,
+            head: expanded.end,
+        };
+        self.document.update(cx, |doc, cx| {
+            doc.set_selection(lini_text::Selection::with_ranges(ranges, pi));
+            cx.notify();
+        });
+        self.ensure_caret_visible(cx);
+    }
+
+    /// Syntactic-shrink: pop the [`Self::smart_select_stack`] and restore the previous selection.
+    ///
+    /// No-ops when the stack is empty (no prior `ExpandSelection` was dispatched, or a
+    /// non-smart selection change already cleared the stack).
+    fn on_shrink_selection(
+        &mut self,
+        _: &ShrinkSelection,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prev) = self.smart_select_stack.pop() else {
+            return;
+        };
+        self.document.update(cx, |doc, cx| {
+            doc.set_selection(prev);
+            cx.notify();
+        });
+        self.ensure_caret_visible(cx);
+    }
+
     /// Catch-all for printable characters that are not bound to an action.
     fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         // Only handle printable characters (key_char is Some for printable, None for e.g. ctrl-z).
@@ -1645,6 +1708,8 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_add_cursor_below))
             .on_action(cx.listener(Self::on_add_selection_to_next_match))
             .on_action(cx.listener(Self::on_select_all_matches))
+            .on_action(cx.listener(Self::on_expand_selection))
+            .on_action(cx.listener(Self::on_shrink_selection))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(EditorElement::new(
@@ -3236,5 +3301,130 @@ mod tests {
         vcx.run_until_parked();
         let last = doc.read_with(vcx, |d, _| d.selection().primary().head);
         assert_eq!(last, 14, "goal column restores col5 on last row");
+    }
+
+    // ── E2: smart-select expand / shrink ────────────────────────────────────
+
+    /// Dispatching `ExpandSelection` on a Rust doc with a parse tree grows the primary selection
+    /// to the next enclosing syntactic node; dispatching `ShrinkSelection` restores the original.
+    ///
+    /// The view is created with `with_language(…, Some(LanguageId::Rust), …)` so an initial
+    /// parse is triggered. `vcx.run_until_parked()` drives the background parse to completion
+    /// before the action is dispatched (mirrors the bracket-pair tests).
+    #[gpui::test]
+    fn smart_select_expand_shrink(cx: &mut gpui::TestAppContext) {
+        // Source: a Rust identifier ("main") at bytes 3..7 in "fn main() { let x = 1; }".
+        let src = "fn main() { let x = 1; }";
+        let doc = cx.new(|_cx| Document::from_str(src));
+        // Place the caret inside "main" (collapsed at byte 4).
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(4)));
+
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        // Drive the initial background parse to completion so a tree is available.
+        vcx.run_until_parked();
+
+        // Record the initial (collapsed) selection.
+        let initial = doc.read_with(vcx, |d, _| {
+            let r = d.selection().primary();
+            (r.anchor, r.head)
+        });
+        assert_eq!(initial, (4, 4), "initial caret must be collapsed at byte 4");
+
+        // Dispatch ExpandSelection — should grow the selection to a strictly larger node.
+        view.update_in(vcx, |v, window, cx| {
+            v.on_expand_selection(&ExpandSelection, window, cx);
+        });
+        vcx.run_until_parked();
+
+        let after_expand = doc.read_with(vcx, |d, _| {
+            let r = d.selection().primary();
+            (r.min(), r.max())
+        });
+        assert!(
+            after_expand.0 <= 4 && after_expand.1 >= 4
+                && (after_expand.0 < 4 || after_expand.1 > 4),
+            "expand must grow the selection: got {after_expand:?}, expected range strictly containing byte 4"
+        );
+        assert_ne!(
+            after_expand,
+            (4, 4),
+            "expand must produce a non-collapsed selection"
+        );
+
+        // Dispatch ShrinkSelection — must restore the exact original collapsed caret.
+        view.update_in(vcx, |v, window, cx| {
+            v.on_shrink_selection(&ShrinkSelection, window, cx);
+        });
+        vcx.run_until_parked();
+
+        let after_shrink = doc.read_with(vcx, |d, _| {
+            let r = d.selection().primary();
+            (r.anchor, r.head)
+        });
+        assert_eq!(
+            after_shrink, initial,
+            "shrink must restore the original selection; got {after_shrink:?}"
+        );
+    }
+
+    /// A non-smart selection change clears the expand stack: after `ExpandSelection` followed by a
+    /// regular move, `ShrinkSelection` should be a no-op (the stack is empty).
+    #[gpui::test]
+    fn smart_select_stack_cleared_by_move(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        let src = "fn main() { let x = 1; }";
+        let doc = cx.new(|_cx| Document::from_str(src));
+        doc.update(cx, |d, _| d.set_selection(Selection::cursor(4)));
+
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_language(
+                doc.clone(),
+                Some(lini_syntax::LanguageId::Rust),
+                lini_config::default_dark_theme(),
+                window,
+                cx,
+            )
+        });
+        vcx.focus(&view);
+        vcx.run_until_parked();
+
+        // Expand.
+        view.update_in(vcx, |v, window, cx| {
+            v.on_expand_selection(&ExpandSelection, window, cx);
+        });
+        vcx.run_until_parked();
+        let after_expand = doc.read_with(vcx, |d, _| {
+            (d.selection().primary().min(), d.selection().primary().max())
+        });
+        assert_ne!(after_expand, (4, 4), "must have expanded");
+
+        // Move left (non-smart) — clears the stack.
+        vcx.simulate_keystrokes("left");
+        vcx.run_until_parked();
+        let after_move = doc.read_with(vcx, |d, _| {
+            (d.selection().primary().min(), d.selection().primary().max())
+        });
+
+        // Shrink — stack is empty, so nothing should change.
+        view.update_in(vcx, |v, window, cx| {
+            v.on_shrink_selection(&ShrinkSelection, window, cx);
+        });
+        vcx.run_until_parked();
+        let after_shrink = doc.read_with(vcx, |d, _| {
+            (d.selection().primary().min(), d.selection().primary().max())
+        });
+        assert_eq!(
+            after_shrink, after_move,
+            "shrink after a move must be a no-op (stack cleared by move)"
+        );
     }
 }

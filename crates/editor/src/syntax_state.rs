@@ -140,6 +140,15 @@ impl EditorSyntax {
         }
     }
 
+    /// Apply `f` to the current parse tree, returning `Some(R)`, or `None` when no tree is
+    /// available (plain-text mode or before the first background parse completes).
+    ///
+    /// Used by `EditorView::on_expand_selection` to query tree-sitter node ranges without
+    /// exposing the private `Syntax` field.
+    pub fn with_tree<R>(&self, f: impl FnOnce(&tree_sitter::Tree) -> R) -> Option<R> {
+        self.syntax.tree().map(f)
+    }
+
     /// Rebuild the [`HighlightMap`] under `theme` (live theme reload, Task 19).
     ///
     /// Each capture name in the compiled query is re-resolved against the new theme so subsequent
