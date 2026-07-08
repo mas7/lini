@@ -9,12 +9,13 @@ use std::rc::Rc;
 use crate::document::Document;
 use crate::element::EditorElement;
 use crate::input::{
-    Backspace, CamelCase, Copy, CopyLineDown, CopyLineUp, Cut, DedupLines, DeleteForward,
-    DeleteLine, DeleteWordLeft, DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd,
-    DocStart, DuplicateLineDown, DuplicateLineUp, InsertFinalNewline, InsertLineAbove,
-    InsertLineBelow, InsertNewline, JoinLines, LineEnd, LineStart, LowerCase, MoveDown, MoveLeft,
-    MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo,
-    ReverseLines, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft,
+    AddCursorAbove, AddCursorBelow, AddSelectionToNextMatch, Backspace, CamelCase, Copy,
+    CopyLineDown, CopyLineUp, Cut, DedupLines, DeleteForward, DeleteLine, DeleteWordLeft,
+    DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd, DocStart, DuplicateLineDown,
+    DuplicateLineUp, InsertFinalNewline, InsertLineAbove, InsertLineBelow, InsertNewline,
+    JoinLines, LineEnd, LineStart, LowerCase, MoveDown, MoveLeft, MoveLineDown, MoveLineUp,
+    MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo, ReverseLines, SelectAll,
+    SelectAllMatches, SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft,
     SelectWordRight, SnakeCase, SortLinesAsc, SortLinesDesc, Tab, TitleCase, ToggleBlockComment,
     ToggleLineComment, Transpose, TrimTrailingWhitespace, Undo, UpperCase, WordLeft, WordPartLeft,
     WordPartRight, WordRight,
@@ -1053,6 +1054,36 @@ impl EditorView {
         self.move_selection(|buf, _sel| crate::input::select_all(buf), cx);
     }
 
+    /// Add a caret one row above the primary caret, preserving the grapheme column.
+    fn on_add_cursor_above(&mut self, _: &AddCursorAbove, _w: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(|b, s| crate::input::add_cursor_vertical(b, s, -1), cx);
+    }
+
+    /// Add a caret one row below the primary caret, preserving the grapheme column.
+    fn on_add_cursor_below(&mut self, _: &AddCursorBelow, _w: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(|b, s| crate::input::add_cursor_vertical(b, s, 1), cx);
+    }
+
+    /// Add the next occurrence of the primary selection (or word under caret) as a new range.
+    fn on_add_selection_to_next_match(
+        &mut self,
+        _: &AddSelectionToNextMatch,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(crate::input::add_next_occurrence, cx);
+    }
+
+    /// Select all occurrences of the primary selection (or word under caret) in the document.
+    fn on_select_all_matches(
+        &mut self,
+        _: &SelectAllMatches,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(crate::input::select_all_occurrences, cx);
+    }
+
     /// Catch-all for printable characters that are not bound to an action.
     fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         // Only handle printable characters (key_char is Some for printable, None for e.g. ctrl-z).
@@ -1391,7 +1422,11 @@ impl Render for EditorView {
             let view = cx.entity().downgrade();
             Some(Rc::new(
                 move |action: EditorMouse, window: &mut Window, app: &mut gpui::App| match action {
-                    EditorMouse::Down { byte, click_count } => {
+                    EditorMouse::Down {
+                        byte,
+                        click_count,
+                        alt,
+                    } => {
                         focus.focus(window, app);
                         // Read the current (clipped) byte + whether it lands inside a non-empty
                         // primary selection, dropping the borrow before any mutation.
@@ -1403,7 +1438,19 @@ impl Render for EditorView {
                             let (lo, hi) = (r.min(), r.max());
                             (b, lo != hi && (lo..hi).contains(&b), lo, hi)
                         };
-                        if click_count >= 2 {
+                        if alt {
+                            // Alt-click: add a new caret without disturbing existing ranges.
+                            document.update(app, |doc, _| {
+                                let sel = doc.selection().clone();
+                                doc.set_selection(crate::input::add_cursor_at(
+                                    doc.buffer_ref(),
+                                    &sel,
+                                    b,
+                                ));
+                            });
+                            drag_anchor.set(None);
+                            text_drag.set(None);
+                        } else if click_count >= 2 {
                             document.update(app, |doc, _| {
                                 let snap = doc.snapshot();
                                 let (start, end) = word_range(&snap, b);
@@ -1542,6 +1589,10 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_select_all))
+            .on_action(cx.listener(Self::on_add_cursor_above))
+            .on_action(cx.listener(Self::on_add_cursor_below))
+            .on_action(cx.listener(Self::on_add_selection_to_next_match))
+            .on_action(cx.listener(Self::on_select_all_matches))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(EditorElement::new(
@@ -3031,5 +3082,41 @@ mod tests {
         vcx.run_until_parked();
         let r = doc.read_with(vcx, |d, _| d.selection().primary());
         assert_eq!((r.anchor, r.head), (0, 3));
+    }
+
+    // ── B4: alt-click adds a caret ───────────────────────────────────────────
+
+    /// An alt-click (alt modifier held at MouseDown) adds a new caret at the clicked byte without
+    /// disturbing the existing selection. After alt-clicking, the selection must have 2 ranges.
+    #[gpui::test]
+    fn alt_click_adds_a_caret(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, Modifiers, MouseButton, MouseDownEvent};
+
+        let doc = cx.new(|_cx| Document::from_str("abc\ndef\n"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        // Place the primary caret at byte 0 (start of "abc").
+        doc.update(vcx, |d, _| d.set_selection(Selection::cursor(0)));
+        view.update(vcx, |_v, cx| cx.notify());
+        vcx.run_until_parked();
+
+        // Alt-click at x=1,y=lh+2 (start of row 1, "def") with alt modifier set.
+        let lh = crate::element::line_height_px();
+        vcx.simulate_event(MouseDownEvent {
+            position: point(px(1.0), px(lh + 2.0)),
+            button: MouseButton::Left,
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+
+        let sel_len = doc.read_with(vcx, |d, _| d.selection().len());
+        assert_eq!(
+            sel_len, 2,
+            "alt-click should add a caret, giving 2 total ranges"
+        );
     }
 }

@@ -361,11 +361,15 @@ pub struct EditorElement {
 /// under the cursor (hit-tested against the shaped visible lines).
 pub enum EditorMouse {
     /// Left button pressed at `byte`. `click_count` is 1 for a single click, 2 for a double-click.
+    /// When `alt` is `true` the alt modifier was held at press time, signalling an add-caret
+    /// request rather than a regular click/select.
     Down {
         /// Document byte offset under the press.
         byte: usize,
         /// Consecutive-click count (1 = single, 2 = double, …).
         click_count: usize,
+        /// `true` when the alt modifier was held at press time (add-caret / box-select).
+        alt: bool,
     },
     /// Left button held and dragged to `byte` (extends the selection from the press anchor).
     Drag {
@@ -796,6 +800,7 @@ impl Element for EditorElement {
                                 EditorMouse::Down {
                                     byte,
                                     click_count: ev.click_count,
+                                    alt: ev.modifiers.alt,
                                 },
                                 window,
                                 cx,

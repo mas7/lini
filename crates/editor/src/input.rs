@@ -67,7 +67,11 @@ actions!(
         Cut,
         Copy,
         Paste,
-        SelectAll
+        SelectAll,
+        AddCursorAbove,
+        AddCursorBelow,
+        AddSelectionToNextMatch,
+        SelectAllMatches
     ]
 );
 
@@ -181,6 +185,12 @@ pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Op
         "editor.copy" => KeyBinding::new(keystroke, Copy, context),
         "editor.paste" => KeyBinding::new(keystroke, Paste, context),
         "editor.selectAll" => KeyBinding::new(keystroke, SelectAll, context),
+        "editor.addCursorAbove" => KeyBinding::new(keystroke, AddCursorAbove, context),
+        "editor.addCursorBelow" => KeyBinding::new(keystroke, AddCursorBelow, context),
+        "editor.addSelectionToNextMatch" => {
+            KeyBinding::new(keystroke, AddSelectionToNextMatch, context)
+        }
+        "editor.selectAllMatches" => KeyBinding::new(keystroke, SelectAllMatches, context),
         _ => return None,
     })
 }
@@ -815,6 +825,130 @@ pub fn doc_start() -> Selection {
 pub fn doc_end(buf: &Buffer) -> Selection {
     let end = buf.len_bytes();
     Selection::cursor(end)
+}
+
+/// Add a caret one row above or below the primary caret, preserving the grapheme column.
+///
+/// `delta` is `+1` (add below) or `-1` (add above). If the target row would be the same as the
+/// primary's row (e.g., primary is on row 0 and `delta = -1`) the selection is returned unchanged.
+/// The new caret becomes the primary. Column is preserved as a grapheme count.
+pub fn add_cursor_vertical(buf: &Buffer, sel: &Selection, delta: isize) -> Selection {
+    let head = sel.primary().head;
+    let p = buf.byte_to_point(head);
+    let n = delta.unsigned_abs();
+    let target_row = if delta < 0 {
+        p.row.saturating_sub(n)
+    } else {
+        p.row + n
+    };
+    if target_row == p.row {
+        return sel.clone();
+    }
+    let ls = buf.point_to_byte(lini_core::Point { row: p.row, col: 0 });
+    let goal = grapheme_col(buf, ls, head);
+    let tls = buf.point_to_byte(lini_core::Point {
+        row: target_row,
+        col: 0,
+    });
+    let end = buf.line_end(tls);
+    let pos = buf.clip_to_grapheme(byte_at_grapheme_col(buf, tls, end, goal));
+    sel.add_range(SelectionRange::cursor(pos))
+}
+
+/// Add a caret at the given `byte` offset (grapheme-clamped) without disturbing other ranges.
+///
+/// The new caret becomes the primary range.
+pub fn add_cursor_at(buf: &Buffer, sel: &Selection, byte: usize) -> Selection {
+    sel.add_range(SelectionRange::cursor(buf.clip_to_grapheme(byte)))
+}
+
+/// The byte range `[start, end)` of the word at `byte` in `buf`.
+///
+/// A word is a maximal run of characters satisfying `is_alphanumeric() || c == '_'`. Returns
+/// `(byte, byte)` (collapsed) when `byte` is not on a word character. Used as the seed for
+/// occurrence-search when the primary selection is collapsed.
+pub fn word_bounds(buf: &Buffer, byte: usize) -> (usize, usize) {
+    let p = buf.byte_to_point(byte);
+    let ls = buf.point_to_byte(lini_core::Point { row: p.row, col: 0 });
+    let line: String = buf.byte_slice(ls..buf.line_end(ls)).chunks().collect();
+    let off = byte.saturating_sub(ls).min(line.len());
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+
+    let mut run_start: Option<usize> = None;
+    for (i, c) in line.char_indices() {
+        if is_word(c) {
+            run_start.get_or_insert(i);
+        } else if let Some(s) = run_start.take() {
+            if (s..i).contains(&off) {
+                return (ls + s, ls + i);
+            }
+        }
+    }
+    if let Some(s) = run_start {
+        let e = line.len();
+        if off >= s && off <= e {
+            return (ls + s, ls + e);
+        }
+    }
+    (byte, byte)
+}
+
+/// Derive the search seed from `sel`: the primary selection text when non-collapsed, or the word
+/// under the caret when collapsed.
+///
+/// Returns `Some((needle, whole_word))` or `None` when no seed can be determined.
+fn occurrence_seed(buf: &Buffer, sel: &Selection) -> Option<(String, bool)> {
+    let r = sel.primary();
+    if r.min() != r.max() {
+        Some((buf.byte_slice(r.min()..r.max()).chunks().collect(), false))
+    } else {
+        let (s, e) = word_bounds(buf, r.head);
+        if s == e {
+            None
+        } else {
+            Some((buf.byte_slice(s..e).chunks().collect(), true))
+        }
+    }
+}
+
+/// Add the next occurrence of the primary selection (or the word under the caret) as a new range.
+///
+/// Searches forward from the end of the last existing range, wrapping to the document start.
+/// Returns the selection unchanged when no seed or no new match is found.
+pub fn add_next_occurrence(buf: &Buffer, sel: &Selection) -> Selection {
+    let Some((needle, ww)) = occurrence_seed(buf, sel) else {
+        return sel.clone();
+    };
+    let from = sel.ranges().iter().map(|r| r.max()).max().unwrap_or(0);
+    match buf.find_next(&needle, from, ww) {
+        Some(r) => sel.add_range(SelectionRange {
+            anchor: r.start,
+            head: r.end,
+        }),
+        None => sel.clone(),
+    }
+}
+
+/// Select every occurrence of the primary selection (or the word under the caret) in the document.
+///
+/// Returns the selection unchanged when no seed or no matches are found.
+pub fn select_all_occurrences(buf: &Buffer, sel: &Selection) -> Selection {
+    let Some((needle, ww)) = occurrence_seed(buf, sel) else {
+        return sel.clone();
+    };
+    let ranges: Vec<_> = buf
+        .find_all(&needle, ww)
+        .into_iter()
+        .map(|r| SelectionRange {
+            anchor: r.start,
+            head: r.end,
+        })
+        .collect();
+    if ranges.is_empty() {
+        sel.clone()
+    } else {
+        Selection::with_ranges(ranges, 0)
+    }
 }
 
 #[cfg(test)]
@@ -1509,5 +1643,90 @@ mod tests {
                 prop_assert_eq!(b2.len_bytes(), len); // move is length-preserving
             }
         }
+    }
+
+    // ── B2: add-cursor-above/below ────────────────────────────────────────────
+
+    #[test]
+    fn add_cursor_below_adds_caret_same_column() {
+        let b = Buffer::new("abc\ndef\nghi");
+        let sel = Selection::cursor(1); // row 0, col 1
+        let next = add_cursor_vertical(&b, &sel, 1);
+        assert_eq!(next.len(), 2);
+        assert_eq!(next.ranges()[1].head, 5); // row 1, col 1 = byte 5
+        assert_eq!(next.primary().head, 5); // new caret is primary
+    }
+
+    #[test]
+    fn add_cursor_above_adds_caret_same_column() {
+        let b = Buffer::new("abc\ndef\nghi");
+        let sel = Selection::cursor(5); // row 1, col 1
+        let next = add_cursor_vertical(&b, &sel, -1);
+        assert_eq!(next.len(), 2);
+        assert_eq!(next.primary().head, 1); // row 0, col 1 = byte 1
+    }
+
+    #[test]
+    fn add_cursor_vertical_noop_at_top() {
+        let b = Buffer::new("abc");
+        let sel = Selection::cursor(1);
+        let next = add_cursor_vertical(&b, &sel, -1); // no row above
+        assert_eq!(next.len(), 1); // unchanged
+    }
+
+    #[test]
+    fn add_cursor_at_adds_caret() {
+        let b = Buffer::new("abc");
+        let sel = Selection::cursor(0);
+        let next = add_cursor_at(&b, &sel, 2);
+        assert_eq!(next.len(), 2);
+        assert_eq!(next.primary().head, 2);
+    }
+
+    // ── B3: add-next-occurrence / select-all-occurrences ─────────────────────
+
+    #[test]
+    fn add_next_occurrence_selects_following_match() {
+        let b = Buffer::new("foo foo foo");
+        let sel = Selection::with_ranges(vec![SelectionRange { anchor: 0, head: 3 }], 0); // "foo" @0
+        let next = add_next_occurrence(&b, &sel);
+        assert_eq!(next.len(), 2);
+        assert_eq!((next.primary().min(), next.primary().max()), (4, 7));
+    }
+
+    #[test]
+    fn select_all_occurrences_selects_every_match() {
+        let b = Buffer::new("foo foo foo");
+        let sel = Selection::with_ranges(vec![SelectionRange { anchor: 0, head: 3 }], 0);
+        let next = select_all_occurrences(&b, &sel);
+        assert_eq!(next.len(), 3);
+    }
+
+    #[test]
+    fn add_next_occurrence_wraps() {
+        let b = Buffer::new("foo foo");
+        // Select the second "foo" — next should wrap to the first.
+        let sel = Selection::with_ranges(vec![SelectionRange { anchor: 4, head: 7 }], 0);
+        let next = add_next_occurrence(&b, &sel);
+        assert_eq!(next.len(), 2);
+        // The wrapped match at 0..3 should be added.
+        assert!(next.ranges().iter().any(|r| r.min() == 0 && r.max() == 3));
+    }
+
+    #[test]
+    fn add_next_occurrence_from_collapsed_caret_uses_word() {
+        let b = Buffer::new("foo foo");
+        let sel = Selection::cursor(1); // inside first "foo"
+        let next = add_next_occurrence(&b, &sel);
+        // Should add the second "foo" occurrence.
+        assert_eq!(next.len(), 2);
+    }
+
+    #[test]
+    fn select_all_occurrences_from_collapsed_caret_uses_word() {
+        let b = Buffer::new("foo bar foo");
+        let sel = Selection::cursor(1); // inside first "foo"
+        let next = select_all_occurrences(&b, &sel);
+        assert_eq!(next.len(), 2);
     }
 }

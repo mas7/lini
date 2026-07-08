@@ -69,6 +69,8 @@ pub use transaction::{Origin, Transaction};
 
 mod motion;
 
+mod search_in_buffer;
+
 mod edit_ops;
 pub use edit_ops::{
     copy_line, dedup_lines, delete_lines, duplicate_lines, indent_lines, insert_final_newline,
