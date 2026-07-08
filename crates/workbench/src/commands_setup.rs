@@ -75,6 +75,10 @@ pub const CMD_FIND_NEXT: &str = "pane.findNext";
 pub const CMD_FIND_PREV: &str = "pane.findPrev";
 /// `pane.findDismiss` — close the find bar (Escape), gated on `findFocused`.
 pub const CMD_FIND_DISMISS: &str = "pane.findDismiss";
+/// `editor.jumpToBracket` — jump the caret to the matching bracket (gated on `editorFocused`).
+pub const CMD_JUMP_TO_BRACKET: &str = "editor.jumpToBracket";
+/// `editor.selectToBracket` — extend the selection to the matching bracket (gated on `editorFocused`).
+pub const CMD_SELECT_TO_BRACKET: &str = "editor.selectToBracket";
 
 // ── Registry builder ──────────────────────────────────────────────────────────
 
@@ -155,6 +159,10 @@ pub enum PaletteAction {
     FindPrev,
     /// Dismiss the focused pane's find bar.
     FindDismiss,
+    /// Jump the caret to the matching bracket in the focused editor.
+    JumpToBracket,
+    /// Extend the selection to the matching bracket in the focused editor.
+    SelectToBracket,
 }
 
 /// A lookup table from [`CommandId`] to the workbench action it should fire.
@@ -204,6 +212,8 @@ pub fn build_dispatch_table() -> DispatchTable {
     ins(CMD_FIND_NEXT, PaletteAction::FindNext);
     ins(CMD_FIND_PREV, PaletteAction::FindPrev);
     ins(CMD_FIND_DISMISS, PaletteAction::FindDismiss);
+    ins(CMD_JUMP_TO_BRACKET, PaletteAction::JumpToBracket);
+    ins(CMD_SELECT_TO_BRACKET, PaletteAction::SelectToBracket);
 
     t
 }
@@ -254,6 +264,8 @@ mod tests {
                 ("pane.findNext", "Find Next", true),
                 ("pane.findPrev", "Find Previous", true),
                 ("pane.findDismiss", "Close Find", true),
+                ("editor.jumpToBracket", "Jump to Bracket", true),
+                ("editor.selectToBracket", "Select to Bracket", true),
             ],
         );
     }

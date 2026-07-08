@@ -4,7 +4,9 @@
 
 use gpui::{actions, KeyBinding};
 use lini_syntax::BracketPair;
-use lini_text::{Buffer, ChangeSet, Origin, Selection, SelectionRange, TextError, Transaction};
+use lini_text::{
+    Buffer, ChangeSet, Origin, Selection, SelectionRange, Snapshot, TextError, Transaction,
+};
 
 actions!(
     editor,
@@ -73,7 +75,9 @@ actions!(
         AddSelectionToNextMatch,
         SelectAllMatches,
         ExpandSelection,
-        ShrinkSelection
+        ShrinkSelection,
+        JumpToBracket,
+        SelectToBracket
     ]
 );
 
@@ -195,6 +199,8 @@ pub fn bind_command(command: &str, keystroke: &str, context: Option<&str>) -> Op
         "editor.selectAllMatches" => KeyBinding::new(keystroke, SelectAllMatches, context),
         "editor.expandSelection" => KeyBinding::new(keystroke, ExpandSelection, context),
         "editor.shrinkSelection" => KeyBinding::new(keystroke, ShrinkSelection, context),
+        "editor.jumpToBracket" => KeyBinding::new(keystroke, JumpToBracket, context),
+        "editor.selectToBracket" => KeyBinding::new(keystroke, SelectToBracket, context),
         _ => return None,
     })
 }
@@ -420,6 +426,28 @@ pub fn select_all(buf: &Buffer) -> Selection {
         }],
         0,
     )
+}
+
+/// Move the primary caret to the partner of the bracket at/after the caret; unchanged if none.
+pub fn jump_to_bracket(snap: &Snapshot, sel: &Selection) -> Selection {
+    match lini_text::match_at(snap, sel.primary().head, lini_text::DEFAULT_PAIRS) {
+        Some((_here, partner)) => Selection::cursor(partner.start),
+        None => sel.clone(),
+    }
+}
+
+/// Extend the primary selection head to the partner bracket; unchanged if none.
+pub fn select_to_bracket(snap: &Snapshot, sel: &Selection) -> Selection {
+    match lini_text::match_at(snap, sel.primary().head, lini_text::DEFAULT_PAIRS) {
+        Some((_here, partner)) => Selection::new(
+            vec![SelectionRange {
+                anchor: sel.primary().anchor,
+                head: partner.start,
+            }],
+            0,
+        ),
+        None => sel.clone(),
+    }
 }
 
 /// A word char for quote-pairing suppression.
@@ -1866,5 +1894,24 @@ mod tests {
                 "{id} unbound"
             );
         }
+    }
+
+    #[test]
+    fn jump_to_bracket_moves_caret_to_partner() {
+        let b = Buffer::new("a(bc)d");
+        let snap = b.snapshot();
+        let sel = Selection::cursor(1); // on '('
+        let next = jump_to_bracket(&snap, &sel);
+        assert_eq!(next.primary().head, 4, "caret jumps to the ')' at byte 4");
+    }
+
+    #[test]
+    fn select_to_bracket_extends_to_partner() {
+        let b = Buffer::new("a(bc)d");
+        let snap = b.snapshot();
+        let sel = Selection::cursor(1);
+        let next = select_to_bracket(&snap, &sel);
+        assert_eq!(next.primary().anchor, 1);
+        assert_eq!(next.primary().head, 4);
     }
 }

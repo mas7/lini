@@ -13,12 +13,12 @@ use crate::input::{
     CopyLineDown, CopyLineUp, Cut, DedupLines, DeleteForward, DeleteLine, DeleteWordLeft,
     DeleteWordPartLeft, DeleteWordPartRight, DeleteWordRight, DocEnd, DocStart, DuplicateLineDown,
     DuplicateLineUp, ExpandSelection, InsertFinalNewline, InsertLineAbove, InsertLineBelow,
-    InsertNewline, JoinLines, LineEnd, LineStart, LowerCase, MoveDown, MoveLeft, MoveLineDown,
-    MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo, ReverseLines, SelectAll,
-    SelectAllMatches, SelectDown, SelectLeft, SelectRight, SelectUp, SelectWordLeft,
-    SelectWordRight, ShrinkSelection, SnakeCase, SortLinesAsc, SortLinesDesc, Tab, TitleCase,
-    ToggleBlockComment, ToggleLineComment, Transpose, TrimTrailingWhitespace, Undo, UpperCase,
-    WordLeft, WordPartLeft, WordPartRight, WordRight,
+    InsertNewline, JoinLines, JumpToBracket, LineEnd, LineStart, LowerCase, MoveDown, MoveLeft,
+    MoveLineDown, MoveLineUp, MoveRight, MoveUp, Outdent, PageDown, PageUp, Paste, Redo,
+    ReverseLines, SelectAll, SelectAllMatches, SelectDown, SelectLeft, SelectRight,
+    SelectToBracket, SelectUp, SelectWordLeft, SelectWordRight, ShrinkSelection, SnakeCase,
+    SortLinesAsc, SortLinesDesc, Tab, TitleCase, ToggleBlockComment, ToggleLineComment, Transpose,
+    TrimTrailingWhitespace, Undo, UpperCase, WordLeft, WordPartLeft, WordPartRight, WordRight,
 };
 use crate::syntax_state::EditorSyntax;
 use gpui::{
@@ -122,6 +122,10 @@ pub struct EditorView {
     /// through the same per-visible-row quad path as the selection highlight (spec §3.5 decoration
     /// path). Empty when the find bar is closed or has no matches. Driven by the pane's `FindView`.
     find_highlights: Vec<std::ops::Range<usize>>,
+    /// Matched-bracket pair highlight ranges: exactly two byte ranges (open + close bracket) when the
+    /// caret sits on a bracket, or empty otherwise. Painted by the element with a distinct green tint.
+    /// Recomputed on every [`Self::move_selection`] call via [`lini_text::match_at`].
+    bracket_highlights: Vec<std::ops::Range<usize>>,
     /// Active line-number display mode for this editor pane (Workstream C).
     /// Initialized to [`crate::LineNumberMode::Off`] in the `with_language` constructor so
     /// existing pixel-coordinate view tests (which use hard-coded x positions) are unaffected
@@ -213,6 +217,7 @@ impl EditorView {
             comment,
             marked: None,
             find_highlights: Vec::new(),
+            bracket_highlights: Vec::new(),
             line_number_mode: crate::LineNumberMode::Off,
             rulers: Vec::new(),
             wrap_enabled: false,
@@ -459,6 +464,14 @@ impl EditorView {
             cx.notify();
         });
         self.ensure_caret_visible(cx);
+        // Recompute bracket-match highlights for the new caret position.
+        let doc = self.document.read(cx);
+        let snap = doc.snapshot();
+        let head = doc.selection().primary().head;
+        self.bracket_highlights = match lini_text::match_at(&snap, head, lini_text::DEFAULT_PAIRS) {
+            Some((open, close)) => vec![open, close],
+            None => Vec::new(),
+        };
     }
 
     /// Vertical move with goal-column memory (D2). Calls [`crate::input::move_vertical_goal`],
@@ -1200,6 +1213,34 @@ impl EditorView {
         self.ensure_caret_visible(cx);
     }
 
+    /// Jump the primary caret to the partner of the bracket at/after the caret.
+    fn on_jump_to_bracket(
+        &mut self,
+        _: &JumpToBracket,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snap = self.document.read(cx).snapshot();
+        self.move_selection(
+            move |_buf, sel| crate::input::jump_to_bracket(&snap, sel),
+            cx,
+        );
+    }
+
+    /// Extend the primary selection head to the partner bracket.
+    fn on_select_to_bracket(
+        &mut self,
+        _: &SelectToBracket,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snap = self.document.read(cx).snapshot();
+        self.move_selection(
+            move |_buf, sel| crate::input::select_to_bracket(&snap, sel),
+            cx,
+        );
+    }
+
     /// Catch-all for printable characters that are not bound to an action.
     fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         // Only handle printable characters (key_char is Some for printable, None for e.g. ctrl-z).
@@ -1342,6 +1383,23 @@ impl EditorView {
     /// supplied them. Empty when the find bar is closed or has no matches.
     pub fn find_highlights(&self) -> &[std::ops::Range<usize>] {
         &self.find_highlights
+    }
+
+    /// Install the bracket-match highlights (the opening and closing bracket byte ranges). Replaces any
+    /// prior set; `cx.notify()` schedules a repaint.
+    pub fn set_bracket_highlights(
+        &mut self,
+        ranges: Vec<std::ops::Range<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.bracket_highlights = ranges;
+        cx.notify();
+    }
+
+    /// The current bracket-match highlight ranges. Two entries (open, close) when the caret is on a
+    /// bracket; empty otherwise.
+    pub fn bracket_highlights(&self) -> &[std::ops::Range<usize>] {
+        &self.bracket_highlights
     }
 
     /// Set the line-number display mode for this editor pane and schedule a repaint.
@@ -1788,6 +1846,8 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_select_all_matches))
             .on_action(cx.listener(Self::on_expand_selection))
             .on_action(cx.listener(Self::on_shrink_selection))
+            .on_action(cx.listener(Self::on_jump_to_bracket))
+            .on_action(cx.listener(Self::on_select_to_bracket))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
@@ -1816,6 +1876,7 @@ impl Render for EditorView {
                         on_mouse,
                         Some(cx.entity().downgrade()),
                         self.find_highlights.clone(),
+                        self.bracket_highlights.clone(),
                         Rc::clone(&self.drop_at),
                         self.focus.clone(),
                         self.marked.clone(),

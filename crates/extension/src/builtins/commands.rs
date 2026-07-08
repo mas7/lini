@@ -120,6 +120,16 @@ pub fn command_contributions() -> Vec<CommandContribution> {
             title: "Close Find".to_string(),
             when: Some("findFocused".to_string()),
         },
+        CommandContribution {
+            id: "editor.jumpToBracket".to_string(),
+            title: "Jump to Bracket".to_string(),
+            when: Some("editorFocused".to_string()),
+        },
+        CommandContribution {
+            id: "editor.selectToBracket".to_string(),
+            title: "Select to Bracket".to_string(),
+            when: Some("editorFocused".to_string()),
+        },
     ]
 }
 
@@ -151,6 +161,16 @@ mod tests {
         ("pane.findNext", "Find Next", Some("findFocused")),
         ("pane.findPrev", "Find Previous", Some("findFocused")),
         ("pane.findDismiss", "Close Find", Some("findFocused")),
+        (
+            "editor.jumpToBracket",
+            "Jump to Bracket",
+            Some("editorFocused"),
+        ),
+        (
+            "editor.selectToBracket",
+            "Select to Bracket",
+            Some("editorFocused"),
+        ),
     ];
 
     #[test]

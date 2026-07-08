@@ -1002,6 +1002,32 @@ impl Workbench {
                     self.splits
                         .update(cx, |sv, cx| sv.find_dismiss_in_focused(cx));
                 }
+                PaletteAction::JumpToBracket => {
+                    if let Some(path) = self.splits.read(cx).focused_active_path(cx) {
+                        if let Ok(doc) = self.store.update(cx, |s, cx| s.open(&path, cx)) {
+                            doc.update(cx, |d, cx| {
+                                let snap = d.snapshot();
+                                let sel = d.selection().clone();
+                                let next = lini_editor::jump_to_bracket(&snap, &sel);
+                                d.set_selection(next);
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+                PaletteAction::SelectToBracket => {
+                    if let Some(path) = self.splits.read(cx).focused_active_path(cx) {
+                        if let Ok(doc) = self.store.update(cx, |s, cx| s.open(&path, cx)) {
+                            doc.update(cx, |d, cx| {
+                                let snap = d.snapshot();
+                                let sel = d.selection().clone();
+                                let next = lini_editor::select_to_bracket(&snap, &sel);
+                                d.set_selection(next);
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
             },
         }
     }

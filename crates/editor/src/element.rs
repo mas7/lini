@@ -153,6 +153,13 @@ const FIND_HIGHLIGHT_COLOR: Hsla = Hsla {
     l: 0.5,
     a: 0.35,
 };
+/// Matched-bracket highlight color (spec §3.1, FH-D2): a distinct translucent green.
+const BRACKET_MATCH_COLOR: Hsla = Hsla {
+    h: 0.33,
+    s: 0.5,
+    l: 0.45,
+    a: 0.35,
+};
 /// IME composition underline color: a translucent white bar drawn at the bottom of the marked range
 /// to indicate an in-progress composition without obscuring the glyphs (C2).
 const MARKED_UNDERLINE_COLOR: Hsla = Hsla {
@@ -376,6 +383,9 @@ pub struct EditorPrepaint {
     /// `sel_spans`). Each inner `Vec` holds the buffer-byte sub-ranges of every find match that
     /// intersects that row — gathered over ONLY the visible rows (O(visible), like the selection).
     find_spans: Vec<Vec<std::ops::Range<usize>>>,
+    /// Per-visible-row bracket-match highlight spans (parallel to `find_spans`). Contains the two
+    /// bracket ranges clipped to each visible row; empty in the common case (caret not on a bracket).
+    bracket_spans: Vec<Vec<std::ops::Range<usize>>>,
     /// Per-visible-row IME composition underline spans (parallel to `find_spans`). Each inner `Vec`
     /// holds the sub-ranges of the active marked byte range that intersect that row; empty when no
     /// composition is in progress (`marked` is `None` on the element).
@@ -436,6 +446,10 @@ pub struct EditorElement {
     /// per-visible-row quad path as the selection highlight (spec §3.5 decoration path). Empty when
     /// the find bar is closed / has no matches. Cloned from the view each frame.
     find_highlights: Vec<std::ops::Range<usize>>,
+    /// Matched-bracket pair highlight ranges (buffer byte offsets) for the bracket under the caret.
+    /// Contains exactly two ranges (the opening bracket and its partner) or is empty when the caret
+    /// is not on a bracket. Painted with [`BRACKET_MATCH_COLOR`].
+    bracket_highlights: Vec<std::ops::Range<usize>>,
     /// Shared cell holding the current drop-target byte during an intra-editor text drag-and-drop
     /// (spec §3.4); `None` when no drag is in flight. Read each frame to paint the drop indicator.
     drop_at: std::rc::Rc<std::cell::Cell<Option<usize>>>,
@@ -542,6 +556,8 @@ impl EditorElement {
     /// `on_mouse` (optional) reports clicks/drags so the view can move the caret / extend selection.
     /// `view` (optional) is the view to re-highlight when the viewport grows (m8).
     /// `find_highlights` are the buffer-local find-bar match ranges to paint behind the glyphs.
+    /// `bracket_highlights` are the two bracket-match byte ranges (open + close) for the caret
+    /// position; empty when the caret is not on a bracket. Painted with [`BRACKET_MATCH_COLOR`].
     /// `drop_at` is the shared drop-target cell for an in-flight text drag-and-drop (spec §3.4).
     /// `focus` is the view's focus handle, used to register the IME input handler each frame (C2).
     /// `marked` is the active IME composition byte range (or `None`) for the underline quad (C2).
@@ -556,6 +572,7 @@ impl EditorElement {
         on_mouse: Option<EditorMouseHandler>,
         view: Option<gpui::WeakEntity<crate::EditorView>>,
         find_highlights: Vec<std::ops::Range<usize>>,
+        bracket_highlights: Vec<std::ops::Range<usize>>,
         drop_at: std::rc::Rc<std::cell::Cell<Option<usize>>>,
         focus: gpui::FocusHandle,
         marked: Option<std::ops::Range<usize>>,
@@ -572,6 +589,7 @@ impl EditorElement {
             on_mouse,
             view,
             find_highlights,
+            bracket_highlights,
             drop_at,
             gutter,
             rulers: Vec::new(),
@@ -913,6 +931,15 @@ impl Element for EditorElement {
                 row,
             ));
         }
+        // Gather per-visible-row bracket-match spans (spec §3.1, FH-D2). Same pattern as find_spans.
+        let mut bracket_spans = Vec::with_capacity(visible.end.saturating_sub(visible.start));
+        for row in visible.start..visible.end {
+            bracket_spans.push(projection::ranges_spans_for_row(
+                &snap,
+                &self.bracket_highlights,
+                row,
+            ));
+        }
 
         // Gather per-visible-row IME composition underline spans (C2). Reuses the same
         // `ranges_spans_for_row` helper; empty when no composition is in progress (O(1) skip).
@@ -934,6 +961,7 @@ impl Element for EditorElement {
             drop,
             sel_spans,
             find_spans,
+            bracket_spans,
             marked_spans,
             row_line_starts,
             content_left,
@@ -1038,6 +1066,28 @@ impl Element for EditorElement {
                     size: gpui::size(Pixels::from((x1 - x0).max(0.0)), line_height),
                 };
                 window.paint_quad(gpui::fill(q, FIND_HIGHLIGHT_COLOR));
+            }
+        }
+        // Draw bracket-match highlight quads (spec §3.1, FH-D2). Same quad path as find highlights.
+        for (i, spans) in prepaint.bracket_spans.iter().enumerate() {
+            let row = prepaint.visible.start + i;
+            let y = projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
+            let line = match prepaint.shaped.get(i) {
+                Some(l) => l,
+                None => continue,
+            };
+            let line_start = prepaint.row_line_starts[i];
+            for span in spans {
+                let a = span.start.saturating_sub(line_start);
+                let b = span.end.saturating_sub(line_start);
+                let x0 = f32::from(line.x_for_index(a)) + prepaint.content_left;
+                let x1 = f32::from(line.x_for_index(b)) + prepaint.content_left;
+                let origin = bounds.origin + gpui::point(Pixels::from(x0), Pixels::from(y));
+                let q = gpui::Bounds {
+                    origin,
+                    size: gpui::size(Pixels::from((x1 - x0).max(0.0)), line_height),
+                };
+                window.paint_quad(gpui::fill(q, BRACKET_MATCH_COLOR));
             }
         }
         // Draw gutter line-number labels RIGHT-ALIGNED within [0, content_left).
@@ -1482,6 +1532,7 @@ mod tests {
             None,
             None,
             Vec::new(),
+            Vec::new(),
             std::rc::Rc::new(std::cell::Cell::new(None)),
             cx.focus_handle(),
             None,
@@ -1490,6 +1541,15 @@ mod tests {
                 mode: crate::LineNumberMode::Off,
             },
         )
+    }
+
+    #[test]
+    fn bracket_match_paints_two_quads() {
+        // Build a doc "a(b)c", set bracket_highlights = [1..2, 3..4], assert spans gathered.
+        let b = lini_text::Buffer::new("a(b)c");
+        let snap = b.snapshot();
+        let ranges = vec![1..2usize, 3..4usize];
+        assert!(!crate::projection::ranges_spans_for_row(&snap, &ranges, 0).is_empty());
     }
 
     #[test]
@@ -1558,6 +1618,7 @@ mod tests {
                 None,
                 None,
                 Vec::new(),
+                Vec::new(),
                 std::rc::Rc::new(std::cell::Cell::new(None)),
                 cx.focus_handle(),
                 None,
@@ -1594,6 +1655,7 @@ mod tests {
             std::rc::Rc::new(lini_config::default_dark_theme()),
             None,
             None,
+            Vec::new(),
             Vec::new(),
             std::rc::Rc::new(std::cell::Cell::new(None)),
             focus,
@@ -1648,6 +1710,7 @@ mod tests {
                 std::rc::Rc::new(lini_config::default_dark_theme()),
                 None,
                 None,
+                Vec::new(),
                 Vec::new(),
                 std::rc::Rc::new(std::cell::Cell::new(None)),
                 cx.focus_handle(),
@@ -1705,6 +1768,7 @@ mod tests {
                 std::rc::Rc::new(lini_config::default_dark_theme()),
                 None,
                 None,
+                Vec::new(),
                 Vec::new(),
                 std::rc::Rc::new(std::cell::Cell::new(None)),
                 cx.focus_handle(),
@@ -2117,6 +2181,7 @@ mod tests {
                 None,
                 None,
                 Vec::new(),
+                Vec::new(),
                 std::rc::Rc::new(std::cell::Cell::new(None)),
                 cx.focus_handle(),
                 None,
@@ -2154,6 +2219,7 @@ mod tests {
                 std::rc::Rc::new(lini_config::default_dark_theme()),
                 None,
                 None,
+                Vec::new(),
                 Vec::new(),
                 std::rc::Rc::new(std::cell::Cell::new(None)),
                 cx.focus_handle(),
