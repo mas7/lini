@@ -69,6 +69,9 @@ pub use transaction::{Origin, Transaction};
 
 mod motion;
 
+pub mod decoration;
+pub use decoration::{Decoration, DecorationStore};
+
 mod search_in_buffer;
 
 mod edit_ops;

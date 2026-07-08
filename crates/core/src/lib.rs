@@ -12,3 +12,6 @@ pub use coldstart::ColdStart;
 
 pub mod style;
 pub use style::StyleId;
+
+pub mod decoration;
+pub use decoration::DecorationId;

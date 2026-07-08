@@ -9,6 +9,11 @@ pub mod projection;
 mod document;
 pub use document::Document;
 
+mod decorations;
+pub use decorations::{
+    decoration_spans_for_viewport, DecorationStyle, DecorationTable, ResolvedSpan,
+};
+
 mod syntax_state;
 pub use syntax_state::EditorSyntax;
 

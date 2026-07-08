@@ -9,7 +9,10 @@
 
 use std::path::{Path, PathBuf};
 
-use lini_text::{Buffer, ChangeSet, Selection, Snapshot, TextError, Transaction};
+use lini_core::DecorationId;
+use lini_text::{
+    Buffer, ChangeSet, Decoration, DecorationStore, Selection, Snapshot, TextError, Transaction,
+};
 
 /// One open text document: a `text::Buffer` plus file identity and a dirty baseline.
 ///
@@ -23,6 +26,9 @@ pub struct Document {
     /// The [`version()`](Document::version) at the time this document was last opened or saved.
     /// Used to derive [`is_dirty()`](Document::is_dirty).
     saved_version: u64,
+    /// Edit-tracked interval store for decorations (diagnostics, search hits, diff hunks, etc.).
+    /// Remapped automatically through the `ChangeSet` returned by every `apply` call.
+    decorations: DecorationStore,
 }
 
 impl Document {
@@ -34,6 +40,7 @@ impl Document {
             buffer,
             path: None,
             saved_version,
+            decorations: DecorationStore::default(),
         }
     }
 
@@ -46,6 +53,7 @@ impl Document {
             buffer,
             path: None,
             saved_version,
+            decorations: DecorationStore::default(),
         }
     }
 
@@ -60,14 +68,35 @@ impl Document {
             buffer,
             path: Some(path),
             saved_version,
+            decorations: DecorationStore::default(),
         }
     }
 
     /// Apply a transaction — the single edit chokepoint (delegates to `Buffer::apply`). Returns the
     /// applied change so external owners could remap; errors are the buffer's `TextError` (atomic:
     /// a validation error leaves the document untouched).
+    ///
+    /// After a successful apply the decoration store is remapped through the returned `ChangeSet`
+    /// so all decorations follow the edit automatically.
     pub fn apply(&mut self, tx: Transaction) -> Result<ChangeSet, TextError> {
-        self.buffer.apply(tx)
+        let change = self.buffer.apply(tx)?;
+        self.decorations.map(&change);
+        Ok(change)
+    }
+
+    /// Add a range decoration; it is remapped automatically on every subsequent edit.
+    pub fn add_decoration(&mut self, d: Decoration) {
+        self.decorations.insert(d);
+    }
+
+    /// Remove a decoration by id. Returns `true` if anything was removed.
+    pub fn remove_decoration(&mut self, id: DecorationId) -> bool {
+        self.decorations.remove(id)
+    }
+
+    /// The current decoration store (read-only; queried per-viewport by the element).
+    pub fn decorations(&self) -> &DecorationStore {
+        &self.decorations
     }
 
     /// A cheap immutable snapshot for reading/converting (also safe to move off-thread).
@@ -180,6 +209,24 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use lini_text::Origin;
+
+    #[test]
+    fn decorations_remap_on_apply() {
+        use lini_core::{Bias, DecorationId};
+        use lini_text::{Decoration, Origin, Transaction};
+        let mut d = Document::from_str("hello");
+        d.add_decoration(Decoration {
+            id: DecorationId(1),
+            range: 2..4,
+            start_bias: Bias::Right,
+            end_bias: Bias::Left,
+            collapse: false,
+        });
+        // Insert "XY" at 0 -> the decoration shifts to 4..6.
+        d.apply(Transaction::edit(5, 0..0, "XY", Origin::Type).unwrap())
+            .unwrap();
+        assert_eq!(d.decorations().all()[0].range, 4..6);
+    }
 
     #[test]
     fn apply_inserts_and_bumps_version() {
