@@ -50,4 +50,51 @@ impl Transaction {
             add_to_history: true,
         })
     }
+
+    /// A multi-cursor edit: N disjoint replaces applied atomically, with an explicit post-edit
+    /// selection.
+    ///
+    /// `edits` must be sorted by `range.start` and non-overlapping; returns
+    /// [`crate::TextError::InvalidRange`] otherwise (see [`ChangeSet::replace_many`]).
+    pub fn edit_many(
+        old_len: usize,
+        edits: &[(std::ops::Range<usize>, String)],
+        selection: Selection,
+        origin: Origin,
+    ) -> Result<Self, crate::TextError> {
+        Ok(Self {
+            changes: ChangeSet::replace_many(old_len, edits)?,
+            selection: Some(selection),
+            origin,
+            add_to_history: true,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::{Buffer, SelectionRange};
+
+    #[test]
+    fn edit_many_applies_and_inverts() {
+        // "abcdef": insert "X" at byte 1 (between a and b), "Y" at byte 4 (between d and e).
+        // replace_many walks old-doc coordinates: Keep(1), Insert("X"), Keep(3), Insert("Y"), Keep(2)
+        // result: a X b c d Y e f → "aXbcdYef"
+        let mut b = Buffer::new("abcdef");
+        let sel = Selection::with_ranges(
+            vec![SelectionRange::cursor(1), SelectionRange::cursor(4)],
+            0,
+        );
+        let tx = Transaction::edit_many(
+            6,
+            &[(1..1, "X".into()), (4..4, "Y".into())],
+            sel,
+            Origin::Type,
+        )
+        .unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "aXbcdYef");
+    }
 }

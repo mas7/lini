@@ -192,37 +192,83 @@ pub fn clamp_scroll(proposed: f32, line_count: usize, rows_in_view: f32) -> f32 
     proposed.clamp(0.0, max_scroll)
 }
 
-/// Insert `text` at the primary selection range (collapsing it). Builds a `Transaction` from the
-/// current buffer state and the text to insert.
+/// Insert `text` at every selection range (collapsing each).
+///
+/// Builds a single atomic [`Transaction`] via [`Transaction::edit_many`]: one edit per range
+/// in sorted order. The post-edit selection places a collapsed caret after each inserted run,
+/// adjusted for the accumulated offset from earlier inserts.
 pub fn insert_text(buf: &Buffer, sel: &Selection, text: &str) -> Result<Transaction, TextError> {
-    let r = sel.primary();
-    let lo = r.anchor.min(r.head);
-    let hi = r.anchor.max(r.head);
-    Transaction::edit(buf.len_bytes(), lo..hi, text, Origin::Type)
+    let mut edits = Vec::new();
+    let mut carets = Vec::new();
+    let mut delta: isize = 0;
+    for r in sel.ranges() {
+        let lo = r.min();
+        let hi = r.max();
+        edits.push((lo..hi, text.to_string()));
+        // Caret lands after the inserted text, accounting for accumulated delta.
+        let caret = (lo as isize + delta) as usize + text.len();
+        carets.push(SelectionRange::cursor(caret));
+        // Each replace removes (hi-lo) old bytes and inserts text.len() new bytes.
+        delta += text.len() as isize - (hi - lo) as isize;
+    }
+    Transaction::edit_many(
+        buf.len_bytes(),
+        &edits,
+        Selection::with_ranges(carets, sel.primary_index()),
+        Origin::Type,
+    )
 }
 
-/// Backspace: delete one grapheme before the caret (or the selection if non-empty).
+/// Backspace: delete one grapheme before each caret (or each selection range if non-empty).
+///
+/// No-op ranges (caret at doc start with no selection) are skipped; if ALL ranges are
+/// no-ops the returned transaction is identity.
 pub fn backspace(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
-    let r = sel.primary();
-    let lo = r.anchor.min(r.head);
-    let hi = r.anchor.max(r.head);
-    if lo != hi {
-        return Transaction::edit(buf.len_bytes(), lo..hi, "", Origin::Command);
+    let mut edits = Vec::new();
+    let mut carets = Vec::new();
+    let mut delta: isize = 0;
+    for r in sel.ranges() {
+        let (lo, hi) = (r.min(), r.max());
+        let (start, end) = if lo != hi {
+            (lo, hi)
+        } else {
+            (buf.prev_grapheme_boundary(lo), lo)
+        };
+        edits.push((start..end, String::new()));
+        carets.push(SelectionRange::cursor((start as isize + delta) as usize));
+        delta -= (end - start) as isize;
     }
-    let prev = buf.prev_grapheme_boundary(lo);
-    Transaction::edit(buf.len_bytes(), prev..lo, "", Origin::Command)
+    Transaction::edit_many(
+        buf.len_bytes(),
+        &edits,
+        Selection::with_ranges(carets, sel.primary_index()),
+        Origin::Command,
+    )
 }
 
-/// Delete forward: delete one grapheme after the caret (or the selection if non-empty).
+/// Delete forward: delete one grapheme after each caret (or each selection range if non-empty).
 pub fn delete_forward(buf: &Buffer, sel: &Selection) -> Result<Transaction, TextError> {
-    let r = sel.primary();
-    let lo = r.anchor.min(r.head);
-    let hi = r.anchor.max(r.head);
-    if lo != hi {
-        return Transaction::edit(buf.len_bytes(), lo..hi, "", Origin::Command);
+    let mut edits = Vec::new();
+    let mut carets = Vec::new();
+    let mut delta: isize = 0;
+    for r in sel.ranges() {
+        let (lo, hi) = (r.min(), r.max());
+        let (start, end) = if lo != hi {
+            (lo, hi)
+        } else {
+            let next = buf.next_grapheme_boundary(hi);
+            (hi, next)
+        };
+        edits.push((start..end, String::new()));
+        carets.push(SelectionRange::cursor((start as isize + delta) as usize));
+        delta -= (end - start) as isize;
     }
-    let next = buf.next_grapheme_boundary(hi);
-    Transaction::edit(buf.len_bytes(), hi..next, "", Origin::Command)
+    Transaction::edit_many(
+        buf.len_bytes(),
+        &edits,
+        Selection::with_ranges(carets, sel.primary_index()),
+        Origin::Command,
+    )
 }
 
 /// Delete from the caret to the previous word boundary (or the selection if non-empty).
@@ -501,56 +547,75 @@ pub fn drag_text(
     Ok(Some(tx))
 }
 
-/// Move the caret one grapheme to the left (collapses any selection to the lower end).
+/// Move every caret one grapheme to the left (collapses any selection range to its lower end).
 pub fn move_left(buf: &Buffer, sel: &Selection) -> Selection {
-    let r = sel.primary();
-    let lo = r.anchor.min(r.head);
-    let hi = r.anchor.max(r.head);
-    // If a selection exists, collapse to the lower end; otherwise move left one grapheme.
-    let pos = if lo != hi {
-        lo
-    } else {
-        buf.prev_grapheme_boundary(lo)
-    };
-    Selection::new(
-        vec![SelectionRange {
-            anchor: pos,
-            head: pos,
-        }],
-        0,
-    )
+    let ranges = sel
+        .ranges()
+        .iter()
+        .map(|r| {
+            let (lo, hi) = (r.min(), r.max());
+            let pos = if lo != hi {
+                lo
+            } else {
+                buf.prev_grapheme_boundary(lo)
+            };
+            SelectionRange::cursor(pos)
+        })
+        .collect();
+    Selection::with_ranges(ranges, sel.primary_index())
 }
 
-/// Move the caret one grapheme to the right (collapses any selection to the higher end).
+/// Move every caret one grapheme to the right (collapses any selection range to its higher end).
 pub fn move_right(buf: &Buffer, sel: &Selection) -> Selection {
-    let r = sel.primary();
-    let lo = r.anchor.min(r.head);
-    let hi = r.anchor.max(r.head);
-    // If a selection exists, collapse to the higher end; otherwise move right one grapheme.
-    let pos = if lo != hi {
-        hi
-    } else {
-        buf.next_grapheme_boundary(hi)
-    };
-    Selection::new(
-        vec![SelectionRange {
-            anchor: pos,
-            head: pos,
-        }],
-        0,
-    )
+    let ranges = sel
+        .ranges()
+        .iter()
+        .map(|r| {
+            let (lo, hi) = (r.min(), r.max());
+            let pos = if lo != hi {
+                hi
+            } else {
+                buf.next_grapheme_boundary(hi)
+            };
+            SelectionRange::cursor(pos)
+        })
+        .collect();
+    Selection::with_ranges(ranges, sel.primary_index())
 }
 
-/// Move the caret to the end of its line (before any trailing newline).
+/// Move every caret to the start of its line (column 0, before any content).
+///
+/// The `LineStart` (Home) action uses [`smart_home`] for single-caret interactive toggling.
+/// This function provides the simple "go to column 0" primitive used by multi-cursor motions.
+pub fn line_start(buf: &Buffer, sel: &Selection) -> Selection {
+    let ranges = sel
+        .ranges()
+        .iter()
+        .map(|r| {
+            let pos = buf.line_start(r.head);
+            SelectionRange::cursor(pos)
+        })
+        .collect();
+    Selection::with_ranges(ranges, sel.primary_index())
+}
+
+/// Move every caret to the end of its line (before any trailing newline).
 pub fn line_end(buf: &Buffer, sel: &Selection) -> Selection {
-    let head = buf.line_end(sel.primary().head);
-    Selection::new(vec![SelectionRange { anchor: head, head }], 0)
+    let ranges = sel
+        .ranges()
+        .iter()
+        .map(|r| {
+            let pos = buf.line_end(r.head);
+            SelectionRange::cursor(pos)
+        })
+        .collect();
+    Selection::with_ranges(ranges, sel.primary_index())
 }
 
 /// Smart-home (WLE-D10): toggle between the first non-whitespace column and column 0. When the
 /// caret sits anywhere other than the first non-whitespace character it jumps there; when it is
-/// already at the first non-whitespace character it jumps to the true line start (column 0). A line
-/// that is entirely whitespace toggles between its end-of-content and its start.
+/// already at the first non-whitespace character it jumps to the true line start via [`line_start`].
+/// A line that is entirely whitespace toggles between its end-of-content and its start.
 pub fn smart_home(buf: &Buffer, sel: &Selection) -> Selection {
     let head = sel.primary().head;
     let ls = buf.line_start(head);
@@ -562,14 +627,18 @@ pub fn smart_home(buf: &Buffer, sel: &Selection) -> Selection {
             .take_while(|c| c.is_whitespace())
             .map(|c| c.len_utf8())
             .sum::<usize>();
-    let target = if head == first_nonws { ls } else { first_nonws };
-    Selection::new(
-        vec![SelectionRange {
-            anchor: target,
-            head: target,
-        }],
-        0,
-    )
+    if head == first_nonws {
+        // Already at first non-ws: jump to column 0 using the multi-cursor primitive.
+        line_start(buf, sel)
+    } else {
+        Selection::new(
+            vec![SelectionRange {
+                anchor: first_nonws,
+                head: first_nonws,
+            }],
+            0,
+        )
+    }
 }
 
 /// Move the caret one row up (`delta = -1`) or down (`delta = +1`), preserving the **grapheme**
@@ -587,47 +656,46 @@ pub fn smart_home(buf: &Buffer, sel: &Selection) -> Selection {
 /// **Goal-column memory** (remembering the *widest* column across a sequence of vertical moves
 /// through short intervening lines) is deferred to a later phase; passing through a line that is
 /// shorter than `col` will shorten the column for subsequent moves in the same sequence.
+///
+/// Every range in the selection is moved independently (multi-cursor support).
 pub fn move_vertical(buf: &Buffer, sel: &Selection, delta: isize, extend: bool) -> Selection {
-    let head = sel.primary().head;
+    let ranges = sel
+        .ranges()
+        .iter()
+        .map(|r| vertical_one(buf, r, delta, extend))
+        .collect();
+    Selection::with_ranges(ranges, sel.primary_index())
+}
+
+/// Apply one vertical move to a single [`SelectionRange`].
+///
+/// Factor of [`move_vertical`]: maps one range independently so the multi-cursor path
+/// and the single-cursor path share exactly one code path.
+fn vertical_one(buf: &Buffer, r: &SelectionRange, delta: isize, extend: bool) -> SelectionRange {
+    let head = r.head;
     let p = buf.byte_to_point(head);
-    // Honor the full magnitude of `delta`, not just its sign.
     let n = delta.unsigned_abs();
     let target_row = if delta < 0 {
         p.row.saturating_sub(n)
     } else {
-        p.row + n // point_to_byte clamps the row to the last real line
+        p.row + n
     };
-    // The goal column in graphemes on the SOURCE line (byte `col` → grapheme count).
     let source_line_start = buf.point_to_byte(lini_core::Point { row: p.row, col: 0 });
     let goal_col = grapheme_col(buf, source_line_start, head);
-    // Compute the content end of the target line (before any trailing '\n'/'\r\n') so the caret
-    // cannot land on the newline character itself.  `buf.line_end(line_start)` returns the byte
-    // offset immediately before the line terminator (or the document end for the last line).
     let target_line_start = buf.point_to_byte(lini_core::Point {
         row: target_row,
         col: 0,
     });
     let target_content_end = buf.line_end(target_line_start);
-    // Walk `goal_col` graphemes into the target line, clamped to its content end. The result is
-    // already grapheme-aligned, but clip defensively.
     let raw = byte_at_grapheme_col(buf, target_line_start, target_content_end, goal_col);
     let new_head = buf.clip_to_grapheme(raw);
     if extend {
-        Selection::new(
-            vec![SelectionRange {
-                anchor: sel.primary().anchor,
-                head: new_head,
-            }],
-            0,
-        )
+        SelectionRange {
+            anchor: r.anchor,
+            head: new_head,
+        }
     } else {
-        Selection::new(
-            vec![SelectionRange {
-                anchor: new_head,
-                head: new_head,
-            }],
-            0,
-        )
+        SelectionRange::cursor(new_head)
     }
 }
 
@@ -664,32 +732,30 @@ fn byte_at_grapheme_col(buf: &Buffer, line_start: usize, content_end: usize, col
     at.min(content_end)
 }
 
-/// Extend the selection one grapheme to the left (keep anchor, move head).  Used by SelectLeft;
-/// extracted from the view so both selection and non-selection horizontal motion share the same
-/// grapheme-stepping code path.
+/// Extend every selection range one grapheme to the left (keep each anchor, move head).
 pub fn select_left(buf: &Buffer, sel: &Selection) -> Selection {
-    let head = buf.prev_grapheme_boundary(sel.primary().head);
-    Selection::new(
-        vec![SelectionRange {
-            anchor: sel.primary().anchor,
-            head,
-        }],
-        0,
-    )
+    let ranges = sel
+        .ranges()
+        .iter()
+        .map(|r| SelectionRange {
+            anchor: r.anchor,
+            head: buf.prev_grapheme_boundary(r.head),
+        })
+        .collect();
+    Selection::with_ranges(ranges, sel.primary_index())
 }
 
-/// Extend the selection one grapheme to the right (keep anchor, move head).  Used by SelectRight;
-/// extracted from the view so both selection and non-selection horizontal motion share the same
-/// grapheme-stepping code path.
+/// Extend every selection range one grapheme to the right (keep each anchor, move head).
 pub fn select_right(buf: &Buffer, sel: &Selection) -> Selection {
-    let head = buf.next_grapheme_boundary(sel.primary().head);
-    Selection::new(
-        vec![SelectionRange {
-            anchor: sel.primary().anchor,
-            head,
-        }],
-        0,
-    )
+    let ranges = sel
+        .ranges()
+        .iter()
+        .map(|r| SelectionRange {
+            anchor: r.anchor,
+            head: buf.next_grapheme_boundary(r.head),
+        })
+        .collect();
+    Selection::with_ranges(ranges, sel.primary_index())
 }
 
 /// Move the caret to the previous word boundary (collapses any selection).
@@ -1295,6 +1361,136 @@ mod tests {
     fn drag_into_source_is_noop() {
         let b = Buffer::new("abcdef");
         assert!(drag_text(&b, 0..3, 1, false).unwrap().is_none());
+    }
+
+    // ── A4: per-range motion planners ────────────────────────────────────────
+
+    #[test]
+    fn move_left_moves_every_caret() {
+        let b = Buffer::new("abcdef");
+        let sel = Selection::with_ranges(
+            vec![SelectionRange::cursor(2), SelectionRange::cursor(5)],
+            0,
+        );
+        let next = move_left(&b, &sel);
+        assert_eq!(next.len(), 2);
+        assert_eq!(next.ranges()[0].head, 1);
+        assert_eq!(next.ranges()[1].head, 4);
+    }
+
+    #[test]
+    fn move_right_moves_every_caret() {
+        let b = Buffer::new("abcdef");
+        let sel = Selection::with_ranges(
+            vec![SelectionRange::cursor(1), SelectionRange::cursor(3)],
+            0,
+        );
+        let next = move_right(&b, &sel);
+        assert_eq!(next.len(), 2);
+        assert_eq!(next.ranges()[0].head, 2);
+        assert_eq!(next.ranges()[1].head, 4);
+    }
+
+    #[test]
+    fn line_start_moves_every_caret() {
+        let b = Buffer::new("abc\ndef");
+        let sel = Selection::with_ranges(
+            vec![SelectionRange::cursor(2), SelectionRange::cursor(6)],
+            0,
+        );
+        let next = line_start(&b, &sel);
+        assert_eq!(next.ranges()[0].head, 0);
+        assert_eq!(next.ranges()[1].head, 4);
+    }
+
+    #[test]
+    fn line_end_moves_every_caret() {
+        let b = Buffer::new("abc\ndef");
+        let sel = Selection::with_ranges(
+            vec![SelectionRange::cursor(1), SelectionRange::cursor(5)],
+            0,
+        );
+        let next = line_end(&b, &sel);
+        assert_eq!(next.ranges()[0].head, 3);
+        assert_eq!(next.ranges()[1].head, 7);
+    }
+
+    #[test]
+    fn select_left_extends_every_range() {
+        let b = Buffer::new("abcdef");
+        let sel = Selection::with_ranges(
+            vec![
+                SelectionRange { anchor: 3, head: 3 },
+                SelectionRange { anchor: 6, head: 6 },
+            ],
+            0,
+        );
+        let next = select_left(&b, &sel);
+        assert_eq!(next.ranges()[0].anchor, 3);
+        assert_eq!(next.ranges()[0].head, 2);
+        assert_eq!(next.ranges()[1].anchor, 6);
+        assert_eq!(next.ranges()[1].head, 5);
+    }
+
+    #[test]
+    fn select_right_extends_every_range() {
+        let b = Buffer::new("abcdef");
+        let sel = Selection::with_ranges(
+            vec![
+                SelectionRange { anchor: 1, head: 1 },
+                SelectionRange { anchor: 3, head: 3 },
+            ],
+            0,
+        );
+        let next = select_right(&b, &sel);
+        assert_eq!(next.ranges()[0].anchor, 1);
+        assert_eq!(next.ranges()[0].head, 2);
+        assert_eq!(next.ranges()[1].anchor, 3);
+        assert_eq!(next.ranges()[1].head, 4);
+    }
+
+    #[test]
+    fn move_vertical_moves_every_caret() {
+        // "abc\ndef\nghi" — two carets: row 0 col 2 (byte 2) and row 1 col 2 (byte 6).
+        // Moving down 1 should land both on row+1 col 2.
+        let b = Buffer::new("abc\ndef\nghi");
+        let sel = Selection::with_ranges(
+            vec![SelectionRange::cursor(2), SelectionRange::cursor(6)],
+            0,
+        );
+        let next = move_vertical(&b, &sel, 1, false);
+        assert_eq!(next.len(), 2);
+        assert_eq!(next.ranges()[0].head, 6); // row1 col2
+        assert_eq!(next.ranges()[1].head, 10); // row2 col2
+    }
+
+    // ── A3: per-range edit planners ───────────────────────────────────────────
+
+    #[test]
+    fn insert_text_types_at_all_carets() {
+        let mut b = Buffer::new("ab cd");
+        let sel = Selection::with_ranges(
+            vec![SelectionRange::cursor(0), SelectionRange::cursor(3)],
+            0,
+        );
+        let tx = insert_text(&b, &sel, "X").unwrap();
+        let new_sel = tx.selection.clone().unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "Xab Xcd");
+        assert_eq!(new_sel.ranges()[0].head, 1);
+        assert_eq!(new_sel.ranges()[1].head, 5); // 3 + 1 (prior insert) + 1
+    }
+
+    #[test]
+    fn backspace_deletes_at_all_carets() {
+        let mut b = Buffer::new("ab cd");
+        let sel = Selection::with_ranges(
+            vec![SelectionRange::cursor(2), SelectionRange::cursor(5)],
+            0,
+        );
+        let tx = backspace(&b, &sel).unwrap();
+        b.apply(tx).unwrap();
+        assert_eq!(b.text(), "a c"); // deleted 'b' (@1) and 'd' (@4)
     }
 
     proptest! {

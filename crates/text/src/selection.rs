@@ -116,6 +116,62 @@ impl Selection {
     pub fn map(&self, c: &ChangeSet) -> Self {
         Self::new(self.ranges.iter().map(|r| r.map(c)).collect(), self.primary)
     }
+
+    /// Index of the primary range within the (normalized) ranges slice.
+    pub fn primary_index(&self) -> usize {
+        self.primary
+    }
+
+    /// Number of ranges (always ≥ 1).
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// Always returns `false`; provided to satisfy `clippy::len_without_is_empty`.
+    /// A `Selection` is guaranteed non-empty by construction.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Build a `Selection` from `ranges`, normalizing (sort + merge overlaps) and clamping
+    /// `primary` into bounds.  Alias for [`Selection::new`]; provided for the multi-cursor API.
+    pub fn with_ranges(ranges: Vec<SelectionRange>, primary: usize) -> Self {
+        Self::new(ranges, primary)
+    }
+
+    /// Add `r` to the selection, re-normalize, and make `r` the primary range.
+    ///
+    /// After normalization the new primary is the range whose `min()` is ≤ `r.min()` ≤ its `max()`
+    /// (i.e. the range that absorbed `r` after the merge step).
+    pub fn add_range(&self, r: SelectionRange) -> Self {
+        let key = r.min();
+        let mut ranges = self.ranges.clone();
+        ranges.push(r);
+        let mut s = Self::new(ranges, 0);
+        // Find the merged range that covers `key`.
+        if let Some(i) = s
+            .ranges
+            .iter()
+            .position(|x| x.min() <= key && key <= x.max())
+        {
+            s.primary = i;
+        }
+        s
+    }
+
+    /// Advance (or retreat) the primary index by one, wrapping around.
+    pub fn cycle_primary(&self, forward: bool) -> Self {
+        let n = self.ranges.len();
+        let p = if forward {
+            (self.primary + 1) % n
+        } else {
+            (self.primary + n - 1) % n
+        };
+        Self {
+            ranges: self.ranges.clone(),
+            primary: p,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -202,6 +258,55 @@ mod tests {
         assert_eq!(sel.ranges().len(), 1);
         assert_eq!(sel.ranges()[0].min(), 0);
         assert_eq!(sel.ranges()[0].max(), 6);
+    }
+
+    // ── A2 mutator tests ────────────────────────────────────────────────────────
+
+    #[test]
+    fn add_range_makes_new_primary_and_normalizes() {
+        let sel = Selection::cursor(2);
+        let sel = sel.add_range(SelectionRange::cursor(8));
+        assert_eq!(sel.len(), 2);
+        assert_eq!(sel.primary().head, 8); // added range is primary
+        assert_eq!(sel.ranges()[0].head, 2); // still sorted
+    }
+
+    #[test]
+    fn with_ranges_merges_coincident() {
+        let sel = Selection::with_ranges(
+            vec![SelectionRange::cursor(3), SelectionRange::cursor(3)],
+            1,
+        );
+        assert_eq!(sel.len(), 1);
+    }
+
+    #[test]
+    fn primary_index_returns_correct_index() {
+        let sel = Selection::with_ranges(
+            vec![SelectionRange::cursor(0), SelectionRange::cursor(5)],
+            1,
+        );
+        assert_eq!(sel.primary_index(), 1);
+        assert_eq!(sel.primary().head, 5);
+    }
+
+    #[test]
+    fn cycle_primary_forward_wraps() {
+        let sel = Selection::with_ranges(
+            vec![
+                SelectionRange::cursor(0),
+                SelectionRange::cursor(5),
+                SelectionRange::cursor(10),
+            ],
+            2,
+        );
+        assert_eq!(sel.cycle_primary(true).primary_index(), 0); // wraps
+        assert_eq!(sel.cycle_primary(false).primary_index(), 1);
+    }
+
+    #[test]
+    fn is_empty_always_false() {
+        assert!(!Selection::cursor(0).is_empty());
     }
 
     proptest! {

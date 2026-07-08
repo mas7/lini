@@ -257,6 +257,42 @@ impl ChangeSet {
         new
     }
 
+    /// Build a single `ChangeSet` from N disjoint ordered replaces over a document of `old_len` bytes.
+    ///
+    /// `edits` must be in ascending order by `range.start` and must not overlap.
+    /// Returns [`TextError::InvalidRange`] on an out-of-order, overlapping, or out-of-bounds range.
+    /// An empty `edits` slice produces an identity change (all `Keep`).
+    pub fn replace_many(
+        old_len: usize,
+        edits: &[(std::ops::Range<usize>, String)],
+    ) -> Result<Self, TextError> {
+        let mut sections = Vec::new();
+        let mut cursor = 0usize;
+        for (range, text) in edits {
+            if range.start < cursor || range.end < range.start || range.end > old_len {
+                return Err(TextError::InvalidRange {
+                    start: range.start,
+                    end: range.end,
+                    old_len,
+                });
+            }
+            if range.start > cursor {
+                push_section(&mut sections, Section::Keep(range.start - cursor));
+            }
+            if !text.is_empty() {
+                push_section(&mut sections, Section::Insert(text.clone()));
+            }
+            if range.end > range.start {
+                push_section(&mut sections, Section::Remove(range.end - range.start));
+            }
+            cursor = range.end;
+        }
+        if old_len > cursor {
+            push_section(&mut sections, Section::Keep(old_len - cursor));
+        }
+        Ok(Self { sections })
+    }
+
     /// The inverse change: applying `self` to `old` then this inverse restores `old`.
     /// `old` is the document `self` applies to (needed to recover removed text).
     ///
@@ -984,6 +1020,50 @@ mod tests {
                     "Right-bias map_pos diverges at p={} (composed {:?} vs oracle {:?})",
                     p, composed, oracle
                 );
+            }
+        }
+    }
+
+    // ── replace_many ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn replace_many_matches_single_replace_fold() {
+        // "abcdef": replace 1..2 -> "X", 4..5 -> "YY"  =>  "aXcdYYf"
+        let cs = ChangeSet::replace_many(6, &[(1..2, "X".into()), (4..5, "YY".into())]).unwrap();
+        let out = cs.apply(&ropey::Rope::from_str("abcdef")).unwrap();
+        assert_eq!(out.to_string(), "aXcdYYf");
+        assert!(cs.is_well_formed());
+    }
+
+    #[test]
+    fn replace_many_rejects_overlap() {
+        assert!(ChangeSet::replace_many(6, &[(1..3, "X".into()), (2..4, "Y".into())]).is_err());
+    }
+
+    #[test]
+    fn replace_many_empty_edits_is_identity() {
+        let cs = ChangeSet::replace_many(4, &[]).unwrap();
+        let out = cs.apply(&ropey::Rope::from_str("abcd")).unwrap();
+        assert_eq!(out.to_string(), "abcd");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        #[test]
+        fn replace_many_equals_sequential(doc in "[a-f]{0,20}", cuts in proptest::collection::vec(0usize..20, 0..4)) {
+            let len = doc.len();
+            let mut points: Vec<usize> = cuts.into_iter().map(|c| c.min(len)).collect();
+            points.sort_unstable(); points.dedup();
+            let edits: Vec<(std::ops::Range<usize>, String)> =
+                points.windows(2).filter(|w| w[0] < w[1]).map(|w| (w[0]..w[1], "Z".to_string())).collect();
+            // non-overlapping by construction (windows of sorted distinct points)
+            let edits: Vec<_> = edits.into_iter().step_by(2).collect();
+            if let Ok(cs) = ChangeSet::replace_many(len, &edits) {
+                let got = cs.apply(&ropey::Rope::from_str(&doc)).unwrap().to_string();
+                // Oracle: apply right-to-left so earlier offsets stay valid.
+                let mut oracle = doc.clone();
+                for (r, t) in edits.iter().rev() { oracle.replace_range(r.clone(), t); }
+                prop_assert_eq!(got, oracle);
             }
         }
     }
