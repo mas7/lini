@@ -125,6 +125,43 @@ fn row_byte_bounds(snap: &Snapshot, row: usize, line_count: usize) -> (usize, us
     (line_start, line_end)
 }
 
+// ── View-model-aware helpers (Workstream B3) ────────────────────────────────────────────────────
+//
+// These functions replace the legacy `visible_rows` / `row_top` path when a `HeightMap` is
+// present.  Under a uniform `HeightMap` they produce bit-identical results to the legacy
+// functions, so this is a proven no-op refactor.
+
+/// Visible VIEW-row window using the `HeightMap` (pixel-accurate; honors variable heights).
+///
+/// With a `HeightMap::uniform`, this equals `visible_rows` exactly.
+pub fn visible_view_rows(
+    vp: &Viewport,
+    hm: &crate::heights::HeightMap,
+    view_row_count: usize,
+) -> VisibleRows {
+    if view_row_count == 0 || vp.line_height <= 0.0 {
+        return VisibleRows { start: 0, end: 0 };
+    }
+    let top_y = vp.scroll_top_lines * vp.line_height;
+    let (start, _) = hm.view_row_at_y(top_y);
+    let (end_row, _) = hm.view_row_at_y(top_y + vp.height);
+    let end = (end_row + 1).min(view_row_count).max(start);
+    VisibleRows {
+        start: start.min(view_row_count),
+        end,
+    }
+}
+
+/// Top y (element space, logical px) of a view row: `HeightMap` prefix sum minus the scroll offset.
+///
+/// Scroll is expressed in line units (same as `scroll_top_lines`); the base line height from
+/// `HeightMap::base()` converts it to pixels.  Under a uniform map this equals `row_top` exactly.
+pub fn view_row_top(hm: &crate::heights::HeightMap, view_row: usize, scroll_top_lines: f32) -> f32 {
+    hm.y_for_view_row(view_row) - scroll_top_lines * hm.base().max(f32::EPSILON)
+}
+
+// ────────────────────────────────────────────────────────────────────────────────────────────────
+
 /// New `scroll_top_lines` so `caret_row` is fully visible with minimal movement (respects a one-line
 /// margin where the document allows). Idempotent when the caret is already inside the margin.
 pub fn scroll_into_view(vp: &Viewport, caret_row: usize, line_count: usize) -> f32 {
@@ -232,6 +269,17 @@ mod tests {
             prop_assert!((s1 - s2).abs() < 1e-3, "not idempotent: {s1} -> {s2}");
             prop_assert!(s1 >= 0.0);
         }
+    }
+
+    #[test]
+    fn view_helpers_match_legacy_under_identity() {
+        use crate::heights::HeightMap;
+        let vp = vp(5.5, 200.0, 20.0);
+        let hm = HeightMap::uniform(100, 20.0);
+        let vr = visible_view_rows(&vp, &hm, 100);
+        let legacy = visible_rows(&vp, 100);
+        assert_eq!((vr.start, vr.end), (legacy.start, legacy.end));
+        assert!((view_row_top(&hm, 7, vp.scroll_top_lines) - row_top(&vp, 7)).abs() < 1e-3);
     }
 
     #[test]

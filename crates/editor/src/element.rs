@@ -297,6 +297,9 @@ pub struct EditorPrepaint {
     viewport: Viewport,
     /// The visible row window these `shaped` lines correspond to.
     visible: projection::VisibleRows,
+    /// Per-frame height map (uniform under the identity ViewModel; variable once soft-wrap lands).
+    /// Stored here so `paint` can call `projection::view_row_top` without rebuilding it.
+    hm: crate::heights::HeightMap,
     /// Caret layouts for all selection range heads within the visible window.
     /// Each entry corresponds to one visible caret (primary and secondary use the same color).
     /// Empty when all heads are scrolled out of view.
@@ -547,22 +550,29 @@ impl Element for EditorElement {
         }
         let snap = self.document.read(cx).snapshot();
         let line_count = snap.len_lines();
-        let visible = projection::visible_rows(&viewport, line_count);
+        // Build the identity ViewModel (1:1 model row → view row) and a uniform HeightMap (all rows
+        // equal to `line_height`). These are the no-op spine: with identity/uniform instances every
+        // projection call produces bit-identical results to the old `visible_rows`/`row_top` path.
+        // Soft-wrap (Workstream H) will install non-trivial wraps; variable-height widgets will call
+        // `hm.set_row_height` — neither changes anything here.
+        let hm = crate::heights::HeightMap::uniform(line_count, line_height);
+        let vm = crate::viewmodel::ViewModel::identity(line_count);
+        let visible = projection::visible_view_rows(&viewport, &hm, vm.view_row_count());
 
         let font = Self::font();
         let mut shaped = Vec::with_capacity(visible.end.saturating_sub(visible.start));
         let mut row_line_starts = Vec::with_capacity(visible.end.saturating_sub(visible.start));
-        for row in visible.start..visible.end {
-            let line_start = snap.point_to_byte(lini_core::Point { row, col: 0 });
+        for view_row in visible.start..visible.end {
+            // Resolve this view row to (model_row, segment, byte_range_within_line) via the
+            // ViewModel.  Under the identity map: model_row == view_row, seg == 0,
+            // byte_range == 0..line_len_bytes — identical to the old direct `row` loop.
+            let (row, _seg, byte_range) = vm.resolve_view_row(&snap, view_row);
+            let line_start =
+                snap.point_to_byte(lini_core::Point { row, col: 0 }) + byte_range.start;
             row_line_starts.push(line_start);
-            let line_end = if row + 1 < line_count {
-                snap.point_to_byte(lini_core::Point {
-                    row: row + 1,
-                    col: 0,
-                })
-            } else {
-                snap.len_bytes()
-            };
+            let seg_end_byte =
+                snap.point_to_byte(lini_core::Point { row, col: 0 }) + byte_range.end;
+            let line_end = seg_end_byte;
             // INT-1: single-chunk fast path borrows the rope slice (no per-frame String for the
             // common case); multi-chunk lines fall back to a collected String.
             // `strip_line_break` removes the trailing break either way.
@@ -662,6 +672,7 @@ impl Element for EditorElement {
             shaped,
             viewport,
             visible,
+            hm,
             carets,
             drop,
             sel_spans,
@@ -687,7 +698,7 @@ impl Element for EditorElement {
         // then pixel x via the shaped line's `x_for_index` (task 9, spec §9).
         for (i, spans) in prepaint.sel_spans.iter().enumerate() {
             let row = prepaint.visible.start + i;
-            let y = projection::row_top(&prepaint.viewport, row);
+            let y = projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
             let line = match prepaint.shaped.get(i) {
                 Some(l) => l,
                 None => continue,
@@ -712,7 +723,7 @@ impl Element for EditorElement {
         // columns → pixel x via the shaped line — filled with the distinct `FIND_HIGHLIGHT_COLOR`.
         for (i, spans) in prepaint.find_spans.iter().enumerate() {
             let row = prepaint.visible.start + i;
-            let y = projection::row_top(&prepaint.viewport, row);
+            let y = projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
             let line = match prepaint.shaped.get(i) {
                 Some(l) => l,
                 None => continue,
@@ -733,7 +744,7 @@ impl Element for EditorElement {
         }
         for (i, line) in prepaint.shaped.iter().enumerate() {
             let row = prepaint.visible.start + i;
-            let y = projection::row_top(&prepaint.viewport, row);
+            let y = projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
             let origin = bounds.origin + gpui::point(Pixels::ZERO, Pixels::from(y));
             // shape_line → paint can fail (e.g. atlas full); at the binary edge a failed line draw
             // is logged, not unwrapped — a dropped frame line is preferable to a crash.
@@ -749,7 +760,8 @@ impl Element for EditorElement {
         for c in &prepaint.carets {
             if let Some(line) = prepaint.shaped.get(c.shaped_index) {
                 let row = prepaint.visible.start + c.shaped_index;
-                let y = projection::row_top(&prepaint.viewport, row);
+                let y =
+                    projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
                 // x_for_index returns Pixels (via ShapedLine's Deref to Arc<LineLayout>).
                 let x = line.x_for_index(c.col);
                 let origin = bounds.origin + gpui::point(x, Pixels::from(y));
@@ -766,7 +778,8 @@ impl Element for EditorElement {
         if let Some(d) = &prepaint.drop {
             if let Some(line) = prepaint.shaped.get(d.shaped_index) {
                 let row = prepaint.visible.start + d.shaped_index;
-                let y = projection::row_top(&prepaint.viewport, row);
+                let y =
+                    projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
                 let x = line.x_for_index(d.col);
                 let origin = bounds.origin + gpui::point(x, Pixels::from(y));
                 let drop_bounds = gpui::Bounds {
@@ -844,7 +857,7 @@ impl Element for EditorElement {
         const UNDERLINE_HEIGHT_PX: f32 = 1.5;
         for (i, spans) in prepaint.marked_spans.iter().enumerate() {
             let row = prepaint.visible.start + i;
-            let y = projection::row_top(&prepaint.viewport, row);
+            let y = projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
             let line = match prepaint.shaped.get(i) {
                 Some(l) => l,
                 None => continue,
@@ -1594,6 +1607,26 @@ mod tests {
         assert_ne!(
             runs[0].font.weight, runs[1].font.weight,
             "bold and normal runs must differ"
+        );
+    }
+
+    /// Under the identity ViewModel the element shapes the same bounded row count as before (B4).
+    ///
+    /// This asserts that routing the visible window through `visible_view_rows` + `ViewModel::identity`
+    /// does NOT change the O(visible) shaping invariant: a tiny doc and a 100x-larger doc must shape
+    /// the same ≤ 16 lines.
+    #[gpui::test]
+    fn identity_view_rows_shape_same_as_model_rows(cx: &mut TestAppContext) {
+        let n = 50usize;
+        let small = shaped_for_doc(cx, n);
+        let huge = shaped_for_doc(cx, n * 100);
+        assert_eq!(
+            small, huge,
+            "identity view-model must not change the O(visible) bound"
+        );
+        assert!(
+            huge <= 16,
+            "shaped {huge} rows — identity ViewModel broke virtualization"
         );
     }
 

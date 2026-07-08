@@ -6,6 +6,12 @@
 pub mod diag;
 pub mod projection;
 
+mod heights;
+pub use heights::HeightMap;
+
+mod viewmodel;
+pub use viewmodel::{ViewModel, ViewPoint};
+
 mod document;
 pub use document::Document;
 
