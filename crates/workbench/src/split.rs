@@ -629,6 +629,30 @@ impl SplitView {
         }
     }
 
+    /// Replace the active find match in the focused pane (`pane.replace`).
+    pub fn find_replace_in_focused(&mut self, cx: &mut Context<Self>) {
+        let id = self.splits.focused();
+        if let Some(pane_entity) = self.panes.get(&id).cloned() {
+            pane_entity.update(cx, |pane, cx| pane.find_replace_active(cx));
+        }
+    }
+
+    /// Replace all find matches in the focused pane (`pane.replaceAll`).
+    pub fn find_replace_all_in_focused(&mut self, cx: &mut Context<Self>) {
+        let id = self.splits.focused();
+        if let Some(pane_entity) = self.panes.get(&id).cloned() {
+            pane_entity.update(cx, |pane, cx| pane.find_replace_all(cx));
+        }
+    }
+
+    /// Toggle the replace row in the focused pane's find bar (`pane.toggleReplace`).
+    pub fn find_toggle_replace_in_focused(&mut self, cx: &mut Context<Self>) {
+        let id = self.splits.focused();
+        if let Some(pane_entity) = self.panes.get(&id).cloned() {
+            pane_entity.update(cx, |pane, cx| pane.find_toggle_replace(cx));
+        }
+    }
+
     /// Return a reference to the `Entity<Pane>` for `id`, or `None` if not present.
     ///
     /// Available for test-only inspection (e.g. asserting `active_doc_id` equality).

@@ -238,8 +238,8 @@ mod tests {
         // Order + ids preserved.
         let ids: Vec<&str> = reg.all().map(|c| c.id.as_str()).collect();
         assert_eq!(ids[0], "workbench.saveFile");
-        assert_eq!(ids.last(), Some(&"editor.selectToBracket"));
-        assert_eq!(ids.len(), 22);
+        assert_eq!(ids.last(), Some(&"pane.toggleReplace"));
+        assert_eq!(ids.len(), 25);
 
         // `when` semantics preserved: editor.undo hidden with no focus, shown when editorFocused.
         let undo: lini_commands::CommandId = "editor.undo".into();
@@ -313,6 +313,9 @@ mod tests {
             ("pane.findDismiss", "Close Find", true),
             ("editor.jumpToBracket", "Jump to Bracket", true),
             ("editor.selectToBracket", "Select to Bracket", true),
+            ("pane.replace", "Replace in File", true),
+            ("pane.replaceAll", "Replace All in File", true),
+            ("pane.toggleReplace", "Toggle Replace Bar", true),
         ];
         let (reg, warnings) = command_registry_from_contributions(&command_contributions());
         assert!(warnings.is_empty(), "{warnings:?}");

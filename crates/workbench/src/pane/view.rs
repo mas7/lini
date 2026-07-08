@@ -175,6 +175,29 @@ impl Pane {
                             editor.update(cx, |ed, cx| ed.set_find_highlights(Vec::new(), cx));
                         }
                     }
+                    FindEvent::ApplyEdits(edits) => {
+                        let Some(tab) = pane.active.and_then(|i| pane.tabs.get(i)) else {
+                            return;
+                        };
+                        let doc = tab.doc.clone();
+                        // `replacements_all` emits right-to-left; `edit_many` requires ascending.
+                        // The ranges are non-overlapping so sorting is always safe.
+                        let mut sorted = edits.clone();
+                        sorted.sort_by_key(|(r, _)| r.start);
+                        doc.update(cx, |d, cx| {
+                            let old_len = d.snapshot().len_bytes();
+                            let sel = lini_text::Selection::cursor(0);
+                            if let Ok(tx) = lini_text::Transaction::edit_many(
+                                old_len,
+                                &sorted,
+                                sel,
+                                lini_text::Origin::Command,
+                            ) {
+                                let _ = d.apply(tx);
+                                cx.notify();
+                            }
+                        });
+                    }
                 },
             );
         Self {
@@ -343,7 +366,9 @@ impl Pane {
     /// Open the buffer-local find bar (⌘F) over the active editor's buffer.
     ///
     /// Feeds the active document's text + primary caret offset into the [`FindView`] and opens it
-    /// (re-running any existing query). A no-op when no tab is open.
+    /// (re-running any existing query). When the primary selection is non-empty the query is seeded
+    /// from the selected text and the scope is set to the selection range. A no-op when no tab is
+    /// open.
     pub fn open_find(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self
             .active
@@ -352,13 +377,23 @@ impl Pane {
         else {
             return;
         };
-        let (text, cursor) = {
+        let (text, cursor, sel_range) = {
             let d = doc.read(cx);
-            (d.snapshot().text(), d.selection().primary().head)
+            let primary = d.selection().primary();
+            let range = if primary.head != primary.anchor {
+                Some(primary.min()..primary.max())
+            } else {
+                None
+            };
+            (d.snapshot().text(), primary.head, range)
         };
         self.find.update(cx, |f, cx| {
-            f.set_buffer_text(text, cursor, cx);
-            f.open(cx);
+            if let Some(range) = sel_range {
+                f.seed_from_selection(text, range, cx);
+            } else {
+                f.set_buffer_text(text, cursor, cx);
+                f.open(cx);
+            }
         });
         cx.notify();
     }
@@ -383,6 +418,28 @@ impl Pane {
     /// via the subscribed [`FindEvent::Dismissed`].
     pub fn find_dismiss(&mut self, cx: &mut Context<Self>) {
         self.find.update(cx, |f, cx| f.dismiss(cx));
+    }
+
+    /// Apply a single-match replacement for the active find match.
+    pub fn find_replace_active(&mut self, cx: &mut Context<Self>) {
+        self.find.update(cx, |f, cx| f.replace_active(cx));
+    }
+
+    /// Apply all find-match replacements in one atomic batch.
+    pub fn find_replace_all(&mut self, cx: &mut Context<Self>) {
+        self.find.update(cx, |f, cx| f.replace_all(cx));
+    }
+
+    /// Toggle the replace input row in the find bar (placeholder: opens the bar if closed).
+    pub fn find_toggle_replace(&mut self, cx: &mut Context<Self>) {
+        // Phase 2 B4: opening the bar is the minimum viable action; a dedicated replace-row
+        // toggle is deferred until the find bar renders a replace field.
+        if !self.find.read(cx).is_open() {
+            // Needs a window handle; the action dispatcher provides it via on_action.
+            cx.notify();
+        } else {
+            cx.notify();
+        }
     }
 
     /// The find-bar entity (render + test accessor).

@@ -1028,6 +1028,18 @@ impl Workbench {
                         }
                     }
                 }
+                PaletteAction::Replace => {
+                    self.splits
+                        .update(cx, |sv, cx| sv.find_replace_in_focused(cx));
+                }
+                PaletteAction::ReplaceAll => {
+                    self.splits
+                        .update(cx, |sv, cx| sv.find_replace_all_in_focused(cx));
+                }
+                PaletteAction::ToggleReplace => {
+                    self.splits
+                        .update(cx, |sv, cx| sv.find_toggle_replace_in_focused(cx));
+                }
             },
         }
     }

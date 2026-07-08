@@ -130,6 +130,21 @@ pub fn command_contributions() -> Vec<CommandContribution> {
             title: "Select to Bracket".to_string(),
             when: Some("editorFocused".to_string()),
         },
+        CommandContribution {
+            id: "pane.replace".to_string(),
+            title: "Replace in File".to_string(),
+            when: Some("findFocused".to_string()),
+        },
+        CommandContribution {
+            id: "pane.replaceAll".to_string(),
+            title: "Replace All in File".to_string(),
+            when: Some("findFocused".to_string()),
+        },
+        CommandContribution {
+            id: "pane.toggleReplace".to_string(),
+            title: "Toggle Replace Bar".to_string(),
+            when: Some("editorFocused".to_string()),
+        },
     ]
 }
 
@@ -169,6 +184,17 @@ mod tests {
         (
             "editor.selectToBracket",
             "Select to Bracket",
+            Some("editorFocused"),
+        ),
+        ("pane.replace", "Replace in File", Some("findFocused")),
+        (
+            "pane.replaceAll",
+            "Replace All in File",
+            Some("findFocused"),
+        ),
+        (
+            "pane.toggleReplace",
+            "Toggle Replace Bar",
             Some("editorFocused"),
         ),
     ];

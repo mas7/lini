@@ -79,6 +79,13 @@ pub const CMD_FIND_DISMISS: &str = "pane.findDismiss";
 pub const CMD_JUMP_TO_BRACKET: &str = "editor.jumpToBracket";
 /// `editor.selectToBracket` — extend the selection to the matching bracket (gated on `editorFocused`).
 pub const CMD_SELECT_TO_BRACKET: &str = "editor.selectToBracket";
+/// `pane.replace` — replace the active find match (gated on `findFocused`; no default binding).
+pub const CMD_REPLACE: &str = "pane.replace";
+/// `pane.replaceAll` — replace all find matches (gated on `findFocused`; no default binding).
+pub const CMD_REPLACE_ALL: &str = "pane.replaceAll";
+/// `pane.toggleReplace` — toggle the replace input row in the find bar (gated on `editorFocused`;
+/// no default binding).
+pub const CMD_TOGGLE_REPLACE: &str = "pane.toggleReplace";
 
 // ── Registry builder ──────────────────────────────────────────────────────────
 
@@ -163,6 +170,12 @@ pub enum PaletteAction {
     JumpToBracket,
     /// Extend the selection to the matching bracket in the focused editor.
     SelectToBracket,
+    /// Replace the active find match in the focused pane's find bar.
+    Replace,
+    /// Replace all find matches in the focused pane's find bar.
+    ReplaceAll,
+    /// Toggle the replace input row in the focused pane's find bar.
+    ToggleReplace,
 }
 
 /// A lookup table from [`CommandId`] to the workbench action it should fire.
@@ -214,6 +227,9 @@ pub fn build_dispatch_table() -> DispatchTable {
     ins(CMD_FIND_DISMISS, PaletteAction::FindDismiss);
     ins(CMD_JUMP_TO_BRACKET, PaletteAction::JumpToBracket);
     ins(CMD_SELECT_TO_BRACKET, PaletteAction::SelectToBracket);
+    ins(CMD_REPLACE, PaletteAction::Replace);
+    ins(CMD_REPLACE_ALL, PaletteAction::ReplaceAll);
+    ins(CMD_TOGGLE_REPLACE, PaletteAction::ToggleReplace);
 
     t
 }
@@ -266,6 +282,9 @@ mod tests {
                 ("pane.findDismiss", "Close Find", true),
                 ("editor.jumpToBracket", "Jump to Bracket", true),
                 ("editor.selectToBracket", "Select to Bracket", true),
+                ("pane.replace", "Replace in File", true),
+                ("pane.replaceAll", "Replace All in File", true),
+                ("pane.toggleReplace", "Toggle Replace Bar", true),
             ],
         );
     }

@@ -30,7 +30,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui::TestAppContext;
+use gpui::{prelude::*, TestAppContext};
 use lini_fs::{FileSystemProvider, InMemoryFs};
 
 use crate::Workbench;
@@ -216,6 +216,59 @@ async fn chrome_a11y_roles_present(cx: &mut TestAppContext) {
 // ════════════════════════════════════════════════════════════════════════════════
 // §4.6 — built-ins-as-contributions: zero theme/command drift, end-to-end.
 // ════════════════════════════════════════════════════════════════════════════════
+
+// ── B4: replace-all mutates the document through the Document chokepoint ────────
+
+/// B4 gate — driving the find bar to replace "foo"→"bar" over "foo foo" via
+/// [`FindView::replace_all`] must mutate the active document's text to `"bar bar"`.
+/// Proves the full pipeline: `FindEvent::ApplyEdits` → pane subscription →
+/// `Transaction::edit_many` (ascending sort) → `Document::apply` (the single edit chokepoint).
+#[gpui::test]
+async fn replace_all_mutates_document_through_apply(cx: &mut gpui::TestAppContext) {
+    use crate::buffer_store::BufferStore;
+    use crate::pane::Pane;
+    use lini_fs::{FileSystemProvider as _, InMemoryFs};
+    use std::sync::Arc;
+
+    let fs = Arc::new(InMemoryFs::new());
+    fs.create_dir(Path::new("/r")).unwrap();
+    fs.write(Path::new("/r/a.txt"), b"foo foo").unwrap();
+    let provider: Arc<dyn lini_fs::FileSystemProvider> = fs;
+    let store = cx.new(|_| BufferStore::new(provider));
+
+    let (pane, vcx) = cx.add_window_view(|window, cx| {
+        let mut p = Pane::new(store, cx);
+        p.open(Path::new("/r/a.txt"), window, cx).unwrap();
+        p
+    });
+    vcx.run_until_parked();
+
+    // Feed buffer text into the find bar, set query + replacement.
+    pane.update_in(vcx, |p, window, cx| p.open_find(window, cx));
+    pane.update(vcx, |p, cx| {
+        p.find_set_query("foo", false, cx);
+        p.find().update(cx, |f, cx| f.set_replace("bar", cx));
+    });
+    vcx.run_until_parked();
+
+    // Confirm two matches found before replacing.
+    assert_eq!(
+        pane.read_with(vcx, |p, cx| p.find().read(cx).match_count()),
+        2,
+        "find bar must see both 'foo' matches before replace-all"
+    );
+
+    // Fire replace-all — the pane subscription applies the edits through Document::apply.
+    pane.update(vcx, |p, cx| {
+        p.find().update(cx, |f, cx| f.replace_all(cx));
+    });
+    vcx.run_until_parked();
+
+    // Assert the document text was mutated through the chokepoint.
+    let doc = pane.read_with(vcx, |p, _| p.tab_doc(0).unwrap());
+    let text = doc.read_with(vcx, |d, _| d.snapshot().text());
+    assert_eq!(text, "bar bar", "replace-all must mutate the document text");
+}
 
 /// §4.6 (the no-drift acceptance proof). Themes: the registry path yields exactly the bundled
 /// `dark` + `light` names with no warnings. Commands: an assembled `Workbench` built through the

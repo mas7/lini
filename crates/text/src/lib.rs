@@ -75,6 +75,9 @@ pub use decoration::{Decoration, DecorationStore};
 mod bracket;
 pub use bracket::{match_at, BracketPair, DEFAULT_PAIRS};
 
+mod replace_case;
+pub use replace_case::apply_case_of;
+
 mod search_in_buffer;
 
 mod edit_ops;
