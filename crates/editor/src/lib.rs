@@ -24,7 +24,7 @@ pub use decorations::{
 };
 
 mod syntax_state;
-pub use syntax_state::EditorSyntax;
+pub use syntax_state::{EditorSyntax, LineColorDigest};
 
 // `EditorElement` is the custom GPUI `Element`; constructed by `EditorView::render`.
 mod element;
@@ -53,3 +53,5 @@ pub use whitespace::WhitespaceMode;
 
 mod overview;
 pub use overview::OverviewRuler;
+
+mod minimap;

@@ -165,6 +165,38 @@ impl EditorSyntax {
     }
 }
 
+/// A compact whole-file color summary for the minimap: (StyleId, byte-length) runs per line.
+///
+/// Built either from the plain-text fallback (`from_snapshot_plain`) — one DEFAULT run per line —
+/// or (in future) from a completed whole-file highlight pass. The minimap element reads this
+/// to paint colored blocks without re-running the syntax highlighter.
+#[derive(Debug, Clone, Default)]
+pub struct LineColorDigest {
+    lines: Vec<Vec<(lini_core::StyleId, u32)>>,
+}
+
+impl LineColorDigest {
+    /// Plain-text fallback: one `StyleId::DEFAULT` run covering each line's byte length.
+    ///
+    /// Used before the first background parse completes, or in degraded mode.
+    pub fn from_snapshot_plain(snap: &lini_text::Snapshot) -> Self {
+        let lines = (0..snap.len_lines())
+            .map(|r| vec![(lini_core::StyleId::DEFAULT, snap.line(r).len_bytes() as u32)])
+            .collect();
+        Self { lines }
+    }
+
+    /// The number of lines in this digest.
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// The (StyleId, byte-length) runs for `row`, or an empty slice if `row` is out of range.
+    pub fn line(&self, row: usize) -> &[(lini_core::StyleId, u32)] {
+        self.lines.get(row).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -288,5 +320,12 @@ mod tests {
             es.cache().is_none(),
             "cache must remain None for a superseded parse"
         );
+    }
+
+    #[test]
+    fn digest_has_one_entry_per_line() {
+        let snap = lini_text::Buffer::new("fn main() {}\nlet x = 1;\n").snapshot();
+        let digest = LineColorDigest::from_snapshot_plain(&snap);
+        assert_eq!(digest.line_count(), snap.len_lines());
     }
 }

@@ -1808,6 +1808,15 @@ impl Render for EditorView {
                 self.decoration_table.clone(),
                 self.scroll.top_lines,
                 self.viewport_rows.get(),
+            ))
+            // Minimap (Workstream G): an 80 px fixed-width strip showing a downsampled view of
+            // the document's syntax-colored content plus a translucent viewport slider.
+            .child(crate::minimap::Minimap::new(
+                self.document.clone(),
+                self.scroll.top_lines,
+                Rc::clone(&self.viewport_rows),
+                Rc::clone(&self.theme),
+                None,
             ));
         // Append the dev-hud overlay when `--features dev-hud` is active (feature-gated; never
         // shipped in normal builds). The HUD reads `frame_hist` which is fed above.
