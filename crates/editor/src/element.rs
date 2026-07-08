@@ -411,6 +411,10 @@ pub struct EditorPrepaint {
     /// Active indent column for the caret row — the guide column to highlight with a brighter color.
     /// `None` when the caret row has zero indent.
     active_indent_col: Option<usize>,
+    /// Per-visible-row decoration background quads from the document's `DecorationStore` (D2a).
+    /// Each entry is `(buffer-byte sub-range, background Hsla)`. Gathered in prepaint by resolving
+    /// store decorations through the `DecorationTable`; painted before text like find/bracket spans.
+    deco_row_spans: Vec<Vec<(std::ops::Range<usize>, gpui::Hsla)>>,
 }
 
 /// The custom editor element. Holds an entity handle to read the `Document` during layout/paint;
@@ -471,6 +475,9 @@ pub struct EditorElement {
     /// Default `false` — every existing test and the wrap-off paint path are byte-identical to
     /// the pre-H3 code. Set to `true` to activate the greedy wrap-break logic in `prepaint`.
     pub wrap_enabled: bool,
+    /// `DecorationId` → style side table for store-backed decorations (D2a). Cloned from the view
+    /// each frame so the element can resolve styles during prepaint without borrowing the view.
+    decoration_table: crate::DecorationTable,
 }
 
 /// A mouse interaction the editor element reports to the view, carrying the document byte offset
@@ -562,6 +569,8 @@ impl EditorElement {
     /// `focus` is the view's focus handle, used to register the IME input handler each frame (C2).
     /// `marked` is the active IME composition byte range (or `None`) for the underline quad (C2).
     /// `gutter` is the resolved gutter geometry (width + mode) for this frame (Workstream C).
+    /// `decoration_table` is the `DecorationId` → `DecorationStyle` side table cloned from the view,
+    /// used to resolve store decorations to background colors during prepaint (D2a).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         document: Entity<Document>,
@@ -577,6 +586,7 @@ impl EditorElement {
         focus: gpui::FocusHandle,
         marked: Option<std::ops::Range<usize>>,
         gutter: crate::GutterLayout,
+        decoration_table: crate::DecorationTable,
     ) -> Self {
         Self {
             document,
@@ -596,6 +606,7 @@ impl EditorElement {
             tab_width: 4,
             whitespace_mode: crate::whitespace::WhitespaceMode::None,
             wrap_enabled: false,
+            decoration_table,
         }
     }
 
@@ -952,6 +963,47 @@ impl Element for EditorElement {
             marked_spans.push(projection::ranges_spans_for_row(&snap, marked_ranges, row));
         }
 
+        // Gather per-visible-row decoration background spans from the document's DecorationStore
+        // (D2a). Resolves each store decoration through the decoration_table; only decorations with
+        // a `background` color produce quads. Clips each span to the visible byte window first, then
+        // to each individual row via `ranges_spans_for_row` — O(decorations × visible rows), which
+        // is small in practice (decorations are sparse).
+        let visible_start_byte = snap.point_to_byte(lini_core::Point {
+            row: visible.start,
+            col: 0,
+        });
+        let visible_end_byte = if visible.end < line_count {
+            snap.point_to_byte(lini_core::Point {
+                row: visible.end,
+                col: 0,
+            })
+        } else {
+            snap.len_bytes()
+        };
+        let doc_store = self.document.read(cx).decorations();
+        let resolved = crate::decoration_spans_for_viewport(
+            &snap,
+            doc_store,
+            &self.decoration_table,
+            visible_start_byte..visible_end_byte,
+        );
+        let mut deco_row_spans = Vec::with_capacity(visible.end.saturating_sub(visible.start));
+        for row in visible.start..visible.end {
+            let mut row_decos: Vec<(std::ops::Range<usize>, gpui::Hsla)> = Vec::new();
+            for rs in &resolved {
+                let bg = match rs.style.background {
+                    Some(c) => c,
+                    None => continue,
+                };
+                let clipped =
+                    projection::ranges_spans_for_row(&snap, std::slice::from_ref(&rs.range), row);
+                for sub in clipped {
+                    row_decos.push((sub, bg));
+                }
+            }
+            deco_row_spans.push(row_decos);
+        }
+
         EditorPrepaint {
             shaped,
             viewport,
@@ -969,6 +1021,7 @@ impl Element for EditorElement {
             char_advance,
             indent_depths,
             active_indent_col,
+            deco_row_spans,
         }
     }
 
@@ -1088,6 +1141,29 @@ impl Element for EditorElement {
                     size: gpui::size(Pixels::from((x1 - x0).max(0.0)), line_height),
                 };
                 window.paint_quad(gpui::fill(q, BRACKET_MATCH_COLOR));
+            }
+        }
+        // Draw store-decoration background quads (D2a). Same quad path as find/bracket spans;
+        // color comes from the `DecorationStyle::background` resolved in prepaint.
+        for (i, row_decos) in prepaint.deco_row_spans.iter().enumerate() {
+            let row = prepaint.visible.start + i;
+            let y = projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
+            let line = match prepaint.shaped.get(i) {
+                Some(l) => l,
+                None => continue,
+            };
+            let line_start = prepaint.row_line_starts[i];
+            for (span, color) in row_decos {
+                let a = span.start.saturating_sub(line_start);
+                let b = span.end.saturating_sub(line_start);
+                let x0 = f32::from(line.x_for_index(a)) + prepaint.content_left;
+                let x1 = f32::from(line.x_for_index(b)) + prepaint.content_left;
+                let origin = bounds.origin + gpui::point(Pixels::from(x0), Pixels::from(y));
+                let q = gpui::Bounds {
+                    origin,
+                    size: gpui::size(Pixels::from((x1 - x0).max(0.0)), line_height),
+                };
+                window.paint_quad(gpui::fill(q, *color));
             }
         }
         // Draw gutter line-number labels RIGHT-ALIGNED within [0, content_left).
@@ -1540,6 +1616,7 @@ mod tests {
                 width: 0.0,
                 mode: crate::LineNumberMode::Off,
             },
+            crate::DecorationTable::default(),
         )
     }
 
@@ -1626,6 +1703,7 @@ mod tests {
                     width: 0.0,
                     mode: crate::LineNumberMode::Off,
                 },
+                crate::DecorationTable::default(),
             )
         });
         lines_shaped()
@@ -1664,6 +1742,7 @@ mod tests {
                 width: 0.0,
                 mode: crate::LineNumberMode::Off,
             },
+            crate::DecorationTable::default(),
         );
         assert_eq!(
             gpui::Element::a11y_role(&el),
@@ -1719,6 +1798,7 @@ mod tests {
                     width: 0.0,
                     mode: crate::LineNumberMode::Off,
                 },
+                crate::DecorationTable::default(),
             )
         });
         bytes_shaped()
@@ -1777,6 +1857,7 @@ mod tests {
                     width: 0.0,
                     mode: crate::LineNumberMode::Off,
                 },
+                crate::DecorationTable::default(),
             )
         });
         assert!(
@@ -2189,6 +2270,7 @@ mod tests {
                     width: 0.0,
                     mode: crate::LineNumberMode::Off,
                 },
+                crate::DecorationTable::default(),
             )
         });
 
@@ -2228,6 +2310,7 @@ mod tests {
                     width: 0.0,
                     mode: crate::LineNumberMode::On,
                 },
+                crate::DecorationTable::default(),
             )
         });
         // No panic == pass (pixels validated manually per charter).
@@ -2298,6 +2381,67 @@ mod tests {
     fn scroll_shadow_shown_only_when_scrolled() {
         assert!(!super::scroll_shadow_visible(0.0));
         assert!(super::scroll_shadow_visible(0.5));
+    }
+
+    /// D2a gate: a decoration with a background color registered in the table and added to the
+    /// document's store must produce a non-empty `deco_row_spans` after a draw pass.
+    /// Verifies the gather→paint path is wired end-to-end: store query → table resolve → row clip.
+    #[gpui::test]
+    fn store_decoration_produces_deco_row_spans(cx: &mut TestAppContext) {
+        use lini_core::{Bias, DecorationId};
+        use lini_text::Decoration;
+
+        let doc = cx.new(|_cx| {
+            let mut d = Document::from_str("hello world\n");
+            d.add_decoration(Decoration {
+                id: DecorationId(1),
+                range: 0..5, // covers "hello" on row 0
+                start_bias: Bias::Left,
+                end_bias: Bias::Right,
+                collapse: false,
+            });
+            d
+        });
+        let mut table = crate::DecorationTable::default();
+        table.set(
+            DecorationId(1),
+            crate::DecorationStyle {
+                background: Some(gpui::hsla(0.6, 0.5, 0.5, 0.3)),
+                ..Default::default()
+            },
+        );
+        let (_v, vcx) = cx.add_window_view(|_w, _c| gpui::Empty);
+        let space = size(px(800.0), px(200.0));
+        let (_, prepaint) = vcx.draw(gpui::point(px(0.0), px(0.0)), space, |_w, cx| {
+            EditorElement::new(
+                doc.clone(),
+                0.0,
+                std::rc::Rc::new(std::cell::Cell::new(1.0)),
+                None,
+                std::rc::Rc::new(lini_config::default_dark_theme()),
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                std::rc::Rc::new(std::cell::Cell::new(None)),
+                cx.focus_handle(),
+                None,
+                crate::GutterLayout {
+                    width: 0.0,
+                    mode: crate::LineNumberMode::Off,
+                },
+                table,
+            )
+        });
+        // Row 0 must have at least one deco span (the "hello" decoration on that row).
+        assert!(
+            !prepaint.deco_row_spans.is_empty(),
+            "prepaint must produce at least one visible row of deco_row_spans"
+        );
+        assert!(
+            !prepaint.deco_row_spans[0].is_empty(),
+            "row 0 must have a deco span for the 0..5 decoration"
+        );
     }
 
     /// H3 gate: a single very long line in a narrow viewport must wrap to multiple view rows, and

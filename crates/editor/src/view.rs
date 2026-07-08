@@ -143,6 +143,11 @@ pub struct EditorView {
     /// their visual payloads. Cloned into `OverviewRuler` each frame — cheap because the table only
     /// grows when decorations are registered, and the clone is a `HashMap` clone.
     decoration_table: crate::DecorationTable,
+    /// Number of occurrence decorations currently in the document's store (D2b).
+    ///
+    /// Tracks how many ids in the `OCC_ID_BASE..OCC_ID_BASE+OCC_ID_MAX` range are occupied so
+    /// `move_selection` can remove exactly the right ids before inserting the new set.
+    occ_count: u32,
     /// Frame-time histogram (pure, no clock) fed by the render callback. Used by the dev-hud
     /// overlay (`dev-hud` feature) to display p50/p99 latency. The clock read lives here (shell),
     /// keeping `core::latency` pure per spec D5.
@@ -221,7 +226,20 @@ impl EditorView {
             line_number_mode: crate::LineNumberMode::Off,
             rulers: Vec::new(),
             wrap_enabled: false,
-            decoration_table: crate::DecorationTable::default(),
+            decoration_table: {
+                // Pre-register styles for all occurrence IDs so the element can resolve them
+                // without a per-frame table mutation (D2b). A translucent blue-gray background.
+                let mut t = crate::DecorationTable::default();
+                let occ_style = crate::DecorationStyle {
+                    background: Some(gpui::hsla(0.6, 0.4, 0.55, 0.28)),
+                    ..Default::default()
+                };
+                for i in 0..crate::OCC_ID_MAX {
+                    t.set(lini_core::DecorationId(crate::OCC_ID_BASE + i), occ_style);
+                }
+                t
+            },
+            occ_count: 0,
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
             #[cfg(feature = "dev-hud")]
@@ -465,13 +483,31 @@ impl EditorView {
         });
         self.ensure_caret_visible(cx);
         // Recompute bracket-match highlights for the new caret position.
-        let doc = self.document.read(cx);
-        let snap = doc.snapshot();
-        let head = doc.selection().primary().head;
+        let snap = self.document.read(cx).snapshot();
+        let head = self.document.read(cx).selection().primary().head;
         self.bracket_highlights = match lini_text::match_at(&snap, head, lini_text::DEFAULT_PAIRS) {
             Some((open, close)) => vec![open, close],
             None => Vec::new(),
         };
+        // Recompute occurrence-under-cursor decorations (D2b): replace the previous set in the
+        // document's store with a fresh one for the word under the new caret.
+        let occ = lini_text::word_at(&snap, head)
+            .map(|word| lini_text::occurrences(&snap, word))
+            .unwrap_or_default();
+        let prev_count = self.occ_count;
+        let new_decos = crate::occurrence_decorations(&occ);
+        let new_count = new_decos.len() as u32;
+        self.document.update(cx, |doc, _cx| {
+            // Remove the previous occurrence decorations.
+            for i in 0..prev_count {
+                doc.remove_decoration(lini_core::DecorationId(crate::OCC_ID_BASE + i));
+            }
+            // Insert the new occurrence decorations.
+            for d in new_decos {
+                doc.add_decoration(d);
+            }
+        });
+        self.occ_count = new_count;
     }
 
     /// Vertical move with goal-column memory (D2). Calls [`crate::input::move_vertical_goal`],
@@ -1881,6 +1917,7 @@ impl Render for EditorView {
                         self.focus.clone(),
                         self.marked.clone(),
                         gutter,
+                        self.decoration_table.clone(),
                     );
                     editor_el.rulers = self.rulers.clone();
                     editor_el.wrap_enabled = self.wrap_enabled;
@@ -3681,5 +3718,64 @@ mod tests {
         vcx.run_until_parked();
         // No panic = pass: the `on_scroll` closure round-trips through `WeakEntity` upgrade
         // and `set_scroll_top` without crashing.
+    }
+
+    /// D2b gate: after a `move_selection` call that places the caret on a word with ≥ 2 chars,
+    /// the document's decoration store must contain occurrence decorations for every whole-word
+    /// match in the buffer. Also verifies that moving to a non-word char clears the decorations.
+    #[gpui::test]
+    fn occurrence_decorations_update_on_selection_change(cx: &mut gpui::TestAppContext) {
+        use lini_text::Selection;
+
+        // "foo foo bar" — 2 occurrences of "foo", 1 of "bar".
+        let doc = cx.new(|_cx| Document::from_str("foo foo bar"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.run_until_parked();
+
+        // Move the caret to byte 1 (inside first "foo") via move_selection to trigger occurrence recompute.
+        view.update(vcx, |v, cx| {
+            v.move_selection(
+                |_buf, _sel| Selection::cursor(1), // caret at byte 1, inside "foo"
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        // The document's store must now have 2 occurrence decorations (the two "foo" spans).
+        let occ_count = doc.read_with(vcx, |d, _| {
+            d.decorations()
+                .all()
+                .iter()
+                .filter(|deco| {
+                    deco.id.0 >= crate::OCC_ID_BASE
+                        && deco.id.0 < crate::OCC_ID_BASE + crate::OCC_ID_MAX
+                })
+                .count()
+        });
+        assert_eq!(
+            occ_count, 2,
+            "caret on 'foo' must produce 2 occurrence decorations, got {occ_count}"
+        );
+
+        // Move to the space between words (byte 3 = ' '): no word → occurrences cleared.
+        view.update(vcx, |v, cx| {
+            v.move_selection(|_buf, _sel| Selection::cursor(3), cx);
+        });
+        vcx.run_until_parked();
+
+        let occ_after = doc.read_with(vcx, |d, _| {
+            d.decorations()
+                .all()
+                .iter()
+                .filter(|deco| {
+                    deco.id.0 >= crate::OCC_ID_BASE
+                        && deco.id.0 < crate::OCC_ID_BASE + crate::OCC_ID_MAX
+                })
+                .count()
+        });
+        assert_eq!(
+            occ_after, 0,
+            "caret on space must clear occurrence decorations, got {occ_after}"
+        );
     }
 }

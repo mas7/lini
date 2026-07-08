@@ -80,6 +80,9 @@ pub use replace_case::apply_case_of;
 
 mod search_in_buffer;
 
+pub mod occurrence;
+pub use occurrence::{occurrences, word_at};
+
 mod edit_ops;
 pub use edit_ops::{
     copy_line, dedup_lines, delete_lines, duplicate_lines, indent_lines, insert_final_newline,

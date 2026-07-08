@@ -3,6 +3,9 @@
 //! Module map: `projection` (pure layout math, no gpui) · `document` (the `Document` state) ·
 //! `element` (the custom GPUI `Element`) · `view` (`EditorView` + scroll) · `input` (keyboard).
 
+pub mod decoration_providers;
+pub use decoration_providers::{occurrence_decorations, OCC_ID_BASE, OCC_ID_MAX};
+
 pub mod diag;
 pub mod projection;
 
