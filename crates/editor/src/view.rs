@@ -85,6 +85,17 @@ pub struct EditorView {
     /// Current drop-target byte during an active text drag, painted as a drop indicator by the
     /// element; `None` when no drag is in progress. Shared with the element via the render closure.
     drop_at: Rc<Cell<Option<usize>>>,
+    /// Box-select anchor point: `Some(pt)` while an alt-down is in progress (C2). Set on
+    /// `EditorMouse::Down { alt: true }`; cleared on `EditorMouse::Up`. Shared with the element's
+    /// mouse handler via the render closure (deferred-drag pattern mirrors text-drag).
+    box_anchor: Rc<Cell<Option<lini_core::Point>>>,
+    /// Whether the armed [`Self::box_anchor`] has actually moved: distinguishes a bare alt-click
+    /// (add a caret on Up) from an alt-drag (column selection painted during Drag, kept on Up).
+    box_started: Rc<Cell<bool>>,
+    /// Sticky goal column per selection range, used by [`Self::move_selection_vertical`] (D2). A
+    /// `Some(col)` survives traversal through shorter intermediate lines; `None` means "compute
+    /// fresh from head on next vertical move". Cleared on any horizontal motion or edit.
+    goal_columns: Vec<Option<usize>>,
     /// The per-buffer syntax state: compiled query, highlight map, token cache, and generation
     /// counter. `None` for plain-text mode (unknown language or failed query compile).
     syntax: Option<EditorSyntax>,
@@ -171,6 +182,9 @@ impl EditorView {
             text_drag: Rc::new(Cell::new(None)),
             drag_started: Rc::new(Cell::new(false)),
             drop_at: Rc::new(Cell::new(None)),
+            box_anchor: Rc::new(Cell::new(None)),
+            box_started: Rc::new(Cell::new(false)),
+            goal_columns: Vec::new(),
             syntax,
             theme,
             indent_cfg,
@@ -338,6 +352,7 @@ impl EditorView {
         ) -> Result<Transaction, lini_text::TextError>,
         cx: &mut Context<Self>,
     ) {
+        self.goal_columns.clear();
         // Carry the applied change + snapshots out of the document.update closure.
         let mut applied: Option<(ChangeSet, Snapshot, Snapshot)> = None;
         self.document.update(cx, |doc, cx| {
@@ -407,6 +422,7 @@ impl EditorView {
         compute: impl FnOnce(&lini_text::Buffer, &lini_text::Selection) -> lini_text::Selection,
         cx: &mut Context<Self>,
     ) {
+        self.goal_columns.clear();
         self.document.update(cx, |doc, cx| {
             let buf = doc.buffer_ref();
             let sel = buf.selection().clone();
@@ -414,6 +430,28 @@ impl EditorView {
             doc.set_selection(next_sel);
             cx.notify();
         });
+        self.ensure_caret_visible(cx);
+    }
+
+    /// Vertical move with goal-column memory (D2). Calls [`crate::input::move_vertical_goal`],
+    /// stores the returned goals so subsequent vertical moves preserve the original column across
+    /// shorter intermediate lines. Goal is cleared by any horizontal move or edit.
+    fn move_selection_vertical(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        let goals = std::mem::take(&mut self.goal_columns);
+        let mut next_goals = Vec::new();
+        self.document.update(cx, |doc, cx| {
+            let buf = doc.buffer_ref();
+            let sel = buf.selection().clone();
+            let (next_sel, g) = crate::input::move_vertical_goal(buf, &sel, delta, extend, &goals);
+            next_goals = g;
+            doc.set_selection(next_sel);
+            cx.notify();
+        });
+        // Guard against length mismatch (e.g. merging multi-cursor on move) by clearing.
+        let sel_len = self.document.read(cx).selection().len();
+        if next_goals.len() == sel_len {
+            self.goal_columns = next_goals;
+        }
         self.ensure_caret_visible(cx);
     }
 
@@ -489,10 +527,7 @@ impl EditorView {
         let page = self.viewport_rows.get().max(1.0);
         let line_count = self.document.read(cx).snapshot().len_lines();
         self.apply_scroll_delta(-page, line_count, cx);
-        self.move_selection(
-            |buf, sel| crate::input::move_vertical(buf, sel, -(page as isize), false),
-            cx,
-        );
+        self.move_selection_vertical(-(page as isize), false, cx);
     }
 
     /// Page Down: scroll and move the caret down by one viewport height (in fractional lines).
@@ -500,10 +535,7 @@ impl EditorView {
         let page = self.viewport_rows.get().max(1.0);
         let line_count = self.document.read(cx).snapshot().len_lines();
         self.apply_scroll_delta(page, line_count, cx);
-        self.move_selection(
-            |buf, sel| crate::input::move_vertical(buf, sel, page as isize, false),
-            cx,
-        );
+        self.move_selection_vertical(page as isize, false, cx);
     }
 
     /// Backspace: delete grapheme left of caret (or selected range).
@@ -862,20 +894,14 @@ impl EditorView {
         self.move_selection(crate::input::move_right, cx);
     }
 
-    /// Move up one row, preserving the byte-column (clamped + grapheme-snapped).
+    /// Move up one row, preserving the goal column (clamped + grapheme-snapped).
     fn on_move_up(&mut self, _: &MoveUp, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(
-            |buf, sel| crate::input::move_vertical(buf, sel, -1, false),
-            cx,
-        );
+        self.move_selection_vertical(-1, false, cx);
     }
 
-    /// Move down one row, preserving the byte-column (clamped + grapheme-snapped).
+    /// Move down one row, preserving the goal column (clamped + grapheme-snapped).
     fn on_move_down(&mut self, _: &MoveDown, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(
-            |buf, sel| crate::input::move_vertical(buf, sel, 1, false),
-            cx,
-        );
+        self.move_selection_vertical(1, false, cx);
     }
 
     /// Home: smart-home — toggle between the first non-whitespace column and column 0.
@@ -910,18 +936,12 @@ impl EditorView {
 
     /// Select up one row, extending the selection head while keeping the anchor.
     fn on_select_up(&mut self, _: &SelectUp, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(
-            |buf, sel| crate::input::move_vertical(buf, sel, -1, true),
-            cx,
-        );
+        self.move_selection_vertical(-1, true, cx);
     }
 
     /// Select down one row, extending the selection head while keeping the anchor.
     fn on_select_down(&mut self, _: &SelectDown, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(
-            |buf, sel| crate::input::move_vertical(buf, sel, 1, true),
-            cx,
-        );
+        self.move_selection_vertical(1, true, cx);
     }
 
     /// Word left — move the caret to the previous word boundary.
@@ -1419,6 +1439,8 @@ impl Render for EditorView {
             let text_drag = Rc::clone(&self.text_drag);
             let drag_started = Rc::clone(&self.drag_started);
             let drop_at = Rc::clone(&self.drop_at);
+            let box_anchor = Rc::clone(&self.box_anchor);
+            let box_started = Rc::clone(&self.box_started);
             let view = cx.entity().downgrade();
             Some(Rc::new(
                 move |action: EditorMouse, window: &mut Window, app: &mut gpui::App| match action {
@@ -1439,15 +1461,11 @@ impl Render for EditorView {
                             (b, lo != hi && (lo..hi).contains(&b), lo, hi)
                         };
                         if alt {
-                            // Alt-click: add a new caret without disturbing existing ranges.
-                            document.update(app, |doc, _| {
-                                let sel = doc.selection().clone();
-                                doc.set_selection(crate::input::add_cursor_at(
-                                    doc.buffer_ref(),
-                                    &sel,
-                                    b,
-                                ));
-                            });
+                            // Alt-down: arm deferred box-select (C2). Caret-add or column-selection
+                            // is resolved on Up/Drag respectively; nothing mutates the doc here.
+                            let pt = document.read(app).buffer_ref().byte_to_point(b);
+                            box_anchor.set(Some(pt));
+                            box_started.set(false);
                             drag_anchor.set(None);
                             text_drag.set(None);
                         } else if click_count >= 2 {
@@ -1480,7 +1498,22 @@ impl Render for EditorView {
                         }
                     }
                     EditorMouse::Drag { byte } => {
-                        if text_drag.get().is_some() {
+                        if let Some(anchor_pt) = box_anchor.get() {
+                            // Box-select drag: paint a column selection on every row between
+                            // anchor and head (C2 deferred-drag pattern).
+                            let sel = {
+                                let doc = document.read(app);
+                                let buf = doc.buffer_ref();
+                                let clipped = buf.clip_to_grapheme(byte);
+                                let head_pt = buf.byte_to_point(clipped);
+                                crate::input::column_selection(buf, anchor_pt, head_pt)
+                            };
+                            document.update(app, |doc, cx| {
+                                doc.set_selection(sel);
+                                cx.notify();
+                            });
+                            box_started.set(true);
+                        } else if text_drag.get().is_some() {
                             // Text drag in progress: track the drop target + repaint the indicator;
                             // do NOT extend the selection.
                             let d = document.read(app).buffer_ref().clip_to_grapheme(byte);
@@ -1498,6 +1531,25 @@ impl Render for EditorView {
                         }
                     }
                     EditorMouse::Up { modifiers } => {
+                        if box_anchor.get().is_some() {
+                            if !box_started.get() {
+                                // Bare alt-click (no drag): add a caret at the press point.
+                                if let Some(pt) = box_anchor.get() {
+                                    let b = document.read(app).buffer_ref().point_to_byte(pt);
+                                    document.update(app, |doc, _| {
+                                        let sel = doc.selection().clone();
+                                        doc.set_selection(crate::input::add_cursor_at(
+                                            doc.buffer_ref(),
+                                            &sel,
+                                            b,
+                                        ));
+                                    });
+                                }
+                            }
+                            box_anchor.set(None);
+                            box_started.set(false);
+                            return;
+                        }
                         if let Some((lo, hi)) = text_drag.take() {
                             if drag_started.get() {
                                 if let Some(drop) = drop_at.get() {
@@ -3086,8 +3138,9 @@ mod tests {
 
     // ── B4: alt-click adds a caret ───────────────────────────────────────────
 
-    /// An alt-click (alt modifier held at MouseDown) adds a new caret at the clicked byte without
-    /// disturbing the existing selection. After alt-clicking, the selection must have 2 ranges.
+    /// An alt-click (alt modifier held at MouseDown + MouseUp without drag) adds a new caret at
+    /// the clicked byte without disturbing the existing selection (deferred-drag pattern, C2).
+    /// After alt-clicking, the selection must have 2 ranges.
     #[gpui::test]
     fn alt_click_adds_a_caret(cx: &mut gpui::TestAppContext) {
         use gpui::{point, px, Modifiers, MouseButton, MouseDownEvent};
@@ -3101,16 +3154,20 @@ mod tests {
 
         // Alt-click at x=1,y=lh+2 (start of row 1, "def") with alt modifier set.
         let lh = crate::element::line_height_px();
+        let alt_mods = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
         vcx.simulate_event(MouseDownEvent {
             position: point(px(1.0), px(lh + 2.0)),
             button: MouseButton::Left,
-            modifiers: Modifiers {
-                alt: true,
-                ..Modifiers::default()
-            },
+            modifiers: alt_mods,
             click_count: 1,
             first_mouse: false,
         });
+        vcx.run_until_parked();
+        // The caret-add is deferred to Up (C2 deferred-drag pattern).
+        vcx.simulate_mouse_up(point(px(1.0), px(lh + 2.0)), MouseButton::Left, alt_mods);
         vcx.run_until_parked();
 
         let sel_len = doc.read_with(vcx, |d, _| d.selection().len());
@@ -3118,5 +3175,66 @@ mod tests {
             sel_len, 2,
             "alt-click should add a caret, giving 2 total ranges"
         );
+    }
+
+    /// An alt-drag creates a column (box) selection: one range per row spanned.
+    #[gpui::test]
+    fn alt_drag_makes_a_box(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, Modifiers, MouseButton, MouseDownEvent};
+
+        let doc = cx.new(|_cx| Document::from_str("abcd\nabcd"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        view.update(vcx, |_v, cx| cx.notify());
+        vcx.run_until_parked();
+
+        let lh = crate::element::line_height_px();
+        let alt_mods = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+
+        // Alt-down at row0 col~1 (x=8)
+        vcx.simulate_event(MouseDownEvent {
+            position: point(px(8.0), px(2.0)),
+            button: MouseButton::Left,
+            modifiers: alt_mods,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+
+        // Drag to row1 col~3 (x=24, y=lh+2)
+        vcx.simulate_mouse_move(point(px(24.0), px(lh + 2.0)), MouseButton::Left, alt_mods);
+        vcx.run_until_parked();
+
+        let len = doc.read_with(vcx, |d, _| d.selection().len());
+        assert_eq!(
+            len, 2,
+            "alt-drag should create a box with 2 ranges (one per row)"
+        );
+    }
+
+    /// Goal column survives a short intermediate line: down through a one-char middle row, then
+    /// down again should restore the original column, not stay clamped.
+    #[gpui::test]
+    fn view_goal_column(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(default_keymap()));
+        // "abcdef\na\nabcdef": row0=bytes 0-5, \n=6; row1=byte 7 ('a'), \n=8; row2=bytes 9-14.
+        let doc = cx.new(|_cx| Document::from_str("abcdef\na\nabcdef"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.focus(&view);
+        // Place caret at row0, col5 (byte 5 = 'f').
+        doc.update(vcx, |d, _| d.set_selection(Selection::cursor(5)));
+        vcx.run_until_parked();
+        // Move down: should clamp to col1 (byte 8 = content end of "a", position after the 'a').
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        let mid = doc.read_with(vcx, |d, _| d.selection().primary().head);
+        assert_eq!(mid, 8, "clamped to content end of short middle row");
+        // Move down again: goal=5 must restore col5 on last row = byte 9+5 = 14.
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        let last = doc.read_with(vcx, |d, _| d.selection().primary().head);
+        assert_eq!(last, 14, "goal column restores col5 on last row");
     }
 }

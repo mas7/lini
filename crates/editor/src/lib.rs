@@ -22,7 +22,8 @@ pub use view::{EditorView, ScrollState};
 
 mod input;
 pub use input::{
-    bind_command, copy_payload, cut, default_keymap, drag_text, paste, select_all, ClipboardPayload,
+    bind_command, column_selection, copy_payload, cut, default_keymap, drag_text, move_vertical,
+    move_vertical_goal, paste, select_all, ClipboardPayload,
 };
 
 // Task 11: dev-only frame-time HUD. The module is always compiled (it contains the hud_label

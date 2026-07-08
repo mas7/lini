@@ -669,44 +669,64 @@ pub fn smart_home(buf: &Buffer, sel: &Selection) -> Selection {
 ///
 /// Every range in the selection is moved independently (multi-cursor support).
 pub fn move_vertical(buf: &Buffer, sel: &Selection, delta: isize, extend: bool) -> Selection {
+    move_vertical_goal(buf, sel, delta, extend, &[]).0
+}
+
+/// Move each range vertically, honouring a per-range goal column.
+///
+/// `goals[i]` is the sticky column for range `i`; `None` (or out-of-bounds) means "compute
+/// fresh from the current head". Returns the new [`Selection`] plus a `Vec<Option<usize>>`
+/// of the goal column to carry forward: at least as wide as the column just visited, so the
+/// goal survives traversal through shorter intermediate lines.
+pub fn move_vertical_goal(
+    buf: &Buffer,
+    sel: &Selection,
+    delta: isize,
+    extend: bool,
+    goals: &[Option<usize>],
+) -> (Selection, Vec<Option<usize>>) {
+    let n = delta.unsigned_abs();
+    let mut new_goals = Vec::with_capacity(sel.ranges().len());
     let ranges = sel
         .ranges()
         .iter()
-        .map(|r| vertical_one(buf, r, delta, extend))
+        .enumerate()
+        .map(|(i, r)| {
+            let head = r.head;
+            let p = buf.byte_to_point(head);
+            let source_line_start = buf.point_to_byte(lini_core::Point { row: p.row, col: 0 });
+            let current_col = grapheme_col(buf, source_line_start, head);
+            // Use the sticky goal when available; otherwise the current column.
+            let requested = goals.get(i).copied().flatten().unwrap_or(current_col);
+            // Carry forward the wider of the two so the goal doesn't shrink on short lines.
+            let new_goal = Some(requested.max(current_col));
+            new_goals.push(new_goal);
+            let target_row = if delta < 0 {
+                p.row.saturating_sub(n)
+            } else {
+                p.row + n
+            };
+            let target_line_start = buf.point_to_byte(lini_core::Point {
+                row: target_row,
+                col: 0,
+            });
+            let target_content_end = buf.line_end(target_line_start);
+            let raw = byte_at_grapheme_col(buf, target_line_start, target_content_end, requested);
+            let new_head = buf.clip_to_grapheme(raw);
+            if extend {
+                SelectionRange {
+                    anchor: r.anchor,
+                    head: new_head,
+                }
+            } else {
+                SelectionRange::cursor(new_head)
+            }
+        })
         .collect();
-    Selection::with_ranges(ranges, sel.primary_index())
-}
-
-/// Apply one vertical move to a single [`SelectionRange`].
-///
-/// Factor of [`move_vertical`]: maps one range independently so the multi-cursor path
-/// and the single-cursor path share exactly one code path.
-fn vertical_one(buf: &Buffer, r: &SelectionRange, delta: isize, extend: bool) -> SelectionRange {
-    let head = r.head;
-    let p = buf.byte_to_point(head);
-    let n = delta.unsigned_abs();
-    let target_row = if delta < 0 {
-        p.row.saturating_sub(n)
-    } else {
-        p.row + n
-    };
-    let source_line_start = buf.point_to_byte(lini_core::Point { row: p.row, col: 0 });
-    let goal_col = grapheme_col(buf, source_line_start, head);
-    let target_line_start = buf.point_to_byte(lini_core::Point {
-        row: target_row,
-        col: 0,
-    });
-    let target_content_end = buf.line_end(target_line_start);
-    let raw = byte_at_grapheme_col(buf, target_line_start, target_content_end, goal_col);
-    let new_head = buf.clip_to_grapheme(raw);
-    if extend {
-        SelectionRange {
-            anchor: r.anchor,
-            head: new_head,
-        }
-    } else {
-        SelectionRange::cursor(new_head)
-    }
+    (
+        Selection::with_ranges(ranges, sel.primary_index()),
+        new_goals,
+    )
 }
 
 /// Grapheme column of `byte` within its line: the number of grapheme clusters between `line_start`
@@ -860,6 +880,44 @@ pub fn add_cursor_vertical(buf: &Buffer, sel: &Selection, delta: isize) -> Selec
 /// The new caret becomes the primary range.
 pub fn add_cursor_at(buf: &Buffer, sel: &Selection, byte: usize) -> Selection {
     sel.add_range(SelectionRange::cursor(buf.clip_to_grapheme(byte)))
+}
+
+/// Build a column (box) selection spanning grapheme columns `[min_col, max_col]` for every row
+/// in `[min_row, max_row]`, clamping each row's end to its content boundary.
+///
+/// The primary range is the row containing `head_pt`. Forward and reversed drags (head above or
+/// below anchor) produce the same set of ranges; only the primary index differs.
+pub fn column_selection(
+    buf: &Buffer,
+    anchor_pt: lini_core::Point,
+    head_pt: lini_core::Point,
+) -> Selection {
+    let (r_lo, r_hi) = (
+        anchor_pt.row.min(head_pt.row),
+        anchor_pt.row.max(head_pt.row),
+    );
+    let col_of = |pt: lini_core::Point| {
+        let ls = buf.point_to_byte(lini_core::Point {
+            row: pt.row,
+            col: 0,
+        });
+        grapheme_col(buf, ls, buf.point_to_byte(pt))
+    };
+    let (a_col, h_col) = (col_of(anchor_pt), col_of(head_pt));
+    let (c_lo, c_hi) = (a_col.min(h_col), a_col.max(h_col));
+    let mut ranges = Vec::new();
+    let mut primary = 0usize;
+    for (i, row) in (r_lo..=r_hi).enumerate() {
+        let ls = buf.point_to_byte(lini_core::Point { row, col: 0 });
+        let end = buf.line_end(ls);
+        let a = byte_at_grapheme_col(buf, ls, end, c_lo);
+        let h = byte_at_grapheme_col(buf, ls, end, c_hi);
+        ranges.push(SelectionRange { anchor: a, head: h });
+        if row == head_pt.row {
+            primary = i;
+        }
+    }
+    Selection::with_ranges(ranges, primary)
 }
 
 /// The byte range `[start, end)` of the word at `byte` in `buf`.
@@ -1219,6 +1277,34 @@ mod tests {
             8,
             "should clamp to content end of last row (byte 8)"
         );
+    }
+
+    // ── D1 tests: move_vertical_goal ─────────────────────────────────────────
+
+    #[test]
+    fn goal_column_survives_short_line() {
+        // "abcde\nab\nabcde" — col 5 (byte 5), move down hits short row1 (2 chars),
+        // move down again should land back at col 5 (not col 2).
+        let b = Buffer::new("abcde\nab\nabcde");
+        let sel = Selection::cursor(5); // row0, col5
+        let (s1, g1) = move_vertical_goal(&b, &sel, 1, false, &[]);
+        // row1 only has 2 chars + newline; head must clamp to col2 (byte 8)
+        assert_eq!(s1.primary().head, 8, "should clamp at content end of row1");
+        // goal should remember col5, not col2
+        assert_eq!(g1[0], Some(5), "goal must be preserved as 5");
+        let (s2, _g2) = move_vertical_goal(&b, &s1, 1, false, &g1);
+        // row2 has 5 chars; with goal=5 it lands at col5 (byte 14)
+        assert_eq!(s2.primary().head, 14, "goal restores col5 on row2");
+    }
+
+    #[test]
+    fn goal_column_none_computes_fresh() {
+        // No goal supplied: behaves exactly like move_vertical.
+        let b = Buffer::new("abcde\nxyz");
+        let sel = Selection::cursor(2); // row0, col2
+        let (s, g) = move_vertical_goal(&b, &sel, 1, false, &[]);
+        assert_eq!(s.primary().head, 8, "should land at row1 col2 (byte 8)");
+        assert_eq!(g[0], Some(2), "returned goal = computed col");
     }
 
     // ── Fix 3 tests: select_left / select_right ───────────────────────────────
@@ -1728,5 +1814,36 @@ mod tests {
         let sel = Selection::cursor(1); // inside first "foo"
         let next = select_all_occurrences(&b, &sel);
         assert_eq!(next.len(), 2);
+    }
+
+    // ── C1: column_selection ─────────────────────────────────────────────────
+
+    #[test]
+    fn column_selection_one_range_per_row_clamped() {
+        // "abcd\nab\nabcdef": row0=bytes 0-3, row1=bytes 5-6 ("ab"), row2=bytes 8-13 ("abcdef")
+        let b = Buffer::new("abcd\nab\nabcdef");
+        let anchor = b.byte_to_point(1); // row0 col1
+        let head = b.byte_to_point(11); // row2 col3
+        let sel = column_selection(&b, anchor, head);
+        assert_eq!(sel.len(), 3);
+        // row0: col1..3 → bytes 1..3
+        assert_eq!((sel.ranges()[0].min(), sel.ranges()[0].max()), (1, 3));
+        // row1: "ab" (2 chars); col1=byte6, col3 clamped to line_end
+        assert_eq!(sel.ranges()[1].min(), 6);
+        assert!(sel.ranges()[1].max() >= 6, "row1 max must be >= 6");
+        // row2: col1=byte9, col3=byte11
+        assert_eq!((sel.ranges()[2].min(), sel.ranges()[2].max()), (9, 11));
+    }
+
+    #[test]
+    fn column_selection_reversed_drag_same_ranges() {
+        // head above anchor: same ranges, primary on head row (row0)
+        let b = Buffer::new("abcd\nab\nabcdef");
+        let anchor = b.byte_to_point(11); // row2 col3
+        let head = b.byte_to_point(1); // row0 col1
+        let sel = column_selection(&b, anchor, head);
+        assert_eq!(sel.len(), 3);
+        // primary is head row (row0, index 0)
+        assert_eq!(sel.primary().head, sel.ranges()[0].head);
     }
 }
