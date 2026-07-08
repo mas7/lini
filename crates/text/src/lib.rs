@@ -83,6 +83,9 @@ mod search_in_buffer;
 pub mod occurrence;
 pub use occurrence::{occurrences, word_at};
 
+pub mod unicode_hazard;
+pub use unicode_hazard::{hazards_in_row, Hazard, HazardKind};
+
 mod edit_ops;
 pub use edit_ops::{
     copy_line, dedup_lines, delete_lines, duplicate_lines, indent_lines, insert_final_newline,

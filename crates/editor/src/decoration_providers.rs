@@ -38,6 +38,35 @@ pub fn occurrence_decorations(occ: &[Range<usize>]) -> Vec<Decoration> {
         .collect()
 }
 
+/// Base id for unicode-hazard decorations.
+///
+/// IDs `HAZARD_ID_BASE..(HAZARD_ID_BASE + HAZARD_ID_MAX)` are reserved for hazard highlights,
+/// disjoint from the occurrence id range. The view registers a style for each id once.
+pub const HAZARD_ID_BASE: u32 = 2000;
+
+/// Maximum number of hazard highlights painted simultaneously (bounded like occurrences).
+pub const HAZARD_ID_MAX: u32 = 256;
+
+/// Build one `Decoration` per hazardous character range, tagged with sequential ids starting at
+/// `DecorationId(HAZARD_ID_BASE)`. Hazards beyond `HAZARD_ID_MAX` are truncated.
+///
+/// `collapse: false` so a hazard survives edits touching its endpoints; the view replaces the
+/// whole hazard set whenever the document content changes.
+pub fn hazard_decorations(hazards: &[lini_text::Hazard]) -> Vec<Decoration> {
+    hazards
+        .iter()
+        .take(HAZARD_ID_MAX as usize)
+        .enumerate()
+        .map(|(i, h)| Decoration {
+            id: DecorationId(HAZARD_ID_BASE + i as u32),
+            range: h.range.clone(),
+            start_bias: Bias::Left,
+            end_bias: Bias::Right,
+            collapse: false,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -67,5 +96,30 @@ mod tests {
     #[test]
     fn occurrence_decorations_empty_input_yields_empty() {
         assert!(occurrence_decorations(&[]).is_empty());
+    }
+
+    #[test]
+    fn hazard_decorations_tag_and_id() {
+        let hz = lini_text::hazards_in_row("a\u{200B}b\u{202E}c", 0);
+        let decos = hazard_decorations(&hz);
+        assert_eq!(decos.len(), hz.len());
+        assert!(!decos.is_empty());
+        for (i, d) in decos.iter().enumerate() {
+            assert_eq!(d.id, DecorationId(HAZARD_ID_BASE + i as u32));
+        }
+    }
+
+    // The hazard id range must be disjoint from the occurrence range (compile-time check).
+    const _: () = assert!(HAZARD_ID_BASE >= OCC_ID_BASE + OCC_ID_MAX);
+
+    #[test]
+    fn hazard_decorations_caps_at_max() {
+        let hz: Vec<lini_text::Hazard> = (0..HAZARD_ID_MAX as usize + 10)
+            .map(|i| lini_text::Hazard {
+                range: i * 4..i * 4 + 1,
+                kind: lini_text::HazardKind::Invisible,
+            })
+            .collect();
+        assert_eq!(hazard_decorations(&hz).len(), HAZARD_ID_MAX as usize);
     }
 }

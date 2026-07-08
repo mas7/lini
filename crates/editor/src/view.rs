@@ -148,6 +148,10 @@ pub struct EditorView {
     /// Tracks how many ids in the `OCC_ID_BASE..OCC_ID_BASE+OCC_ID_MAX` range are occupied so
     /// `move_selection` can remove exactly the right ids before inserting the new set.
     occ_count: u32,
+    /// Number of unicode-hazard decorations currently in the document's store (F2). Tracks how
+    /// many ids in `HAZARD_ID_BASE..HAZARD_ID_BASE+HAZARD_ID_MAX` are occupied so a content change
+    /// can remove exactly the right ids before inserting the freshly-computed set.
+    hazard_count: u32,
     /// Frame-time histogram (pure, no clock) fed by the render callback. Used by the dev-hud
     /// overlay (`dev-hud` feature) to display p50/p99 latency. The clock read lives here (shell),
     /// keeping `core::latency` pure per spec D5.
@@ -237,9 +241,22 @@ impl EditorView {
                 for i in 0..crate::OCC_ID_MAX {
                     t.set(lini_core::DecorationId(crate::OCC_ID_BASE + i), occ_style);
                 }
+                // Pre-register styles for all unicode-hazard IDs (F2). A translucent red so
+                // invisible/bidi/confusable characters stand out from the text.
+                let hazard_style = crate::DecorationStyle {
+                    background: Some(gpui::hsla(0.02, 0.7, 0.5, 0.4)),
+                    ..Default::default()
+                };
+                for i in 0..crate::HAZARD_ID_MAX {
+                    t.set(
+                        lini_core::DecorationId(crate::HAZARD_ID_BASE + i),
+                        hazard_style,
+                    );
+                }
                 t
             },
             occ_count: 0,
+            hazard_count: 0,
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
             #[cfg(feature = "dev-hud")]
@@ -254,6 +271,9 @@ impl EditorView {
             let snap = this.document.read(cx).snapshot();
             this.spawn_reparse(snap, cx);
         }
+        // Flag any unicode hazards present in the freshly-opened document (F2).
+        let snap = this.document.read(cx).snapshot();
+        this.recompute_hazards(&snap, cx);
         this
     }
 
@@ -426,6 +446,8 @@ impl EditorView {
         });
         // Wire in the syntax path outside document.update (needs &mut Context<Self>).
         if let Some((change, before, after)) = applied {
+            // Recompute unicode-hazard decorations from the post-edit content (F2).
+            self.recompute_hazards(&after, cx);
             if self.syntax.is_some() {
                 let edits = lini_syntax::input_edit_from_change(&change, &before, &after);
                 if let Some(s) = self.syntax.as_mut() {
@@ -435,6 +457,35 @@ impl EditorView {
             }
         }
         self.ensure_caret_visible(cx);
+    }
+
+    /// Recompute the unicode-hazard decorations for the whole document and replace the previous
+    /// set in the store (F2). Bounded by `HAZARD_ID_MAX`; hazards are rare so this is cheap.
+    fn recompute_hazards(&mut self, snap: &Snapshot, cx: &mut Context<Self>) {
+        let mut hazards = Vec::new();
+        for row in 0..snap.len_lines() {
+            let line_start = snap.point_to_byte(lini_core::Point { row, col: 0 });
+            let line: String = snap.line(row).chunks().collect();
+            hazards.extend(lini_text::hazards_in_row(&line, line_start));
+            if hazards.len() >= crate::HAZARD_ID_MAX as usize {
+                break;
+            }
+        }
+        let new_decos = crate::hazard_decorations(&hazards);
+        let prev_count = self.hazard_count;
+        let new_count = new_decos.len() as u32;
+        if prev_count == 0 && new_count == 0 {
+            return; // common case: nothing to do
+        }
+        self.document.update(cx, |doc, _| {
+            for i in 0..prev_count {
+                doc.remove_decoration(lini_core::DecorationId(crate::HAZARD_ID_BASE + i));
+            }
+            for d in new_decos {
+                doc.add_decoration(d);
+            }
+        });
+        self.hazard_count = new_count;
     }
 
     /// Apply an intra-editor text drag-and-drop (spec §3.4): relocate the source byte range `lo..hi`
@@ -3777,5 +3828,41 @@ mod tests {
             occ_after, 0,
             "caret on space must clear occurrence decorations, got {occ_after}"
         );
+    }
+
+    /// A document containing invisible / bidi hazards has hazard decorations in its store after
+    /// the view is constructed (F2). A clean document has none.
+    #[gpui::test]
+    fn hazard_decorations_present_for_suspicious_document(cx: &mut gpui::TestAppContext) {
+        let hazard_count = |doc: &gpui::Entity<Document>, vcx: &mut gpui::VisualTestContext| {
+            doc.read_with(vcx, |d, _| {
+                d.decorations()
+                    .all()
+                    .iter()
+                    .filter(|deco| {
+                        deco.id.0 >= crate::HAZARD_ID_BASE
+                            && deco.id.0 < crate::HAZARD_ID_BASE + crate::HAZARD_ID_MAX
+                    })
+                    .count()
+            })
+        };
+
+        // "a\u{200B}b\u{202E}c" — one ZWSP (invisible) + one RLO (bidi) → 2 hazards.
+        let doc = cx.new(|_cx| Document::from_str("a\u{200B}b\u{202E}c"));
+        let (_view, vcx) =
+            cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.run_until_parked();
+        assert_eq!(
+            hazard_count(&doc, vcx),
+            2,
+            "ZWSP + RLO must produce 2 hazard decorations"
+        );
+
+        // A clean document has no hazard decorations.
+        let clean = cx.new(|_cx| Document::from_str("fn main() {}"));
+        let (_v2, vcx2) =
+            cx.add_window_view(|window, cx| EditorView::new(clean.clone(), window, cx));
+        vcx2.run_until_parked();
+        assert_eq!(hazard_count(&clean, vcx2), 0, "clean doc has no hazards");
     }
 }

@@ -4,7 +4,10 @@
 //! `element` (the custom GPUI `Element`) · `view` (`EditorView` + scroll) · `input` (keyboard).
 
 pub mod decoration_providers;
-pub use decoration_providers::{occurrence_decorations, OCC_ID_BASE, OCC_ID_MAX};
+pub use decoration_providers::{
+    hazard_decorations, occurrence_decorations, HAZARD_ID_BASE, HAZARD_ID_MAX, OCC_ID_BASE,
+    OCC_ID_MAX,
+};
 
 pub mod diag;
 pub mod projection;
