@@ -185,6 +185,27 @@ const RULER_COLOR: Hsla = Hsla {
     l: 1.0,
     a: 0.12,
 };
+/// Indent guide color: a dim 1 px vertical line per indent level, always on by default.
+const INDENT_GUIDE_COLOR: Hsla = Hsla {
+    h: 0.0,
+    s: 0.0,
+    l: 1.0,
+    a: 0.08,
+};
+/// Active indent guide color: a slightly brighter variant for the caret's current indent block.
+const ACTIVE_INDENT_COLOR: Hsla = Hsla {
+    h: 0.0,
+    s: 0.0,
+    l: 1.0,
+    a: 0.18,
+};
+/// Whitespace mark color: a dim foreground used for middots (·) and arrows (→).
+const WHITESPACE_MARK_COLOR: Hsla = Hsla {
+    h: 0.0,
+    s: 0.0,
+    l: 1.0,
+    a: 0.2,
+};
 /// Height of the top scroll shadow in logical pixels (D3).
 const SCROLL_SHADOW_PX: f32 = 6.0;
 /// Color of the top scroll shadow: a translucent black gradient effect approximated as a flat quad.
@@ -374,6 +395,12 @@ pub struct EditorPrepaint {
     /// Monospace character advance width in logical px (the width of one " " space glyph).
     /// Used in `paint` to convert ruler column indices to pixel x positions.
     char_advance: f32,
+    /// Per-visible-row indent depth in guide columns (parallel to `shaped`).
+    /// Computed once in `prepaint` from `indent::indent_columns` for segment-0 rows only.
+    indent_depths: Vec<usize>,
+    /// Active indent column for the caret row — the guide column to highlight with a brighter color.
+    /// `None` when the caret row has zero indent.
+    active_indent_col: Option<usize>,
 }
 
 /// The custom editor element. Holds an entity handle to read the `Document` during layout/paint;
@@ -419,6 +446,12 @@ pub struct EditorElement {
     /// Empty by default — rulers are opt-in (set after construction via this public field).
     /// `view.rs` threads the view's `rulers` vec here each frame.
     pub rulers: Vec<usize>,
+    /// Tab stop width in characters; used for indent guide column computation and rendering.
+    /// Default is 4 (VS Code default). Set after construction via this public field.
+    pub tab_width: usize,
+    /// Which whitespace characters to render as visible marks (middots/arrows).
+    /// Default is `None` — opt-in like rulers, so no visible change unless configured.
+    pub whitespace_mode: crate::whitespace::WhitespaceMode,
 }
 
 /// A mouse interaction the editor element reports to the view, carrying the document byte offset
@@ -537,6 +570,8 @@ impl EditorElement {
             drop_at,
             gutter,
             rulers: Vec::new(),
+            tab_width: 4,
+            whitespace_mode: crate::whitespace::WhitespaceMode::None,
         }
     }
 
@@ -741,6 +776,22 @@ impl Element for EditorElement {
                 });
             gutter_numbers.push(gutter_sl);
         }
+        // Compute per-visible-row indent depths and the active indent column for the caret row.
+        // Only computed for segment-0 rows (identity ViewModel: all rows are segment 0).
+        // O(visible) — each call to indent_columns scans at most the full line once.
+        let mut indent_depths = Vec::with_capacity(visible.end.saturating_sub(visible.start));
+        for view_row in visible.start..visible.end {
+            let (row, seg, _) = vm.resolve_view_row(&snap, view_row);
+            let depth = if seg == 0 {
+                crate::indent::indent_columns(&snap, row, self.tab_width)
+            } else {
+                0
+            };
+            indent_depths.push(depth);
+        }
+        let active_indent_col =
+            crate::indent::active_indent_column(&snap, caret_row, self.tab_width);
+
         // Compute caret positions for ALL selection range heads (F2, multi-caret paint).
         // For each range's head, if it falls within [visible.start, visible.end), push a CaretLayout.
         // O(visible): the number of carets in view is bounded by visible rows.
@@ -814,6 +865,8 @@ impl Element for EditorElement {
             content_left,
             gutter_numbers,
             char_advance,
+            indent_depths,
+            active_indent_col,
         }
     }
 
@@ -927,6 +980,29 @@ impl Element for EditorElement {
                 log_paint_error(&e);
             }
         }
+        // Draw indent guide quads (E2): 1 px vertical quads at each indent level for every
+        // visible row. The active indent column (caret's current block) uses a brighter color.
+        // Guides are always on — they are dim enough to recede visually from the content.
+        for (i, &depth) in prepaint.indent_depths.iter().enumerate() {
+            let row = prepaint.visible.start + i;
+            let y = projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
+            for c in 0..depth {
+                let x = prepaint.content_left
+                    + c as f32 * self.tab_width as f32 * prepaint.char_advance;
+                let color = if prepaint.active_indent_col == Some(c) {
+                    ACTIVE_INDENT_COLOR
+                } else {
+                    INDENT_GUIDE_COLOR
+                };
+                let origin = bounds.origin + gpui::point(Pixels::from(x), Pixels::from(y));
+                let q = gpui::Bounds {
+                    origin,
+                    size: gpui::size(Pixels::from(1.0), line_height),
+                };
+                window.paint_quad(gpui::fill(q, color));
+            }
+        }
+
         // Draw text content lines, inset by the gutter width.
         for (i, line) in prepaint.shaped.iter().enumerate() {
             let row = prepaint.visible.start + i;
@@ -938,6 +1014,48 @@ impl Element for EditorElement {
                 log_paint_error(&e);
             }
         }
+        // Draw whitespace marks (E3): middots (·) for spaces and arrows (→) for tabs at the
+        // byte position of each whitespace character on every visible row. Only active when
+        // `whitespace_mode != None` — opt-in, no visible change by default.
+        if self.whitespace_mode != crate::whitespace::WhitespaceMode::None {
+            let font = Self::font();
+            let snap = self.document.read(cx).snapshot();
+            let mark_run = |glyph: &'static str| TextRun {
+                len: glyph.len(),
+                font: font.clone(),
+                color: WHITESPACE_MARK_COLOR,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            for (i, line) in prepaint.shaped.iter().enumerate() {
+                let row = prepaint.visible.start + i;
+                let y =
+                    projection::view_row_top(&prepaint.hm, row, prepaint.viewport.scroll_top_lines);
+                let raw: String = snap.line(row).chunks().collect();
+                let marks = crate::whitespace::whitespace_marks(&raw, self.whitespace_mode, &[]);
+                for mark in marks {
+                    let glyph = match mark.kind {
+                        crate::whitespace::WsKind::Space => "·",
+                        crate::whitespace::WsKind::Tab => "→",
+                    };
+                    let x = f32::from(line.x_for_index(mark.byte)) + prepaint.content_left;
+                    let origin = bounds.origin + gpui::point(Pixels::from(x), Pixels::from(y));
+                    let shaped_mark = window.text_system().shape_line(
+                        gpui::SharedString::from(glyph),
+                        Pixels::from(FONT_SIZE_PX),
+                        &[mark_run(glyph)],
+                        None,
+                    );
+                    if let Err(e) =
+                        shaped_mark.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                    {
+                        log_paint_error(&e);
+                    }
+                }
+            }
+        }
+
         // Draw column ruler guides (D2): 1 px vertical quads at `content_left + col * advance`
         // spanning the full element height. Empty by default — opt-in via `self.rulers`.
         for &col in &self.rulers {
@@ -2017,6 +2135,21 @@ mod tests {
                 el.rulers = vec![80, 120];
                 el
             },
+        );
+    }
+
+    /// Smoke: drawing an element over indented content with indent guides enabled must not panic.
+    ///
+    /// Indent guides are on by default; this verifies the per-row quad loop and the active-guide
+    /// highlight path do not panic on indented Rust-like code.
+    #[gpui::test]
+    fn indent_guides_draw_without_panic(cx: &mut TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("fn f() {\n    let x = 1;\n}\n"));
+        let (_v, vcx) = cx.add_window_view(|_w, _c| gpui::Empty);
+        vcx.draw(
+            gpui::point(px(0.0), px(0.0)),
+            size(px(800.0), px(200.0)),
+            |_w, c| make_test_element(c, doc.clone()),
         );
     }
 

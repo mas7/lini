@@ -44,3 +44,9 @@ pub use input::{
 // unit test, which is always available); the gpui element (`hud::hud`) is only compiled when
 // `--features dev-hud` is active.
 mod hud;
+
+mod indent;
+pub use indent::{active_indent_column, indent_columns};
+
+mod whitespace;
+pub use whitespace::WhitespaceMode;
