@@ -67,11 +67,47 @@ pub fn hazard_decorations(hazards: &[lini_text::Hazard]) -> Vec<Decoration> {
         .collect()
 }
 
+/// Base id for clickable-link decorations (disjoint from occurrence + hazard ranges).
+pub const LINK_ID_BASE: u32 = 3000;
+
+/// Maximum number of link highlights painted simultaneously.
+pub const LINK_ID_MAX: u32 = 256;
+
+/// Build one `Decoration` per link range (find-highlight E2), tagged with sequential ids starting
+/// at `DecorationId(LINK_ID_BASE)`. Links beyond `LINK_ID_MAX` are truncated.
+pub fn link_decorations(links: &[lini_text::Link]) -> Vec<Decoration> {
+    links
+        .iter()
+        .take(LINK_ID_MAX as usize)
+        .enumerate()
+        .map(|(i, l)| Decoration {
+            id: DecorationId(LINK_ID_BASE + i as u32),
+            range: l.range.clone(),
+            start_bias: Bias::Left,
+            end_bias: Bias::Right,
+            collapse: false,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use lini_core::DecorationId;
+
+    #[test]
+    fn link_decorations_tag_and_id() {
+        let links = lini_text::links_in_row("see https://a.io and http://b.org", 0);
+        let decos = link_decorations(&links);
+        assert_eq!(decos.len(), 2);
+        for (i, d) in decos.iter().enumerate() {
+            assert_eq!(d.id, DecorationId(LINK_ID_BASE + i as u32));
+        }
+    }
+
+    // The link id range must be disjoint from the occurrence and hazard ranges.
+    const _: () = assert!(LINK_ID_BASE >= HAZARD_ID_BASE + HAZARD_ID_MAX);
 
     #[test]
     fn occurrence_decorations_tag_read() {

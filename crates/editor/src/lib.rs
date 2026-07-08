@@ -5,8 +5,8 @@
 
 pub mod decoration_providers;
 pub use decoration_providers::{
-    hazard_decorations, occurrence_decorations, HAZARD_ID_BASE, HAZARD_ID_MAX, OCC_ID_BASE,
-    OCC_ID_MAX,
+    hazard_decorations, link_decorations, occurrence_decorations, HAZARD_ID_BASE, HAZARD_ID_MAX,
+    LINK_ID_BASE, LINK_ID_MAX, OCC_ID_BASE, OCC_ID_MAX,
 };
 
 pub mod diag;

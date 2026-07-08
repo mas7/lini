@@ -464,6 +464,12 @@ pub struct EditorElement {
     /// Empty by default — rulers are opt-in (set after construction via this public field).
     /// `view.rs` threads the view's `rulers` vec here each frame.
     pub rulers: Vec<usize>,
+    /// Clickable-link ranges + their targets (find-highlight E2). Empty by default; set each frame
+    /// by `view.rs`. On a cmd/ctrl-click inside one of these ranges, [`Self::on_open_link`] fires.
+    pub link_ranges: Vec<(std::ops::Range<usize>, String)>,
+    /// Callback invoked with a link target when the user cmd/ctrl-clicks inside a link range.
+    /// `None` by default (no-op); the workbench installs one that opens the target.
+    pub on_open_link: Option<OpenLinkFn>,
     /// Tab stop width in characters; used for indent guide column computation and rendering.
     /// Default is 4 (VS Code default). Set after construction via this public field.
     pub tab_width: usize,
@@ -509,6 +515,9 @@ pub enum EditorMouse {
 
 /// A cheaply-cloned mouse handler supplied by the view; called with each [`EditorMouse`] event.
 pub type EditorMouseHandler = std::rc::Rc<dyn Fn(EditorMouse, &mut Window, &mut App)>;
+
+/// Callback invoked with a link target when the user cmd/ctrl-clicks a clickable link (E2).
+pub type OpenLinkFn = std::rc::Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 /// Per-frame hit-test data for mapping a window position to a document byte offset. Built in `paint`
 /// and shared (via `Rc`) into the mouse listeners, which outlive the frame's borrow of `prepaint`.
@@ -603,6 +612,8 @@ impl EditorElement {
             drop_at,
             gutter,
             rulers: Vec::new(),
+            link_ranges: Vec::new(),
+            on_open_link: None,
             tab_width: 4,
             whitespace_mode: crate::whitespace::WhitespaceMode::None,
             wrap_enabled: false,
@@ -1326,10 +1337,25 @@ impl Element for EditorElement {
             });
             {
                 let (hit, on_mouse) = (hit.clone(), on_mouse.clone());
+                let link_ranges = self.link_ranges.clone();
+                let on_open_link = self.on_open_link.clone();
                 window.on_mouse_event(move |ev: &gpui::MouseDownEvent, phase, window, cx| {
                     if phase == gpui::DispatchPhase::Bubble && ev.button == gpui::MouseButton::Left
                     {
                         if let Some(byte) = hit.byte_at(ev.position) {
+                            // Cmd/ctrl-click inside a link range opens it instead of moving the
+                            // caret (find-highlight E2). `secondary()` = ⌘ on macOS, ctrl elsewhere.
+                            if ev.modifiers.secondary() {
+                                if let Some(open) = &on_open_link {
+                                    if let Some((_, target)) = link_ranges
+                                        .iter()
+                                        .find(|(r, _)| r.start <= byte && byte < r.end)
+                                    {
+                                        open(target, window, cx);
+                                        return;
+                                    }
+                                }
+                            }
                             on_mouse(
                                 EditorMouse::Down {
                                     byte,

@@ -259,6 +259,13 @@ impl Pane {
             // Show the line-number gutter by default in the app (the editor-crate default is Off so
             // its coordinate-precise mouse tests stay gutter-free; the workbench opts in here).
             ev.set_line_number_mode(lini_editor::LineNumberMode::On, cx);
+            // Cmd/ctrl-click on a link opens its target via the platform (find-highlight E2).
+            ev.set_on_open_link(
+                std::rc::Rc::new(|target: &str, _window: &mut Window, app: &mut gpui::App| {
+                    app.open_url(target);
+                }),
+                cx,
+            );
             ev
         });
 

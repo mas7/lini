@@ -152,6 +152,14 @@ pub struct EditorView {
     /// many ids in `HAZARD_ID_BASE..HAZARD_ID_BASE+HAZARD_ID_MAX` are occupied so a content change
     /// can remove exactly the right ids before inserting the freshly-computed set.
     hazard_count: u32,
+    /// Clickable-link ranges + targets in the document (find-highlight E2), recomputed on content
+    /// change. Threaded to the element each frame for the cmd-click hit-test.
+    link_targets: Vec<(std::ops::Range<usize>, String)>,
+    /// Number of link decorations currently in the store (bookkeeping for the `LINK_ID_BASE` range).
+    link_count: u32,
+    /// Callback invoked with a link target when the user cmd/ctrl-clicks a link. Installed by the
+    /// workbench (opens the target); `None` in headless/test contexts.
+    on_open_link: Option<crate::element::OpenLinkFn>,
     /// Frame-time histogram (pure, no clock) fed by the render callback. Used by the dev-hud
     /// overlay (`dev-hud` feature) to display p50/p99 latency. The clock read lives here (shell),
     /// keeping `core::latency` pure per spec D5.
@@ -253,10 +261,22 @@ impl EditorView {
                         hazard_style,
                     );
                 }
+                // Pre-register styles for all clickable-link IDs (E2). A translucent blue underline
+                // tint marks link text (no underline field in the style model → a background tint).
+                let link_style = crate::DecorationStyle {
+                    background: Some(gpui::hsla(0.58, 0.6, 0.5, 0.3)),
+                    ..Default::default()
+                };
+                for i in 0..crate::LINK_ID_MAX {
+                    t.set(lini_core::DecorationId(crate::LINK_ID_BASE + i), link_style);
+                }
                 t
             },
             occ_count: 0,
             hazard_count: 0,
+            link_targets: Vec::new(),
+            link_count: 0,
+            on_open_link: None,
             #[cfg(feature = "dev-hud")]
             frame_hist: LatencyHistogram::new(),
             #[cfg(feature = "dev-hud")]
@@ -271,9 +291,10 @@ impl EditorView {
             let snap = this.document.read(cx).snapshot();
             this.spawn_reparse(snap, cx);
         }
-        // Flag any unicode hazards present in the freshly-opened document (F2).
+        // Flag any unicode hazards + clickable links present in the freshly-opened document.
         let snap = this.document.read(cx).snapshot();
         this.recompute_hazards(&snap, cx);
+        this.recompute_links(&snap, cx);
         this
     }
 
@@ -446,8 +467,9 @@ impl EditorView {
         });
         // Wire in the syntax path outside document.update (needs &mut Context<Self>).
         if let Some((change, before, after)) = applied {
-            // Recompute unicode-hazard decorations from the post-edit content (F2).
+            // Recompute content-derived decorations (hazards + links) from the post-edit content.
             self.recompute_hazards(&after, cx);
+            self.recompute_links(&after, cx);
             if self.syntax.is_some() {
                 let edits = lini_syntax::input_edit_from_change(&change, &before, &after);
                 if let Some(s) = self.syntax.as_mut() {
@@ -486,6 +508,48 @@ impl EditorView {
             }
         });
         self.hazard_count = new_count;
+    }
+
+    /// Recompute clickable links for the whole document (find-highlight E2): store the
+    /// `(range, target)` list for the element's cmd-click hit-test and replace the link
+    /// highlight decorations in the store. Bounded by `LINK_ID_MAX`.
+    fn recompute_links(&mut self, snap: &Snapshot, cx: &mut Context<Self>) {
+        let mut links = Vec::new();
+        for row in 0..snap.len_lines() {
+            let line_start = snap.point_to_byte(lini_core::Point { row, col: 0 });
+            let line: String = snap.line(row).chunks().collect();
+            links.extend(lini_text::links_in_row(&line, line_start));
+            if links.len() >= crate::LINK_ID_MAX as usize {
+                break;
+            }
+        }
+        self.link_targets = links
+            .iter()
+            .take(crate::LINK_ID_MAX as usize)
+            .map(|l| (l.range.clone(), l.target.clone()))
+            .collect();
+        let new_decos = crate::link_decorations(&links);
+        let prev_count = self.link_count;
+        let new_count = new_decos.len() as u32;
+        if prev_count == 0 && new_count == 0 {
+            return;
+        }
+        self.document.update(cx, |doc, _| {
+            for i in 0..prev_count {
+                doc.remove_decoration(lini_core::DecorationId(crate::LINK_ID_BASE + i));
+            }
+            for d in new_decos {
+                doc.add_decoration(d);
+            }
+        });
+        self.link_count = new_count;
+    }
+
+    /// Install the callback invoked when the user cmd/ctrl-clicks a link (find-highlight E2).
+    /// The workbench wires this to open the target.
+    pub fn set_on_open_link(&mut self, f: crate::element::OpenLinkFn, cx: &mut Context<Self>) {
+        self.on_open_link = Some(f);
+        cx.notify();
     }
 
     /// Apply an intra-editor text drag-and-drop (spec §3.4): relocate the source byte range `lo..hi`
@@ -1972,6 +2036,8 @@ impl Render for EditorView {
                     );
                     editor_el.rulers = self.rulers.clone();
                     editor_el.wrap_enabled = self.wrap_enabled;
+                    editor_el.link_ranges = self.link_targets.clone();
+                    editor_el.on_open_link = self.on_open_link.clone();
                     editor_el
                 }),
             )
@@ -3864,5 +3930,30 @@ mod tests {
             cx.add_window_view(|window, cx| EditorView::new(clean.clone(), window, cx));
         vcx2.run_until_parked();
         assert_eq!(hazard_count(&clean, vcx2), 0, "clean doc has no hazards");
+    }
+
+    /// A document containing a URL gets link decorations in its store and populates the view's
+    /// `link_targets` for the cmd-click hit-test (find-highlight E2).
+    #[gpui::test]
+    fn link_decorations_and_targets_for_document_with_url(cx: &mut gpui::TestAppContext) {
+        let doc = cx.new(|_cx| Document::from_str("see https://example.com here"));
+        let (view, vcx) = cx.add_window_view(|window, cx| EditorView::new(doc.clone(), window, cx));
+        vcx.run_until_parked();
+
+        let link_decos = doc.read_with(vcx, |d, _| {
+            d.decorations()
+                .all()
+                .iter()
+                .filter(|deco| {
+                    deco.id.0 >= crate::LINK_ID_BASE
+                        && deco.id.0 < crate::LINK_ID_BASE + crate::LINK_ID_MAX
+                })
+                .count()
+        });
+        assert_eq!(link_decos, 1, "the URL must produce one link decoration");
+
+        let targets = view.read_with(vcx, |v, _| v.link_targets.clone());
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].1, "https://example.com");
     }
 }
