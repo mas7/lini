@@ -1,51 +1,82 @@
 # Lini
 
-Lini is a native, GPU-rendered, open-source IDE written in Rust — built as a reference masterpiece
-for performance, structure, and extensibility.
+[![CI](https://github.com/mas7/lini/actions/workflows/ci.yml/badge.svg)](https://github.com/mas7/lini/actions/workflows/ci.yml)
 
-> **Status:** Phases 0–6 shipped + Phase 5.1 review remediation landed — governance scaffold →
-> `core`/`text` editor core → hardening → GPU shell → syntax highlighting → workspace/explorer/files
-> → **search, commands, and customization** (`search` L2: ripgrep content engine + `nucleo` fuzzy
-> matcher, gitignore-aware, epoch-superseded; `commands` L2: command registry + data-driven layered
-> keymap + when-clauses, retiring every hardcoded binding; `config` L1: full layered loader +
-> `ConfigWatcher` hot-reload + bundled light/dark themes; `workbench` surfaces: project-wide
-> content-search panel, Quick-Open ⌘P over files + tree-sitter symbols, command palette ⌘K,
-> user-overridable keymap, live theme/keymap reload). **Phase 5.1** (A− → fixes applied): both HIGH
-> defects closed (`MAX_WHEN_DEPTH` recursion bound + `Arc`/borrow materialization probes eliminating
-> UI-thread allocation breaches); `bytes_shaped` work probe + degraded long-line shaping; cold-start
-> instrumentation; `editor::diag` logging facade; fs disk-seam name validation + keymap-path
-> confinement; `compose`/`map_pos` + quick_open-epoch correctness fixes; reload collapsed to one
-> `reconcile_config` path; in-crate DoD gate (7 tests, runs in `cargo xtask check`). **Phase 6**
-> (extension host + chrome polish): a GPU-free `extension` (L3) crate —
-> manifest/registry/activation/capability/limits/host — with a frozen `lini.wit@0.1.0`
-> (compat-pinned), a default-deny capability `GrantSet`, and a wasmtime sandbox enforcing an
-> epoch-interrupt deadline + linear-memory cap; built-ins (dark/light themes + the command set) are
-> loaded *as* contributions through the registry with a zero-drift gate; the `word-count` example
-> dogfoods the real pipeline (activate → read-text → set-status-item, `fs` denied) — proven via the
-> headless `host_integration` test (built by `cargo xtask build-fixtures`), **not yet live-mounted in
-> the running GUI**; `workbench` chrome adds a status bar (cursor/language + contributed items),
-> buffer-local ⌘F find-in-file, and AccessKit roles + labels. Run it:
-> `cargo run -p lini [folder|file]` (requires full Xcode, or build with
-> `--features lini-editor/runtime_shaders` for a non-Xcode environment). v1 builds a fast editor,
-> file explorer, and project-wide search with Tree-sitter highlighting, a command palette, a
-> user-customizable data-driven keymap, live theme/keymap reload, tabs/splits, and a Quick-Open for
-> files and symbols — macOS first. See the
-> [design spec](docs/superpowers/specs/2026-06-20-lini-core-ide-design.md).
+A code editor for macOS, written in Rust and drawn on the GPU with
+[GPUI](https://github.com/zed-industries/zed), the UI framework behind the Zed editor.
 
-## Develop
+It is an early version. You can open a folder, edit, search and split panes; there is no download
+yet, so you build it from source.
+
+## What works
+
+- **Editing:** multiple cursors, undo, find in file. Only the lines on screen are drawn.
+- **Syntax highlighting** with tree-sitter for Rust, TypeScript, JavaScript, Python, Go, C, JSON,
+  Markdown, PHP, HTML and CSS. Parsing runs off the UI thread.
+- **Files:** a file tree that follows changes on disk and respects `.gitignore`, tabs, and splits that
+  share one copy of an open file.
+- **Search:** the whole project with ripgrep's engine, or jump to a file or symbol by typing part of
+  its name.
+- **Settings:** themes, shortcuts and options in TOML files, applied when you save them. A project can
+  override your own settings.
+- **Accessibility:** the window's parts have roles and labels for screen readers.
+
+| Shortcut | Does |
+|---|---|
+| ⌘P | Open a file or symbol |
+| ⌘K | Command palette |
+| ⇧⌘F | Search the project |
+| ⌘D | Add the next match to the selection |
+| ⌥⌘↑ / ⌥⌘↓ | Add a cursor above or below |
+| ⌘\\ | Split the pane |
+| ⌘B | Show or hide the sidebar |
+
+**Not finished:** WebAssembly extensions. The sandbox works and is tested (permissions are denied
+unless granted, with time and memory limits), but the running app doesn't load them yet.
+
+## Run it
+
+Needs macOS, [Rust](https://rustup.rs) and Xcode with its Metal compiler
+(`xcodebuild -downloadComponent MetalToolchain`). The first build takes a while.
 
 ```bash
-cargo xtask check   # fast local pre-push check: fmt + clippy + test + preflight
-cargo xtask book    # build the architecture book (requires mdbook)
+git clone https://github.com/mas7/lini.git && cd lini
+cargo run --release -p lini -- path/to/a/folder
 ```
 
-CI additionally runs build, commit-lint, coverage, and the book.
+Without the Metal compiler, add `--features gpui_platform/runtime_shaders` before the `--`.
 
-## Contributing
+## How it's built
 
-Read the root [`AGENTS.md`](AGENTS.md) (the Constitution) **first** — it is the binding source of
-truth, especially the Prime Directive. Common tasks have deterministic playbooks in
-[`docs/workflows/`](docs/workflows/).
+Eleven crates in layers. Each one may only depend on the layers below it, and only the top three may
+use the GPU framework, so text, search, syntax and settings are tested without opening a window.
 
-The original React/Vite design prototype is archived under
-[`design-reference/`](design-reference/) as the visual/behavioral spec.
+```
+lini                         the app
+workbench                    window, file tree, tabs, splits, panels
+editor                       the text view
+extension                    WebAssembly extension host
+syntax · search · commands   highlighting, search, shortcuts
+text · fs · config           text buffer, files, settings
+core                         shared types
+```
+
+Every crate has an `AGENTS.md` that says what it owns and what it must not do.
+`cargo xtask preflight` fails if one is missing. The design documents are in
+[`docs/superpowers`](docs/superpowers); they mention a `design-reference/` folder, an earlier web
+prototype that isn't in this repository.
+
+## Work on it
+
+```bash
+rustup target add wasm32-wasip2
+cargo xtask build-fixtures   # builds the example extension the tests load
+cargo xtask check            # format, lint, tests and the crate rules
+```
+
+Read [`AGENTS.md`](AGENTS.md) first. The step-by-step guides are in
+[`docs/workflows`](docs/workflows).
+
+## License
+
+[MIT](LICENSE)

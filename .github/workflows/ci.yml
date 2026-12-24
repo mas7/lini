@@ -34,7 +34,7 @@ jobs:
         # Xcode 26+ ships the Metal shader compiler as a separately-downloadable component.
         # Without it, gpui's shader build fails with "missing Metal Toolchain" even with full Xcode.
         # This step is idempotent: a no-op if the component is already present.
-        # Alternative escape hatch: build with --features lini-editor/runtime_shaders (compiles
+        # Alternative escape hatch: build with --features gpui_platform/runtime_shaders (compiles
         # shaders at runtime; no Metal Toolchain required at build time) — but that changes build
         # semantics and is not what we ship, so we prefer installing the component here.
         # ASSUMPTION TO VALIDATE ON FIRST PUSH: xcodebuild -downloadComponent requires Xcode 26+;
@@ -50,7 +50,7 @@ jobs:
         # The gpui build is heavy on a cold runner; rust-cache (above) amortises it after run 1.
         # macos-latest ships full Xcode (including Metal for shader compilation) — no runtime_shaders
         # needed for the standard build. If a future runner drops Xcode, add:
-        #   --features lini-editor/runtime_shaders
+        #   --features gpui_platform/runtime_shaders
         # to this step and the Test step to compile Metal shaders at runtime instead.
         #
         # lini-syntax (L2, Phase 3): a cold build also compiles 11 C grammar crates via their

@@ -24,7 +24,7 @@ STOP and surface it. Consistency outranks progress.
 - `cargo xtask new-crate <name>` — scaffold a crate charter-first.
 - `cargo xtask book` — build the architecture book.
 
-## Archived web app
+## Earlier web prototype
 
-The previous React/Vite implementation is under `design-reference/` — a visual/behavior reference,
-not the build.
+The specs mention `design-reference/`, an earlier React/Vite prototype used as a visual reference. It
+is not in this repository.

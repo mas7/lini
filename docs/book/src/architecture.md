@@ -30,6 +30,6 @@ Lini is a Cargo workspace whose layers are compiler-enforced (an upward import d
   (`reconcile_config`), and starts both the filesystem-watcher and config-watcher pumps for
   live reload. Workspace root is resolved from a folder/file CLI arg (single-file fallback opens
   the file in a pane). Requires full Xcode (Metal shader compilers) or
-  `--features lini-editor/runtime_shaders` for a non-Xcode build.
+  `--features gpui_platform/runtime_shaders` for a non-Xcode build.
 
 Each crate's invariants live in its `crates/<name>/AGENTS.md`. See the spec for the full design.
