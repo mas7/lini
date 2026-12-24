@@ -91,6 +91,6 @@ tree-sitter-go         = "0.25"   # LANGUAGE ; HIGHLIGHTS_QUERY
 tree-sitter-c          = "0.24"   # LANGUAGE ; HIGHLIGHT_QUERY (singular)
 tree-sitter-json       = "0.24"   # LANGUAGE ; HIGHLIGHTS_QUERY
 tree-sitter-md         = "0.5"    # LANGUAGE (outer block grammar) ; HIGHLIGHT_QUERY_BLOCK
-tree-sitter-php        = "0.24"   # LANGUAGE_PHP ; HIGHLIGHTS_QUERY
+tree-sitter-php        = "0.25"   # LANGUAGE_PHP ; HIGHLIGHTS_QUERY
 tree-sitter-html       = "0.23"   # LANGUAGE ; HIGHLIGHTS_QUERY (outer-only, injections deferred D7)
 tree-sitter-css        = "0.25"   # LANGUAGE ; HIGHLIGHTS_QUERY
