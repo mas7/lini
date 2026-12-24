@@ -5,6 +5,8 @@
 A code editor for macOS, written in Rust and drawn on the GPU with
 [GPUI](https://github.com/zed-industries/zed), the UI framework behind the Zed editor.
 
+![Lini with a Rust file open: file list on the left, highlighted code on the right](docs/images/lini.png)
+
 It is an early version. You can open a folder, edit, search and split panes; there is no download
 yet, so you build it from source.
 

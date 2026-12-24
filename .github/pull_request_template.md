@@ -8,10 +8,8 @@
 
 ## Checklist
 
-- [ ] **Shared components only** — any new UI lives in `src/components/`, not inside a feature
-- [ ] **No magic values** — literals go through `src/styles/tokens.css`, `src/constants/`, or `src/data/`
+- [ ] **No magic values** — behavioral literals are named `const`s
 - [ ] **Tests added (TDD)** — unit/integration as appropriate; coverage gates met
 - [ ] `cargo xtask check` passes (fmt + clippy + test + preflight)
 - [ ] `cargo xtask coverage` passes
 - [ ] Conventional Commit title (e.g. `feat(editor): …`)
-- [ ] Visual fidelity checked against the original prototype where relevant
